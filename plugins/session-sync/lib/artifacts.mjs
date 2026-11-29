@@ -206,8 +206,7 @@ function stampWakes(dir, due, now) {
     try {
       const e = readEntry(dir, d.id);
       if (!e || (e.status !== 'pending' && e.status !== 'invited')) continue;
-      writeAtomic(entryFile(dir, e.id), `${JSON.stringify({ ...e, wakes: (Number(e.wakes) || 0) + 1, lastWakeAt: new Date(now).toISOString() }, null, 2)}
-`);
+      writeAtomic(entryFile(dir, e.id), `${JSON.stringify({ ...e, wakes: (Number(e.wakes) || 0) + 1, lastWakeAt: new Date(now).toISOString() }, null, 2)}\n`);
     } catch { /* not counted this time */ }
   }
 }
