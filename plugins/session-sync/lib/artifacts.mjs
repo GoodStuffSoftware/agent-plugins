@@ -202,9 +202,13 @@ export const inBackoff = (e, now = Date.now()) => {
 /** Count one instruction against each entry (kept apart from updatedAt, which the minimum age and the staleness checks read). */
 function stampWakes(dir, due, now) {
   for (const d of due) {
-    const e = readEntry(dir, d.id);
-    if (!e || (e.status !== 'pending' && e.status !== 'invited')) continue;
-    try { writeAtomic(entryFile(dir, e.id), `${JSON.stringify({ ...e, wakes: (Number(e.wakes) || 0) + 1, lastWakeAt: new Date(now).toISOString() }, null, 2)}\n`); } catch { /* the claim still rate-limits */ }
+    // Best effort: a failed read or write (a Windows rename or lock race with another hook) never breaks the hook or the prompt; the claim still rate-limits.
+    try {
+      const e = readEntry(dir, d.id);
+      if (!e || (e.status !== 'pending' && e.status !== 'invited')) continue;
+      writeAtomic(entryFile(dir, e.id), `${JSON.stringify({ ...e, wakes: (Number(e.wakes) || 0) + 1, lastWakeAt: new Date(now).toISOString() }, null, 2)}
+`);
+    } catch { /* not counted this time */ }
   }
 }
 

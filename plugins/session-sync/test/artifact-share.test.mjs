@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync, existsSync, utimesSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -832,4 +832,17 @@ test('N41 the notice stays short and names the ids and both ways to stop it; don
     enqueue(d, entry(ID1, { status, wakes: 0 }));
     assert.equal((await wake({ dir: d, ...wakeOpts({ stateDir: sd, active: B }) })).reason, 'nothing-pending', status);
   }
+});
+
+test('N42 a wake count that cannot be written (read-only entry file) never breaks the wake', async () => {
+  const sd = LINKED_DIR();
+  const dir = join(sd, 'q');
+  enqueue(dir, entry(ID1, { ownerAccount: A }));
+  const f = join(dir, `a-${ID1}.json`);
+  chmodSync(f, 0o444);
+  try {
+    const r = await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) });
+    assert.equal(r.act, true);
+    assert.ok(r.text.includes(`id ${ID1}`));
+  } finally { chmodSync(f, 0o666); }
 });
