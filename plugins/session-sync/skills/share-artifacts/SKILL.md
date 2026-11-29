@@ -128,7 +128,7 @@ For every `invited` entry (just sent, or from an earlier run) whose receiver's b
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" artifacts mark <id> accepted
 ```
 
-If the invite no longer works, there is no Accept button, or the page does not load for the receiver, record `failed --reason "<what you saw>"` (a failed entry is not retried by itself; `mark <id> pending` retries it). If the receiver's browser is not reachable, leave the entry `invited`: step 8 hands the link to the user.
+If the invite no longer works, there is no Accept button, or the page does not load for the receiver, record `failed --reason "<what you saw>"` (a failed entry is not retried by itself; `mark <id> pending` retries it). If the receiver's browser is not reachable, leave the entry `invited`: step 8 hands the link to the user. A run that cannot act for any reason (the pane is not signed in as the receiver, a subagent died) must still leave a trace: `artifacts chrome-unavailable --browser <name>` for a browser that is not connected, or `mark <id> failed --reason "<what you saw>"`. Every notice is counted against its entries and stops after 4 (backoff 30 min, 1 h, 2 h); a parked entry shows as `needsUser` in `artifacts pending` and `list`.
 
 When every entry is handled, close the tabs you opened (one per browser) and return a table to the main session: id, title, status (accepted, invited, skipped-public, failed, or left pending), the invitation link for anything still `invited`, and the reason for anything not accepted.
 
@@ -144,11 +144,11 @@ If it does not say writer, leave it `accepted` and say so. A session of the othe
 
 Then report in one or two lines: what was shared and accepted. Only for entries this run sent that are still `invited` (the receiver's browser was not reachable) give the invitation link and ask the user to open it while signed in as the receiver and click **Accept**; do not open it yourself and do not open any browser window, and do not repeat links the user already got earlier in this conversation. List anything left pending or failed with its reason. Then carry on with what the user asked for.
 
-When the user later says they accepted a link, and this session runs as the receiving account, verify with `Artifact` `read` as above and `mark <id> done`; if it does not say writer, leave it `invited` and say the invite is still not accepted (the link may have been opened in the wrong account). An `invited` entry whose receiver's browser is not reachable does not wake any session; it waits for the user's word or for that browser.
+When the user later says they accepted a link, and this session runs as the receiving account, verify with `Artifact` `read` as above and `mark <id> done`; when this session cannot read as the receiver (or the user simply says it is accepted, or says to leave it), record the user's word with `artifacts mark <id> done --by-user` so no more notices come. If told not to run this skill, do not ignore the notice: `artifacts mark <id> skipped --reason user-handles`. If a read does not say writer, leave it `invited` and say the invite is still not accepted (the link may have been opened in the wrong account). An `invited` entry whose receiver's browser is not reachable, or whose browser record is older than a day (or, without an account, older than the invite), does not wake any session; it waits for the user's word or for that browser.
 
 ## 9. Housekeeping
 
 - `artifacts list` shows every entry with its status; `artifacts forget <id>` drops one the user does not want shared; `artifacts mark <id> pending` retries a failed one.
-- The notice is rate-limited (entries older than about 2 minutes, once per 30 minutes per account); it does not wait for an account switch. If a run died, the entries stay pending or invited and the next notice retries them; running this skill by hand retries at once.
+- The notice is rate-limited (entries older than about 2 minutes, once per 30 minutes per account, and per entry at most 4 times with growing gaps); it does not wait for an account switch. If a run died, the entries stay pending or invited and the next notice retries them; running this skill by hand retries at once.
 - `config artifactShare.enabled false` turns the whole feature off (nothing is queued and nothing is triggered).
 - Say plainly what is not done: pending, failed, and invited-but-not-accepted entries.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.18 - 2026-11-29
+
+### Fixed
+
+* **session-sync:** the artifact share notice no longer repeats forever for an invite the user already accepted. Every notice is counted per entry (`wakes`, `lastWakeAt`, stamped when it is given, so a woken session that does nothing still counts); the next one waits 30 min, 1 h, 2 h, and after 4 the entry is parked: no more notices, shown as `needsUser` in `artifacts pending` and `list`. A status or link change through `artifacts mark` gives the budget back. A browser record only makes an `invited` entry due when it is under 24 hours old and either bound to an account or recorded after the invite went out (a days-old pane email no longer counts as the receiver's browser).
+
+### Added
+
+* **session-sync:** `artifacts mark <id> done --by-user` records that the user accepted a link themselves. The notice names it (and `mark <id> skipped --reason user-handles`) and carries each entry's id; the share-artifacts skill tells a session to use them.
+
 ## 0.5.17 - 2026-11-27
 
 ### Added

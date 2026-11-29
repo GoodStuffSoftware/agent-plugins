@@ -189,6 +189,7 @@ test('N11 no account switch needed: a session acts as soon as a browser it can r
   assert.ok(first.text.includes('main@example.com'));
   assert.ok(first.text.split('\n').length <= 6, 'a few lines');
   assert.deepEqual([(await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) })).reason], ['claimed']);
+  enqueue(dir, entry(ID2, { ownerAccount: B }));
   assert.equal((await wake({ dir, ...wakeOpts({ stateDir: sd, active: B }) })).act, true, 'the other account has its own claim');
 });
 
@@ -222,7 +223,7 @@ test('N14 a null owner is due whenever the app has an account; a browser that ho
   const r = await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) });
   assert.equal(r.act, true);
   assert.deepEqual(r.due.map((e) => e.id), [ID1], 'ID2 belongs to an account the pane does not hold: left pending');
-  const r2 = await wake({ dir, ...wakeOpts({ stateDir: sd, active: 'c'.repeat(36) }) });
+  const r2 = await wake({ dir, ...wakeOpts({ stateDir: sd, active: 'c'.repeat(36), now: Date.now() + 31 * 60 * 1000 }) });
   assert.deepEqual(r2.due.map((e) => e.id), [ID1], 'ID2 belongs to an account no driveable browser holds: left pending');
 });
 
@@ -473,6 +474,8 @@ test('N26 an id that is not an artifact id never reaches the file system: forget
 /* ------------------- Claude in Chrome: reachability, age, rate limit, backoff, claims ------------------- */
 
 const MIN = 60 * 1000;
+/** Give every entry its wake budget back (the claim tests rewind the claim file, not the entries). */
+const unstamp = (dir) => { for (const e of readEntries(dir)) { const { wakes, lastWakeAt, ...rest } = e; writeFileSync(join(dir, `a-${e.id}.json`), JSON.stringify(rest)); } };
 /** The pane holds the main account and is reachable from any account; Chrome holds the overflow account and only its sessions reach it. */
 const withChrome = (dir) => { recordBrowser(dir, 'pane', 'main@example.com'); recordBrowser(dir, 'chrome', 'overflow@example.com', { account: B }); };
 const dueIds = (r) => (r.due ?? []).map((e) => e.id).sort();
@@ -486,7 +489,7 @@ test('N27 reachability per account: the pane works from either account, Chrome o
   const fromA = await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) });
   assert.deepEqual(dueIds(fromA), [ID1], 'a main-account session cannot reach Chrome: only the pane work is due');
   assert.ok(fromA.text.includes('send from main@example.com') && !fromA.text.includes(ID2));
-  const fromB = await wake({ dir, ...wakeOpts({ stateDir: sd, active: B }) });
+  const fromB = await wake({ dir, ...wakeOpts({ stateDir: sd, active: B, now: Date.now() + 31 * MIN }) });   // past the first backoff of ID1
   assert.deepEqual(dueIds(fromB), [ID1, ID2].sort(), 'an overflow session reaches both browsers');
   assert.ok(fromB.text.includes('send from overflow@example.com'));
   assert.match(fromB.text, /chrome \(overflow@example\.com\)/);
@@ -559,6 +562,7 @@ test('N30 once per 30 minutes per account: inside the window nothing, after it t
   const claim = join(dir, readdirSync(dir).find((n) => /^claim-[0-9a-f]{16}$/.test(n)));
   const old = new Date(Date.now() - 40 * MIN);
   utimesSync(claim, old, old);
+  unstamp(dir);
   const rs = await Promise.all(Array.from({ length: 8 }, () => wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) })));
   assert.equal(rs.filter((r) => r.act).length, 1);
   assert.equal(readdirSync(dir).filter((n) => /^claim-[0-9a-f]{16}$/.test(n)).length, 1);
@@ -667,6 +671,7 @@ test('N34 real processes racing over an EXPIRED claim: exactly one acts, every r
   });
   for (let round = 0; round < 12; round++) {
     writeFileSync(claim, '');
+    unstamp(dir);
     const old = new Date(Date.now() - 40 * MIN);
     utimesSync(claim, old, old);
     const rs = await Promise.all(Array.from({ length: 8 }, one));
@@ -715,4 +720,116 @@ test('N36 chrome-unavailable from a session of the other account is refused: an 
   w.setApp({ running: true, signedIn: B });
   assert.equal(runCli(w, ['artifacts', 'chrome-unavailable']).status, 0);
   assert.ok(JSON.parse(runCli(w, ['artifacts', 'list', '--json']).stdout).browsers.chrome.unavailableAt);
+});
+
+/* ------------------------- 0.5.18: wake budget, stale browser records, accepted by the user ------------------------- */
+
+test('N37 wake budget: an invited entry backs off 30 min, 1 h, 2 h, then is parked and never wakes again; the notice says "last reminder" once', async () => {
+  const sd = LINKED_DIR();
+  const dir = join(sd, 'q');
+  const t0 = Date.now();
+  recordBrowser(dir, 'pane', 'overflow@example.com', { now: t0 - 5 * MIN });   // the receiver's pane, recorded after the invite
+  enqueue(dir, entry(ID1, { ownerAccount: A, status: 'invited', updatedAt: new Date(t0 - 10 * MIN).toISOString() }));
+  const at = (min) => wake({ dir, ...wakeOpts({ stateDir: sd, active: A, now: t0 + min * MIN }) });
+  const r1 = await at(0);
+  assert.equal(r1.act, true);
+  assert.ok(!r1.text.includes('last reminder'));
+  assert.equal(readEntries(dir)[0].wakes, 1, 'the instruction is counted when it is given');
+  assert.equal((await at(31)).act, true, 'after 30 min');              // wakes 2
+  assert.notEqual((await at(31 + 59)).act, true, 'second backoff is 60 min');
+  assert.equal((await at(31 + 61)).act, true, 'after 60 min');          // wakes 3
+  assert.equal((await at(92 + 119)).act, false, 'third backoff is 120 min');
+  const r4 = await at(92 + 121);
+  assert.equal(r4.act, true, 'after 120 min');                          // wakes 4 = the cap
+  assert.ok(r4.text.includes('last reminder'));
+  assert.equal(readEntries(dir)[0].wakes, 4);
+  for (const min of [213 + 31, 213 + 300, 213 + 3000, 213 + 100000]) {
+    const r = await at(min);
+    assert.equal(r.act, false, `parked at +${min}`);
+  }
+  assert.equal(readEntries(dir)[0].wakes, 4, 'parked: no further count');
+});
+
+test('N38 a woken session that does nothing still counts (the stamp is written when the instruction is given); progress gives the budget back, a re-mark with nothing new does not', async () => {
+  const sd = LINKED_DIR();
+  const dir = join(sd, 'q');
+  enqueue(dir, entry(ID1, { ownerAccount: A, status: 'pending' }));
+  const t0 = Date.now();
+  assert.equal((await wake({ dir, ...wakeOpts({ stateDir: sd, active: A, now: t0 }) })).act, true);
+  const e1 = readEntries(dir)[0];
+  assert.equal(e1.wakes, 1);
+  assert.equal(e1.lastWakeAt, new Date(t0).toISOString());
+  assert.equal(e1.updatedAt, undefined, 'the stamp does not touch updatedAt');
+  markEntry(dir, ID1, 'pending');                                         // same status, no link: nothing was achieved
+  assert.equal(readEntries(dir)[0].wakes, 1);
+  markEntry(dir, ID1, 'invited', { link: 'https://claude.ai/artifact/invite/one' });
+  assert.equal(readEntries(dir)[0].wakes, undefined, 'sent: the budget is back');
+  const e2 = readEntries(dir)[0];
+  writeFileSync(join(dir, `a-${ID1}.json`), JSON.stringify({ ...e2, wakes: 4, lastWakeAt: new Date(t0).toISOString() }));
+  markEntry(dir, ID1, 'invited', { link: 'https://claude.ai/artifact/invite/one' });
+  assert.equal(readEntries(dir)[0].wakes, 4, 'the same link again is no progress');
+  markEntry(dir, ID1, 'invited', { link: 'https://claude.ai/artifact/invite/two' });
+  assert.equal(readEntries(dir)[0].wakes, undefined, 'a new link resets');
+});
+
+test('N39 an invited entry is not due on a browser record that cannot be shown to be the receivers now: older than the invite and unbound, or older than a day', async () => {
+  const sd = LINKED_DIR();
+  const t0 = Date.now();
+  const sent = new Date(t0 - 10 * MIN).toISOString();
+  const run = async (rec) => {
+    const dir = join(LINKED_DIR(), 'q');
+    recordBrowser(dir, 'pane', 'overflow@example.com', rec);
+    enqueue(dir, entry(ID1, { ownerAccount: A, status: 'invited', updatedAt: sent }));
+    return wake({ dir, ...wakeOpts({ stateDir: sd, active: A, now: t0 }) });
+  };
+  assert.equal((await run({ now: t0 - 3 * 24 * 3600 * 1000 })).reason, 'none-due', 'days old pane record, no account (the incident)');
+  assert.equal((await run({ now: t0 - 60 * MIN })).reason, 'none-due', 'recorded before the invite went out, no account');
+  assert.equal((await run({ now: t0 - 5 * MIN })).act, true, 'recorded after the invite: a fresh sign-in');
+  assert.equal((await run({ now: t0 - 2 * 24 * 3600 * 1000, account: B })).reason, 'none-due', 'bound but older than a day');
+  assert.equal((await run({ now: t0 - 60 * MIN, account: B })).reason, 'none-due', 'bound to B: unreachable from an A session');
+  const dir = join(LINKED_DIR(), 'q');
+  recordBrowser(dir, 'chrome', 'overflow@example.com', { account: B, now: t0 - 60 * MIN });
+  enqueue(dir, entry(ID1, { ownerAccount: A, status: 'invited', updatedAt: sent }));
+  assert.equal((await wake({ dir, ...wakeOpts({ stateDir: sd, active: B, now: t0 }) })).act, true, 'bound to the receiver account and recent: counts even though recorded before the invite');
+  const d2 = join(LINKED_DIR(), 'q');
+  recordBrowser(d2, 'pane', 'main@example.com', { now: t0 - 5 * 24 * 3600 * 1000 });
+  enqueue(d2, entry(ID2, { ownerAccount: A, status: 'pending' }));
+  assert.equal((await wake({ dir: d2, ...wakeOpts({ stateDir: sd, active: A, now: t0 }) })).act, true, 'a pending entry (to send) is unaffected');
+});
+
+test('N40 artifacts mark <id> done --by-user closes an entry on the user word; pending and list show a parked entry as needing the user, and mark ... --by-user needs done', () => {
+  const w = cworld({ config: { artifactShare: { emails: EMAILS } } });
+  w.putState((s) => { s.linked = true; });
+  w.setApp({ running: true, signedIn: A });
+  const dir = join(w.stateDir, 'artifact-queue');
+  enqueue(dir, entry(ID1, { ownerAccount: A, status: 'invited', wakes: 4, lastWakeAt: new Date().toISOString() }));
+  enqueue(dir, entry(ID2, { ownerAccount: A, status: 'invited', wakes: 1 }));
+  const p = JSON.parse(runCli(w, ['artifacts', 'pending', '--json']).stdout);
+  assert.deepEqual(p.entries.map((e) => [e.id, e.needsUser]), [[ID1, true]], 'without --with-invited only the parked one shows');
+  const l = JSON.parse(runCli(w, ['artifacts', 'list', '--json']).stdout).entries;
+  assert.deepEqual(l.map((e) => [e.id, e.needsUser]), [[ID1, true], [ID2, false]]);
+  assert.match(runCli(w, ['artifacts', 'list']).stdout, /needs your word/);
+  assert.equal(runCli(w, ['artifacts', 'mark', ID2, 'skipped', '--by-user']).status, 2, '--by-user goes with done');
+  const m = runCli(w, ['artifacts', 'mark', ID1, 'done', '--by-user']);
+  assert.equal(m.status, 0, m.stderr);
+  const e = JSON.parse(runCli(w, ['artifacts', 'list', '--json']).stdout).entries.find((x) => x.id === ID1);
+  assert.deepEqual([e.status, e.reason, e.needsUser, e.wakes], ['done', 'accepted by user', false, undefined]);
+  assert.equal(runCli(w, ['artifacts', 'mark', '--by-user', ID2, 'done']).status, 0, 'the flag may stand anywhere');
+  assert.equal(JSON.parse(runCli(w, ['artifacts', 'pending', '--json', '--with-invited']).stdout).entries.length, 0);
+});
+
+test('N41 the notice stays short and names the ids and both ways to stop it; done, accepted and skipped entries never wake', async () => {
+  const sd = LINKED_DIR();
+  const dir = join(sd, 'q');
+  enqueue(dir, entry(ID1, { ownerAccount: A }));
+  const r = await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) });
+  assert.ok(r.text.includes(`id ${ID1}`));
+  assert.ok(r.text.includes('mark <id> done --by-user') && r.text.includes('skipped --reason user-handles'));
+  assert.ok(r.text.split('\n').length <= 6);
+  assert.ok(r.text.length < 1400, `short enough (${r.text.length})`);
+  for (const status of ['done', 'accepted', 'skipped']) {
+    const d = join(LINKED_DIR(), 'q');
+    enqueue(d, entry(ID1, { status, wakes: 0 }));
+    assert.equal((await wake({ dir: d, ...wakeOpts({ stateDir: sd, active: B }) })).reason, 'nothing-pending', status);
+  }
 });

@@ -1203,13 +1203,14 @@ if (cmd === 'config') {
 // Needs neither rclone nor `enabled`; prints plain lines, or one JSON object with --json.
 if (cmd === 'artifacts') {
   const withInvited = process.argv.includes('--with-invited');
-  const args = process.argv.slice(3).filter((a) => a !== '--json' && a !== '--with-invited');
+  const byUser = process.argv.includes('--by-user');
+  const args = process.argv.slice(3).filter((a) => a !== '--json' && a !== '--with-invited' && a !== '--by-user');
   const sub = args[0] || 'list';
   const flag = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
   const positional = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--')));
   const out = (obj, text) => { console.log(jsonOut ? JSON.stringify(obj, null, 2) : text); };
   const idOf = (s) => { const m = /artifact\/([A-Za-z0-9_-]{6,64})/.exec(String(s ?? '')); return m ? m[1] : String(s ?? ''); };
-  const line = (e) => `${e.id}  ${e.status}${e.reason ? `(${e.reason})` : ''}  owner ${e.ownerAccount ? e.ownerAccount.slice(0, 8) : 'unknown'}  ${e.title ?? '(untitled)'}  ${e.url}${e.inviteLink ? `  invite ${e.inviteLink}` : ''}`;
+  const line = (e) => `${e.id}  ${e.status}${e.reason ? `(${e.reason})` : ''}${e.needsUser ? ' [needs your word: no more reminders]' : ''}  owner ${e.ownerAccount ? e.ownerAccount.slice(0, 8) : 'unknown'}  ${e.title ?? '(untitled)'}  ${e.url}${e.inviteLink ? `  invite ${e.inviteLink}` : ''}`;
   try {
     const A = await import('./artifacts.mjs');
     const cfg = loadConfig();
@@ -1217,8 +1218,8 @@ if (cmd === 'artifacts') {
     if (sub === 'pending' || sub === 'list') {
       const entries = A.readEntries(A.QUEUE_DIR);
       const share = A.readShareState(A.QUEUE_DIR);
-      const shown = (sub === 'pending' ? (withInvited ? entries.filter((e) => e.status === 'pending' || e.status === 'invited') : A.pendingOf(entries)) : entries).map((e) => ({
-        ...e, ownerEmail: A.emailOf(emails, e.ownerAccount), receiverEmail: A.receiverEmail(emails, e.ownerAccount),
+      const shown = (sub === 'pending' ? (withInvited ? entries.filter((e) => e.status === 'pending' || e.status === 'invited') : entries.filter((e) => e.status === 'pending' || (e.status === 'invited' && A.isParked(e)))) : entries).map((e) => ({
+        ...e, needsUser: (e.status === 'pending' || e.status === 'invited') && A.isParked(e), ownerEmail: A.emailOf(emails, e.ownerAccount), receiverEmail: A.receiverEmail(emails, e.ownerAccount),
         driveable: A.driveableOwner(e.ownerAccount, emails, share),
       }));
       const active = sub === 'pending' ? await A.activeAccount() : null;
@@ -1232,7 +1233,8 @@ if (cmd === 'artifacts') {
     if (sub === 'mark') {
       const [, rawId, status] = positional;
       if (!rawId || !A.STATUSES.includes(status)) { console.error(`usage: artifacts mark <id> ${A.STATUSES.join('|')} [--link <invitation link>] [--reason <text>]`); process.exit(2); }
-      const r = A.markEntry(A.QUEUE_DIR, idOf(rawId), status, { link: flag('link'), reason: flag('reason') });
+      if (byUser && status !== 'done') { console.error('--by-user goes with done: artifacts mark <id> done --by-user (the user said they accepted it)'); process.exit(2); }
+      const r = A.markEntry(A.QUEUE_DIR, idOf(rawId), status, { link: flag('link'), reason: byUser ? 'accepted by user' : flag('reason') });
       if (!r.ok) { console.error(r.reason); process.exit(1); }
       log(`artifacts: ${r.entry.id} -> ${status}`);
       out({ ok: true, entry: r.entry }, line(r.entry));
@@ -1268,7 +1270,7 @@ if (cmd === 'artifacts') {
       out({ ok: true, browsers: r.browsers }, `recorded: ${name} unavailable, no new trigger for its work for 30 minutes`);
       process.exit(0);
     }
-    console.error('usage: artifacts pending|list [--json] [--with-invited] | mark <id> <status> [--link L] [--reason R] | forget <id> | pane <email> [--browser name] [--account id] | chrome-unavailable [--browser name]');
+    console.error('usage: artifacts pending|list [--json] [--with-invited] | mark <id> <status> [--link L] [--reason R] | mark <id> done --by-user | forget <id> | pane <email> [--browser name] [--account id] | chrome-unavailable [--browser name]');
     process.exit(2);
   } catch (e) {
     log(`artifacts ${sub} failed: ${e?.message || e}`);

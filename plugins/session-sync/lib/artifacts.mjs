@@ -33,6 +33,15 @@ export const STATUSES = Object.freeze(['pending', 'invited', 'accepted', 'done',
 export const MIN_AGE_MS = 2 * 60 * 1000;
 export const CLAIM_MS = 30 * 60 * 1000;
 export const BACKOFF_MS = 30 * 60 * 1000;
+/**
+ * Each entry has a wake budget: every instruction given for it is counted (`wakes`, `lastWakeAt`, stamped when the instruction is
+ * handed out, so a run that does nothing still leaves the trace). The next wake waits CLAIM_MS * 2^(wakes-1) (30 min, 1 h, 2 h, 4 h);
+ * after MAX_WAKES the entry is parked: it stops waking and waits for the user's word (`artifacts pending|list` show it as needsUser).
+ * Progress (a status or link change through markEntry) gives the budget back.
+ */
+export const MAX_WAKES = 4;
+/** A browser record older than this does not count as the receiver's browser for an invited entry. */
+export const BROWSER_STALE_MS = 24 * 60 * 60 * 1000;
 /** A session the app does not list as interactive is not asked again for this long. */
 const NOINT_MS = 5 * 60 * 1000;
 const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
@@ -183,6 +192,22 @@ export function readEntries(dir) {
   return out.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
 }
 
+/** Wake budget of an open entry: parked (cap reached, waits for the user) or waiting out its backoff. */
+export const isParked = (e) => (Number(e?.wakes) || 0) >= MAX_WAKES;
+export const inBackoff = (e, now = Date.now()) => {
+  const n = Number(e?.wakes) || 0;
+  const t = Date.parse(e?.lastWakeAt ?? '');
+  return n > 0 && Number.isFinite(t) && now - t < CLAIM_MS * 2 ** (n - 1);
+};
+/** Count one instruction against each entry (kept apart from updatedAt, which the minimum age and the staleness checks read). */
+function stampWakes(dir, due, now) {
+  for (const d of due) {
+    const e = readEntry(dir, d.id);
+    if (!e || (e.status !== 'pending' && e.status !== 'invited')) continue;
+    try { writeAtomic(entryFile(dir, e.id), `${JSON.stringify({ ...e, wakes: (Number(e.wakes) || 0) + 1, lastWakeAt: new Date(now).toISOString() }, null, 2)}\n`); } catch { /* the claim still rate-limits */ }
+  }
+}
+
 export const pendingOf = (entries) => entries.filter((e) => e.status === 'pending');
 
 /** Change one entry's status. {ok, entry} or {ok:false, reason}. */
@@ -192,6 +217,7 @@ export function markEntry(dir, id, status, { link, reason, now = Date.now() } = 
   if (!e) return { ok: false, reason: `no queued artifact "${id}"` };
   const next = { ...e, status, updatedAt: new Date(now).toISOString() };
   if (link) next.inviteLink = String(link);
+  if (e.status !== status || (link && String(link) !== e.inviteLink)) { delete next.wakes; delete next.lastWakeAt; }   // progress gives the wake budget back
   if (reason) next.reason = String(reason); else if (['pending', 'done', 'invited', 'accepted'].includes(status)) delete next.reason;
   writeAtomic(entryFile(dir, id), `${JSON.stringify(next, null, 2)}\n`);
   prune(dir, now);
@@ -318,7 +344,15 @@ export function workBrowsers(e, { emails, share, active, now = Date.now() }) {
   const sameMail = (b, mail) => !!b.email && String(b.email).toLowerCase() === String(mail).toLowerCase();
   if (e.status === 'invited') {
     const rcv = e.ownerAccount ? receiverEmail(emails, e.ownerAccount) : null;
-    return rcv ? usable.filter(([, b]) => sameMail(b, rcv)).map(([n]) => n) : [];
+    // A record that cannot be shown to be the receiver's browser now is a guess: it must be recent, and either bound to an account or
+    // made after the invite went out (the pane has no account; its email alone, left from days ago, proves nothing).
+    const since = Date.parse(e.updatedAt ?? e.createdAt);
+    const fresh = (b) => {
+      const at = Date.parse(b.at ?? '');
+      if (!Number.isFinite(at) || now - at > BROWSER_STALE_MS) return false;
+      return !!b.account || !Number.isFinite(since) || at >= since;
+    };
+    return rcv ? usable.filter(([, b]) => sameMail(b, rcv) && fresh(b)).map(([n]) => n) : [];
   }
   const mail = e.ownerAccount ? emailOf(emails, e.ownerAccount) : null;
   return (mail ? usable.filter(([, b]) => !b.email || sameMail(b, mail)) : usable).map(([n]) => n);
@@ -415,8 +449,13 @@ export async function wake(o = {}) {
   const active = o.active !== undefined ? o.active : await activeAccount();
   if (!active) return { act: false, reason: 'no-active-account' };
   const share = o.share ?? readShareState(dir);
-  const due = aged.filter((e) => workBrowsers(e, { emails, share, active, now }).length);
-  if (!due.length) return { act: false, reason: 'none-due' };
+  const workable = aged.filter((e) => workBrowsers(e, { emails, share, active, now }).length);
+  const due = workable.filter((e) => !isParked(e) && !inBackoff(e, now));
+  if (!due.length) {
+    if (!workable.length) return { act: false, reason: 'none-due' };
+    try { if (now - statSync(claimFile(dir, active)).mtimeMs < CLAIM_MS) return { act: false, reason: 'claimed' }; } catch { /* not taken */ }
+    return { act: false, reason: 'parked-or-backoff' };
+  }
   const claim = claimFile(dir, active);
   try { if (now - statSync(claim).mtimeMs < CLAIM_MS) return { act: false, reason: 'claimed' }; } catch { /* not taken yet */ }
   // Only a session the app knows as an interactive one (the browser tools live there) may take it: not a terminal run, a headless or a scheduled session.
@@ -433,6 +472,7 @@ export async function wake(o = {}) {
     }
   }
   if (!takeClaim(claim, now)) return { act: false, reason: 'claimed' };
+  stampWakes(dir, due, now);
   return { act: true, reason: 'claimed-now', due, text: wakeInstruction({ due, active, emails, share, now }) };
 }
 
@@ -444,12 +484,14 @@ export function wakeInstruction({ due, active, emails, share, now = Date.now() }
     const o = emailOf(emails, e.ownerAccount);
     return o ? `send from ${o}` : 'send';
   };
-  const list = due.slice(0, 5).map((e) => `- ${e.title || '(untitled)'}: ${e.url} (${what(e)})`).join('\n');
+  const last = (e) => ((Number(e.wakes) || 0) + 1 >= MAX_WAKES ? '; last reminder' : '');
+  const list = due.slice(0, 5).map((e) => `- ${e.title || '(untitled)'}: ${e.url} (${what(e)}${last(e)}; id ${e.id})`).join('\n');
   const reach = Object.entries(share?.browsers ?? {}).filter(([, b]) => browserUsable(b, active, now)).map(([k, b]) => `${k}${b.email ? ` (${b.email})` : ''}`);
   return [
     `session-sync: ${n} artifact${n === 1 ? '' : 's'} to share between your two claude.ai accounts (this session runs as ${mail || 'one of them'}${reach.length ? `; browsers registered for it: ${reach.join(', ')}` : ''}):`,
     list + (n > 5 ? `\n- and ${n - 5} more` : ''),
     'Run the session-sync share-artifacts skill (skills/share-artifacts) in ONE background browser subagent (agent-companion:ac-browser when it exists): it sends the Editor invite from the owner\'s browser, accepts it in the receiver\'s browser when that one is reachable, and otherwise returns invitation links. Do not open any browser window yourself, and never launch Chrome.',
+    'If the user already accepted a link, run `artifacts mark <id> done --by-user`; if you are told not to run the skill, run `artifacts mark <id> skipped --reason user-handles`. Either stops this notice.',
     'When it returns, verify what you can with Artifact read and tell the user the result in one or two lines (links to tap only for what could not be accepted). If the user is busy, mention it in one line and carry on with their request first.',
   ].join('\n');
 }
