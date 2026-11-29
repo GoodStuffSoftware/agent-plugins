@@ -785,7 +785,7 @@ test('N39 an invited entry is not due on a browser record that cannot be shown t
   assert.equal((await run({ now: t0 - 3 * 24 * 3600 * 1000 })).reason, 'none-due', 'days old pane record, no account (the incident)');
   assert.equal((await run({ now: t0 - 60 * MIN })).reason, 'none-due', 'recorded before the invite went out, no account');
   assert.equal((await run({ now: t0 - 5 * MIN })).act, true, 'recorded after the invite: a fresh sign-in');
-  assert.equal((await run({ now: t0 - 2 * 24 * 3600 * 1000, account: B })).reason, 'none-due', 'bound but older than a day');
+  assert.equal((await run({ now: t0 - 2 * 24 * 3600 * 1000, account: A })).act, true, 'bound to the active account stays trusted whatever its age');
   assert.equal((await run({ now: t0 - 60 * MIN, account: B })).reason, 'none-due', 'bound to B: unreachable from an A session');
   const dir = join(LINKED_DIR(), 'q');
   recordBrowser(dir, 'chrome', 'overflow@example.com', { account: B, now: t0 - 60 * MIN });
@@ -844,5 +844,7 @@ test('N42 a wake count that cannot be written (read-only entry file) never break
     const r = await wake({ dir, ...wakeOpts({ stateDir: sd, active: A }) });
     assert.equal(r.act, true);
     assert.ok(r.text.includes(`id ${ID1}`));
+    // On Windows the read-only file blocks the rename, so the stamp did not land; elsewhere the rename succeeds and the stamp may land.
+    if (process.platform === 'win32') assert.ok(!readdirSync(dir).some((n) => n.endsWith('.tmp')), 'no leftover tmp file');
   } finally { chmodSync(f, 0o666); }
 });

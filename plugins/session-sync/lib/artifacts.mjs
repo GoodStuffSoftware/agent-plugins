@@ -35,7 +35,7 @@ export const CLAIM_MS = 30 * 60 * 1000;
 export const BACKOFF_MS = 30 * 60 * 1000;
 /**
  * Each entry has a wake budget: every instruction given for it is counted (`wakes`, `lastWakeAt`, stamped when the instruction is
- * handed out, so a run that does nothing still leaves the trace). The next wake waits CLAIM_MS * 2^(wakes-1) (30 min, 1 h, 2 h, 4 h);
+ * handed out, so a run that does nothing still leaves the trace). The next wake waits CLAIM_MS * 2^(wakes-1) (30 min, 1 h, 2 h);
  * after MAX_WAKES the entry is parked: it stops waking and waits for the user's word (`artifacts pending|list` show it as needsUser).
  * Progress (a status or link change through markEntry) gives the budget back.
  */
@@ -351,10 +351,12 @@ export function workBrowsers(e, { emails, share, active, now = Date.now() }) {
     // A record that cannot be shown to be the receiver's browser now is a guess: it must be recent, and either bound to an account or
     // made after the invite went out (the pane has no account; its email alone, left from days ago, proves nothing).
     const since = Date.parse(e.updatedAt ?? e.createdAt);
+    // A record bound to an account is trusted whatever its age (the 4-wake cap bounds the notices); an unbound one must be under a day old and made after the invite.
     const fresh = (b) => {
+      if (b.account) return true;
       const at = Date.parse(b.at ?? '');
       if (!Number.isFinite(at) || now - at > BROWSER_STALE_MS) return false;
-      return !!b.account || !Number.isFinite(since) || at >= since;
+      return !Number.isFinite(since) || at >= since;
     };
     return rcv ? usable.filter(([, b]) => sameMail(b, rcv) && fresh(b)).map(([n]) => n) : [];
   }
