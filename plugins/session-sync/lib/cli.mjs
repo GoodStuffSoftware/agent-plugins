@@ -47,6 +47,8 @@ import { launchDetached, launchViaHelper } from './accounts/launcher.mjs';
 import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnectorReport, HOOK_THROTTLE_MS } from './accounts/connectors.mjs';
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
+import { staleSessions, formatStale } from './accounts/connsets.mjs';
+import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
@@ -841,6 +843,29 @@ function connectorsCommand(ctx, args) {
   return 0;
 }
 
+/** `accounts connector-stale [--days n] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set. */
+function connectorStaleCommand(ctx, args) {
+  const i = args.indexOf('--days');
+  const days = i >= 0 ? Number(args[i + 1]) : loadConfig().connectorParity.staleDays;
+  if (!Number.isFinite(days) || days < 1 || days > 90) { console.error('Usage: accounts connector-stale [--days <1-90>] [--json]'); return 2; }
+  const r = staleSessions(ctx, { days });
+  emit({ ok: true, command: 'connector-stale', ...r }, formatStale(r));
+  return 0;
+}
+
+/** `accounts bus-failures [--since <iso>] [--json]`: sessions with failed Deckhand bus calls since the last switch (or --since). Counts and status numbers only. */
+function busFailuresCommand(ctx, args) {
+  const i = args.indexOf('--since');
+  let since;
+  if (i >= 0) {
+    since = Date.parse(args[i + 1] ?? '');
+    if (!Number.isFinite(since)) { console.error('Usage: accounts bus-failures [--since <iso date-time>] [--json]  (--since needs a date-time such as 2026-12-01T13:18:00Z)'); return 2; }
+  }
+  const r = busFailures(ctx, { since, busUrls: loadConfig().connectorParity.busUrls });
+  emit({ ok: true, command: 'bus-failures', ...r }, formatBusFailures(r));
+  return 0;
+}
+
 function connectorWaiveCommand(ctx, args) {
   const valueFlags = new Set(['--account', '--reason', '--remove']);
   const eq = (f) => { const a = args.find((x) => x.startsWith(`${f}=`)); return a === undefined ? null : a.slice(f.length + 1); };
@@ -1067,6 +1092,8 @@ async function accountsCommand(sub, args) {
   // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
   if (sub === 'connectors') return connectorsCommand(ctx, args);
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
+  if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
+  if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
 
   // 0.5.10: the helper the Stop hook starts (rc-turn-end): waits about 2 s, stops that session's CLI, clears its stale link, deletes the request.
   if (sub === 'rc-turn-end-run') {
@@ -1124,7 +1151,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
+  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
   return 2;
 }
 
@@ -1220,6 +1247,29 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'artifactShare.email': { [acct.toLowerCase()]: mail }, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.enabled') {
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ connectorParity: { enabled: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'connectorParity.staleDays') {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > 90) { console.error(`"${value}" is not a valid connectorParity.staleDays: use a whole number of days from 1 to 90.`); process.exit(2); }
+    saveConfig({ connectorParity: { staleDays: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
+    const urls = value.split(/[\s,]+/).filter(Boolean);
+    if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
+    saveConfig({ connectorParity: { busUrls: urls } });
+    log(`config: ${key} set (${urls.length})`);
+    console.log(JSON.stringify({ ok: true, [key]: urls, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'rcRestore.liveRelink') {
     if (!LIVE_RELINK_MODES.includes(value)) {
       console.error(`"${value}" is not a valid rcRestore.liveRelink: use ${LIVE_RELINK_MODES.join(' or ')}.`);
@@ -1262,7 +1312,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.staleDays, connectorParity.busUrls');
   process.exit(2);
 }
 

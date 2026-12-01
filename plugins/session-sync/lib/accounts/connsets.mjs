@@ -12,7 +12,7 @@
  * Read only apart from connector-sets.json and connector-waivers.json.
  */
 
-import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -553,4 +553,116 @@ export function formatConnectors(r) {
   }
   for (const w of r.waivers) out.push(`waiver ${w.name} for ${w.account === '*' ? 'any account' : w.account}${w.reason ? `: ${w.reason}` : ''}`);
   return out;
+}
+
+/* ------------------------------------------------------------------ `accounts connector-stale` (0.5.21 leg B) */
+
+const DAY_MS = 24 * 3600 * 1000;
+const msOf = (v) => (typeof v === 'number' ? v : Date.parse(v ?? ''));
+
+/** A session the user can still be working in: Remote Control on (the same test the restore uses), or the explicit flag. */
+const remoteOn = (rec) => rec.remoteControlUserEnabled === true || rec.remoteControlActive === true || (Array.isArray(rec.bridgeSessionIds) && rec.bridgeSessionIds.length > 0);
+
+/**
+ * Sessions of the signed-in account whose stored connector snapshot is out of step with the account's captured set: `staleIds` = entries whose uuid
+ * is not one of the account's connector uuids (an id from the other account, or a connector that is gone), `lacking` = connectors the account has that the
+ * snapshot does not hold. Live folders of that account only; not archived, not a scheduled-task run; active within `days`, or Remote Control on.
+ * Reads id, title, lastActivityAt and the name, url and uuid of each entry; nothing else. A session only the app can refresh: open it once.
+ * o: { active, days, now, sets (injected) }
+ * @returns {{active, setAt, settled, days, known, reason, sessions:[{id, title, lastActivityAt, staleIds, lacking}]}}
+ */
+export function staleSessions(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const active = lower(o.active ?? signedInNow(ctx) ?? '') || null;
+  const days = Number.isFinite(o.days) ? o.days : 7;
+  const base = { active: id8(active), setAt: null, settled: null, days, known: false, reason: null, sessions: [] };
+  if (!active) return { ...base, reason: 'the signed-in account is not known' };
+  const sets = o.sets ?? ensureSets(ctx, { signedIn: active, now, need: [active] }).sets;
+  const set = sets.accounts[active];
+  if (!set) return { ...base, reason: `no captured connector set for account ${id8(active)}` };
+  const uuids = new Set(set.connectors.map((c) => c.uuid).filter(Boolean));
+  const keys = new Map(set.connectors.map((c) => [connectorKey(c), c]));
+  const seen = new Map();
+  for (const f of ctx.store ? listFolders(ctx.store).filter((x) => x.acct === active) : []) {
+    let names; try { names = readdirSync(f.path); } catch { continue; }
+    for (const n of names) {
+      const m = /^(local_[0-9a-f-]{36})\.json$/i.exec(n);
+      if (!m) continue;
+      const p = join(f.path, n);
+      let st; try { st = statSync(p); } catch { continue; }
+      const prev = seen.get(m[1].toLowerCase());
+      if (!prev || st.mtimeMs > prev.mtimeMs) seen.set(m[1].toLowerCase(), { p, mtimeMs: st.mtimeMs });
+    }
+  }
+  const sessions = [];
+  for (const [id, { p }] of seen) {
+    let rec; try { rec = JSON.parse(readFileSync(p, 'utf8')); } catch { continue; }
+    if (!isObj(rec) || rec.isArchived === true || rec.scheduledTaskId) continue;
+    const last = msOf(rec.lastActivityAt);
+    if (!(Number.isFinite(last) && now - last <= days * DAY_MS) && !remoteOn(rec)) continue;
+    const list = entriesOf(rec);
+    if (!list) continue;
+    const staleIds = list.filter((c) => c.uuid && !uuids.has(c.uuid)).length;
+    const have = new Set(list.map(connectorKey));
+    const lacking = [...keys.keys()].filter((k) => !have.has(k)).length;
+    if (!staleIds && !lacking) continue;
+    sessions.push({ id, title: clean(rec.title, 60), lastActivityAt: Number.isFinite(last) ? iso(last) : null, staleIds, lacking });
+  }
+  sessions.sort((a, b) => (Date.parse(b.lastActivityAt ?? '') || 0) - (Date.parse(a.lastActivityAt ?? '') || 0) || (a.id < b.id ? -1 : 1));
+  return { ...base, known: true, setAt: set.eventAt, settled: set.settled, sessions };
+}
+
+export function formatStale(r) {
+  if (!r.known) return [`connector-stale: ${r.reason ?? 'unknown'}; nothing compared`];
+  const out = [`account ${r.active}: ${r.sessions.length} session(s) with an out-of-date connector snapshot (active in the last ${r.days} days or Remote Control on)${r.settled ? '' : '; the account set is not settled, this may list too many'}`];
+  for (const s of r.sessions) out.push(`${s.id.slice(0, 14)}  ${s.title || '(untitled)'}  old ids: ${s.staleIds}, lacking: ${s.lacking}`);
+  if (r.sessions.length) out.push('Open each once in the app sidebar to refresh it (nothing is lost, no restart).');
+  return out;
+}
+
+/* ------------------------------------------------------------------ restore data for `accounts ready` (0.5.21 leg B) */
+
+/**
+ * What it takes to add each connector the target lacks, from data only: the name and URL of the connector (the loaded account has it), the
+ * target's configured email and org (its last capture), and whether the app's browser pane is registered as signed in to that email. No
+ * directory-or-custom guess is made: both routes are stated and the person (or the browser worker) picks the one the page offers.
+ * @returns {{target, email, org, items:[{name, url, byName, byUrl}], possible, browser, reason}}
+ */
+export function restoreInfo({ target, email, org, missing, shareState }) {
+  const pane = shareState?.browsers?.pane;
+  const paneEmail = typeof pane?.email === 'string' ? pane.email.trim().toLowerCase() : null;
+  const sameEmail = !!(email && paneEmail && paneEmail === String(email).trim().toLowerCase());
+  const browser = sameEmail && !pane.unavailableAt ? 'pane' : null;
+  const need = [];
+  if (!email) need.push(`no email configured for account ${id8(target)} (config artifactShare.email ${id8(target)} <email>)`);
+  if (!org) need.push(`no org known for account ${id8(target)}`);
+  const reason = need.length ? need.join('; ')
+    : browser ? `the app's browser pane is signed in as ${email}`
+      : !paneEmail ? 'no browser pane is registered (artifacts pane <email>); the steps are for a person'
+        : sameEmail ? "the app's browser pane was reported unavailable at its last use" : `the app's browser pane is signed in as another account, not ${email}`;
+  return {
+    target: id8(target), email: email ?? null, org: id8(org), possible: !need.length, browser, reason,
+    items: missing.map((c) => ({ name: c.name, url: c.url ?? null, byName: `claude.ai Settings > Connectors: search the directory for "${c.name}" and Connect`, byUrl: c.url ? `or Add custom connector with name "${c.name}" and URL ${c.url}` : null })),
+  };
+}
+
+/* ------------------------------------------------------------------ `accounts status`: "Connectors missing" from the captured sets */
+
+/**
+ * Replace the `connectorsMissing` of each status view with the captured-set diff when its account and at least one other account have a captured
+ * set (union over the other accounts of what they have and the view's account lacks, waived ones left out); the view is tagged `connectorsSource`
+ * 'captured', else 'estimate' (the session-record guess). Read only: the stored file is read, the app's log is not.
+ */
+export function viewsFromSets(ctx, views, accts) {
+  const sets = readSets(ctx);
+  const waivers = readWaivers(ctx);
+  return views.map((v) => {
+    const full = accts.find((a) => lower(a).startsWith(lower(v.account)));
+    const mine = full ? sets.accounts[lower(full)] : null;
+    const others = Object.entries(sets.accounts).filter(([a]) => lower(a) !== lower(full ?? ''));
+    if (!mine || !others.length) return { ...v, connectorsSource: 'estimate' };
+    const miss = new Map();
+    for (const [, e] of others) for (const c of diffSets(e, mine, waivers, full).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), { name: c.name, ...(c.url ? { url: c.url } : {}) });
+    return { ...v, connectorsMissing: [...miss.values()], connectorsSource: 'captured' };
+  });
 }
