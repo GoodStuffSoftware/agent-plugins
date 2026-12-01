@@ -8,12 +8,13 @@ Connectors (Gmail, Drive, the Deckhand bus and so on) live on the claude.ai acco
 
 ## Rules (read first)
 
-- **Drive the UI only.** Never call claude.ai APIs (fetch, curl, scripts) with the user's cookies or tokens. Reading the page's own network log is fine.
-- **No windows, and never launch Chrome.** Use only the Claude desktop app's built-in pane (`mcp__Claude_Browser__*`). Do not start Chrome or open a window. Reuse one pane tab and close it when done.
+- **Drive the UI only.** Never call claude.ai APIs (fetch, curl, scripts) with the user's cookies or tokens. Never read the page's network log, request headers, cookies, local storage or tokens: they hold credentials and would land in your notes. Read visible page text and console errors only.
+- **No windows, and never launch Chrome.** Use only the Claude desktop app's built-in pane (tools named `mcp__Claude_Browser__*`). Do not start Chrome or open a window. Reuse one pane tab and close it when done. Do not use `claude-in-chrome` or `computer-use` tools at all, for any reason.
 - **Claude in Chrome never touches claude.ai Settings, Customize or Plugins pages.** Not for this job, not as a fallback. If the pane cannot be used, go to the manual fallback at the end.
 - **Never enter a password or a one-time code.** Never solve a CAPTCHA.
-- **Print only the connector name and url.** No uuids, headers, tokens or cookies, in output, logs or notes.
-- **Who runs what.** The main session runs steps 1, 2 and 4: it reads the plan, asks the user once, hands the work to ONE background browser subagent (`agent-companion:ac-browser` when it exists; otherwise any subagent that has the browser tools) and verifies. The subagent does step 3 only. Do not start a second subagent.
+- **Only Connect or Add.** Never press Disconnect, Remove, Delete, or edit a connector's tool permissions or any other setting. Never touch payment, plan, upgrade, invite or admin screens.
+- **Print only the connector name and url.** No uuids, headers, tokens or cookies, in output, logs or notes. A url that contains `<redacted>` (or is null) is never typed anywhere; it is not a real address.
+- **Who runs what.** The main session runs steps 1, 2 and 4: it reads the plan, asks the user once, hands the work to ONE background browser subagent (`agent-companion:ac-browser` when it exists; otherwise any subagent that has the `mcp__Claude_Browser__*` tools) and verifies. The subagent does step 3 only. Do not start a second subagent. The subagent does not see this file: paste the whole Rules section above and the hard stops from step 3 into its brief, word for word, together with the data in step 3.
 
 Every command uses this prefix (`--json` prints an object):
 
@@ -27,26 +28,29 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts <command>
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connectors --restore-plan --json
 ```
 
-Add `--to <account>` to plan for an account that is not signed in yet (for example before a switch). Read only. Fields: `target`, `email`, `org` (8 chars), `known`, `reason`, `possible`, `browser` (`pane` or null), `parity`, `items` (`name`, `url`), `steps` (ordered text) and `hardStops`.
+Add `--to <account>` to plan for an account that is not signed in yet (for example before a switch). Read only. Fields: `target`, `email`, `org` (an 8 character id prefix, not a name), `known`, `reason`, `possible`, `browser` (`pane` or null), `parity`, `items` (`name`, `url`, `urlHidden`, `getUrl`), `steps` (ordered text) and `hardStops`.
 
 - `known` false: say the `reason` in one line and stop (no captured set to compare yet).
 - `parity` true: nothing to restore; say so and stop.
 - Waived connectors are already left out of `items`. To accept a gap for good, run `accounts connector-waive <name>` instead (undo with `--remove`).
+- An item with `urlHidden` true or a null `url` has no address you may type (its URL held a secret). It can be added only if it is in the Browse connectors directory; if it is not, hand it to the user with its `getUrl` text. Never add it as a custom connector.
 
 ## 2. Ask once per switch (main session)
 
-Ask the user in chat, one question: "Add these N connectors (name list) to <email> (org <org>) in the app's browser pane? I stop at any password, code or account chooser and hand that step to you." A yes covers that list for this switch only; do not ask again for the same switch. A no: print the manual fallback (end of this file) and stop.
+Ask the user in chat, one question: "Add these N connectors (name list) to <email> (org <org>) in the app's browser pane? I stop at any password, code, payment, upgrade, admin prompt or account chooser and hand that step to you. Two answers I need with the yes: (a) if this account has more than one org, the org NAME to use; (b) the account to allow at a provider consent screen (for example the Google account for Gmail or Drive), which need not be <email>. With no provider account named, I stop at every provider consent screen."
+
+A yes covers that list for this switch only; do not ask again for the same switch. A no: print the manual fallback (end of this file) and stop.
 
 Use the pane only when `browser` is `pane` and the email the pane is signed in as equals `email`. If `browser` is null, or the pane email differs from `email` (compare after reading the pane's account menu in step 3), do not sign in, switch or add anything: print the manual fallback.
 
 ## 3. Add the connectors (background browser subagent)
 
-Give the subagent `email`, `org`, `items` and the hard stops below. It works in the pane only.
+Give the subagent: the full Rules section and the hard stops below (verbatim), `email`, the `org` id prefix plus the org NAME the user gave (or "single org only"), the provider account the user named (or "none: stop at every provider consent screen"), and `items` (name and url only; mark each item whose url is hidden or null). It works in the pane only.
 
-1. Open `https://claude.ai` in one pane tab. Read the account menu (bottom-left): the email must equal `email`. Open the org switcher: the org must be the plan's `org`. Anything else is a hard stop.
+1. Open `https://claude.ai` in one pane tab. Read the account menu (bottom-left): the email shown must equal `email`. Open the org switcher: it shows org names, not ids. With one org listed, use it. With more than one, use the org name the user gave; if none was given, or no listed name matches it, that is a hard stop. Never guess an org.
 2. Open Settings > Connectors. Note what is already connected; skip an item that is already there (by name or url).
-3. For each item: use **Browse connectors**, search the name, and **Connect** (directory route). If the name is not listed, use **Add custom connector** with the item's name and url, then **Add** and **Connect**. Button labels can differ by app version; match by meaning, and tell the main session the labels you actually saw.
-4. If a provider page (Google or another) opens for consent, continue only when it shows an already signed-in session and a plain Allow or Continue that you can read as being for exactly this connector and the expected account. Otherwise it is a hard stop.
+3. For each item: use **Browse connectors**, search the name, and **Connect** (directory route). If the name is not listed and the item has a usable url (not hidden, not null), use **Add custom connector** with the item's name and url, then **Add** and **Connect**. If the name is not listed and the url is hidden or null, do not add a custom connector: report the item as handed to the user. Button labels can differ by app version; match by meaning, and tell the main session the labels you actually saw. Press only Connect, Add or Allow; never Disconnect, Remove, Delete or any settings control.
+4. If a provider page (Google or another) opens for consent, continue only when all of these hold: it shows an already signed-in session, it shows exactly the provider account the user named (no account chooser), and it shows a plain Allow or Continue that you can read as being for exactly this connector. If no provider account was named, or you cannot confirm it from what the page shows, it is a hard stop.
 5. Close the tab you opened.
 
 **Hard stops.** Stop that step at once, do not retry, and hand it to the user with the step text:
@@ -55,23 +59,26 @@ Give the subagent `email`, `org`, `items` and the hard stops below. It works in 
 - a one-time or 2FA code request
 - a CAPTCHA
 - an account chooser (more than one account, or the target email absent)
-- a consent or OAuth screen you cannot read as plainly this connector
+- a provider consent screen whose account you cannot confirm as the one the user named, or that you cannot read as plainly this connector
 - the pane signed out, or signed in as another account
-- the org cannot be confirmed
+- the org cannot be confirmed (more than one org listed and none named for you or matched by name)
+- any payment, upgrade, plan or billing screen, any invite, and any "ask your admin" or owner-only prompt (a Team or Enterprise org may block custom connectors for non-owners)
+- a Disconnect, Remove or Delete prompt, or any request to change a setting other than Connect or Add
+- an item whose url is hidden or null and that is not in the directory
 - any error page
 
-The subagent reports per item only: name, url, and one of added, already there, handed to user (which hard stop).
+The subagent reports per item only: name, url (or "hidden"), and one of added, already there, handed to user (which hard stop).
 
 ## 4. Verify and report (main session)
 
-The new set shows in the app's log only after a session refreshes its connectors, so give it a moment, then:
+The new set shows in the app's log only after a session refreshes its connectors. Check once, and once more at most, a minute apart:
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connectors --json
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connectors --restore-plan --json
 ```
 
-When the target's set has not moved yet (`eventAt` unchanged), say "added, verified after the next session refresh" rather than claiming parity. `parity` true is done. Then list sessions that still hold the old connector ids (connector-stale):
+When the target's set has not moved yet (`eventAt` unchanged) after the second check, stop checking and say "added, verified after the next session refresh" rather than claiming parity. `parity` true is done. Then list sessions that still hold the old connector ids (connector-stale):
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-stale --json
@@ -84,9 +91,9 @@ Each listed session needs one click in the app sidebar to pick up the new set (n
 Built from the plan's `steps`; print them as a numbered list, with this frame:
 
 1. In the Claude app (or a browser), open claude.ai and check the account menu shows `<email>`.
-2. Pick org `<org>` in the org switcher.
+2. Pick org `<org>` in the org switcher (it shows names; use the one that belongs to this account).
 3. Settings > Connectors.
-4. For each connector in the plan: Browse connectors, search the name, Connect and allow access for `<email>`; if it is not listed, Add custom connector, enter the name and the url, Add, Connect.
+4. For each connector in the plan: Browse connectors, search the name, Connect and allow access with the provider account you choose; if it is not listed and the plan shows a url, Add custom connector, enter the name and the url, Add, Connect. A connector whose url is hidden: copy the url from the other account's Settings > Connectors entry or from the service's own setup page.
 5. Back in the session: run `accounts connectors --restore-plan` again (parity true means done), then click each session listed by `accounts connector-stale` once in the sidebar.
 
 Stop at any password, code or account chooser: those are yours to enter.

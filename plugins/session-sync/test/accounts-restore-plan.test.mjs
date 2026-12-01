@@ -363,3 +363,9 @@ test('takeStaleReport: an expired marker is removed together with the told-claim
   assert.equal(existsSync(oldClaim), false, 'the old claim is pruned with it');
   assert.equal(existsSync(newClaim), true, 'a recent claim stays');
 });
+
+test('hard stops: payment, upgrade and admin prompts, Disconnect or Remove, a redacted url, a provider consent screen with no named account, and the network log are all covered', () => {
+  const all = RESTORE_HARD_STOPS.join('\n');
+  for (const re of [/payment, upgrade, plan or billing/, /ask your admin/, /Disconnect, Remove, Delete/, /never type a redacted URL/, /third-party consent screen.*user named/, /network log/, /never guess/]) assert.match(all, re);
+  assert.ok(!all.includes('—'), 'no em dash');
+});

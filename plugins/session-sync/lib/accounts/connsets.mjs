@@ -708,9 +708,13 @@ export const RESTORE_HARD_STOPS = [
   'a two-factor or one-time code prompt',
   'a CAPTCHA',
   'an account chooser that lists more than one account, or does not list the target email',
-  'an org that cannot be confirmed in the org switcher',
+  'an org that cannot be confirmed in the org switcher (it shows names, not ids: with more than one org listed and none named for you, stop; never guess)',
+  'any payment, upgrade, plan or billing screen, any invite, and any "ask your admin" or owner-only prompt (a Team or Enterprise org may block custom connectors for non-owners)',
+  'a Disconnect, Remove, Delete or settings-change button: only Connect and Add are ever pressed',
+  'a connector whose URL is hidden (<redacted>) or null and that is not in the directory: never type a redacted URL; hand it to the user',
+  'a third-party consent screen (Google or another provider) unless it shows exactly the provider account the user named in the approval, with no chooser; with none named, stop',
   'any error page',
-  'never call claude.ai APIs, never read cookies; follow an OAuth page only when it shows a signed-in session and a plain Allow or Continue for the expected account',
+  "never call claude.ai APIs, never read cookies, local storage or the page's network log; follow an OAuth page only when it shows a signed-in session and a plain Allow or Continue for the expected account",
 ];
 
 /**
@@ -747,7 +751,7 @@ export function restorePlan(ctx, o = {}) {
     steps.push(info.browser === 'pane'
       ? `Open claude.ai in the Claude app's browser pane (registered as signed in as ${who}); check the account menu shows ${who}.`
       : `Open claude.ai in the Claude app or a browser and check the account menu shows ${who}.`);
-    steps.push(info.org ? `Pick org ${info.org} in the org switcher.` : "Pick the account's own org in the org switcher.");
+    steps.push(info.org ? `Pick org ${info.org} in the org switcher (it shows names, not ids: with one org listed use it; with more than one, ask the user which; never guess).` : "Pick the account's own org in the org switcher (with more than one org listed, ask the user which; never guess).");
     steps.push('Open Settings > Connectors.');
     for (const it of info.items) {
       const custom = it.url ? `; if it is not listed, Add custom connector with name "${it.name}" and URL ${it.url}, then Connect`
