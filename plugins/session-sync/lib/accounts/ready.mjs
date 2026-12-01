@@ -29,9 +29,9 @@ import { heldConversations } from './report.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
-import { ensureSets, readWaivers, diffSets, STALE_CAPTURE_MS } from './connsets.mjs';
-import { loadConfig } from '../config.mjs';
-import { emailOf } from '../artifacts.mjs';
+import { ensureSets, readWaivers, diffSets, restoreInfo, STALE_CAPTURE_MS } from './connsets.mjs';
+import { loadConfig, connectorParitySettings } from '../config.mjs';
+import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const IN_USE = '.in_use';
@@ -277,7 +277,8 @@ export async function runReady(ctx, o = {}) {
   const deps = {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
-    sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {}, ...(o.deps ?? {}),
+    sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
+    config: () => connectorParitySettings(loadConfig()), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -358,10 +359,20 @@ export async function runReady(ctx, o = {}) {
 
   // 6 (0.5.21): the connectors the loaded account has and the target lacks (from the app's refresh log, not from copied records)
   let connectors = null;
-  try { connectors = connectorParity(ctx, { loaded, target, now, deps, why, warn }); } catch (e) { warn('connectors-unknown', `connector check failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+  let restore = null;
+  let enabled = true;
+  try { enabled = deps.config()?.enabled !== false; } catch { enabled = true; }
+  if (!enabled) warn('connectors-off', 'connector check is off (config connectorParity.enabled is false)');
+  else {
+    try {
+      const cp = connectorParity(ctx, { loaded, target, now, deps, why, warn });
+      if (cp) { restore = cp.restore ?? null; delete cp.restore; }
+      connectors = cp;
+    } catch (e) { warn('connectors-unknown', `connector check failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+  }
 
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
@@ -387,10 +398,14 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   const age = now - (Date.parse(tgt.eventAt) || 0);
   if (age > STALE_CAPTURE_MS) warn('connectors-stale-capture', `account ${id8(target)}'s connector set is ${Math.floor(age / 86400000)} days old`);
   if (d.waived.length) warn('connectors-waived', `${d.waived.length} connector(s) waived for account ${id8(target)}: ${d.waived.map((w) => w.name).join(', ')}`);
+  const missing = d.missing.map((c) => ({ name: c.name, url: c.url, waived: false, add: addWhere }));
+  let restore = null;
+  if (missing.length) {
+    try { restore = restoreInfo({ target, email, org: tgt.org, missing, shareState: deps.share() }); } catch { restore = null; }
+  }
   return {
-    source: sideOf(loaded, src), target: sideOf(target, tgt),
-    missing: d.missing.map((c) => ({ name: c.name, url: c.url, waived: false, add: addWhere })),
-    waived: d.waived.map((w) => ({ name: w.name, url: w.url, since: w.since })), extra: d.extra,
+    source: sideOf(loaded, src), target: sideOf(target, tgt), missing,
+    waived: d.waived.map((w) => ({ name: w.name, url: w.url, since: w.since })), extra: d.extra, restore,
   };
 }
 
@@ -413,6 +428,7 @@ export function formatReady(r) {
     out.push(`connectors: target ${cp.target.acct} has ${cp.target.count} of ${cp.source.count} (missing ${cp.missing.length}, waived ${cp.waived.length})`);
     for (const m of cp.missing) out.push(`  add ${cname(m)}: ${m.add.where}, signed in as ${m.add.email ?? `the ${cp.target.acct} account's email`}${m.add.org ? `, org ${m.add.org}` : ''}`);
   }
+  if (r.restore) out.push(`restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);
   out.push(...formatRcNames(r.rc));
   out.push(`${r.elapsedMs} ms`);
   return out;
