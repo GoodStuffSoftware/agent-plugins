@@ -75,12 +75,64 @@ function readSide(F, spec) {
 const rankOf = (e) => toMs(e?.createdAt);
 
 /**
+ * The text of `own` with ONLY the run-state fields raised to the merged values: a task already in the file keeps its own definition,
+ * its place and its key order; no task is added, dropped or reordered; a field the merge does not hold is never removed. When there
+ * is nothing to raise the text comes back equal to the file's, so the caller can skip the write.
+ */
+export function runStateText(own, merged, runtime = RUNTIME) {
+  const list = own.list.map((t) => {
+    const m = isPlain(t) ? merged.get(t.id) : undefined;
+    if (!m) return t;
+    let out = t;
+    for (const f of runtime) {
+      const mv = m[f];
+      if (mv === undefined || mv === null) continue;
+      const ov = t[f];
+      const raise = ov === undefined || ov === null || (Number.isFinite(toMs(mv)) && toMs(mv) > toMs(ov));
+      if (!raise || ov === mv) continue;
+      if (out === t) out = { ...t };
+      out[f] = mv;
+    }
+    return out;
+  });
+  const doc = {};
+  for (const k of Object.keys(own.doc)) doc[k] = k === 'scheduledTasks' ? list : own.doc[k];
+  return serializeJson(doc, own.fmt);
+}
+
+/**
+ * Write the loaded folder's run state. The desktop app owns this file while it runs and replaces it by tmp + rename, so the file is
+ * RE-READ here (what the pass read earlier may be old), the run state is raised on that fresh copy, and the write is skipped when it
+ * changes nothing. The file is read once more just before the rename; a change in between (the app saved) starts over, three tries
+ * at most, then the write stays owed to the full pass. The rename is atomic and the old file is backed up first.
+ */
+function writeRunState(p, spec, merged, { ctx, state, guard, hook }) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const fresh = readSide(p.F, spec);
+    if (fresh.bad || !fresh.exists) return { status: 'skipped' };
+    const text = runStateText(fresh, merged);
+    hook?.('tasks-runstate-read', { file: fresh.file, attempt });
+    if (text === fresh.text) { state.tasksWritten[p.F.key] = sha(text); return { status: 'unchanged' }; }
+    tickMutation();
+    backupCopy(ctx, fresh.file, { reason: `${spec.name}-merge`, folder: p.F.key, name: `${spec.name}-${p.F.acct}-${p.F.org}.json` });
+    let again = null;
+    try { again = readFileSync(fresh.file, 'utf8'); } catch { return { status: 'skipped' }; }
+    if (again !== fresh.text) continue;                    // the app saved while we worked: start over on its copy
+    writeTextAtomic(fresh.file, text, { guard: () => guard?.(spec.name, p.F.key) });
+    state.tasksWritten[p.F.key] = sha(text);
+    return { status: 'written' };
+  }
+  return { status: 'owed' };
+}
+
+/**
  * @param {Array}  group
  * @param {object} o  {mode:'live'|'full', ctx, state, live:Set, guard, dry}
  */
 function mergeFiles(group, spec, o) {
   const { mode, ctx, state, guard, dry = false } = o;
   const live = o.live instanceof Set ? o.live : new Set(o.live ?? []);
+  const loadedSet = o.loaded instanceof Set ? o.loaded : new Set(o.loaded ?? []);   // subset of `live`: the folders of the signed-in account
   const full = mode === 'full';
   const rep = {
     mode, written: [], unchanged: 0, skipped: [], deleted: [], owed: [], conflicts: [], keptEdits: [], duplicates: [], bad: [], pending: false,
@@ -145,13 +197,23 @@ function mergeFiles(group, spec, o) {
       if (spec.trackWritten) state.tasksWritten[F.key] = sha(text);
       continue;
     }
-    plan.push({ F, own, text });
+    // the folder the app has loaded (tasks, live pass): only its run state is brought up to date, never its definitions
+    const runOnly = !full && spec.name === 'tasks' && loadedSet.has(F.key) && own.exists;
+    plan.push({ F, own, text, runOnly, runText: runOnly ? runStateText(own, m.merged) : null });
   }
 
   for (const p of plan) {
     if (dry) { rep.pending = true; continue; }
-    if (!full && live.has(p.F.key)) { rep.skipped.push({ folder: p.F.key, why: 'live' }); rep.owed.push({ folder: p.F.key, why: `${spec.name}-write-live` }); rep.pending = true; continue; }
+    if (!full && live.has(p.F.key)) {
+      if (p.runOnly) {
+        // the run state goes out now; whatever else differs (an added or edited task) waits for the full pass, as before
+        if (p.runText !== p.text) { rep.owed.push({ folder: p.F.key, why: `${spec.name}-write-live` }); rep.pending = true; }
+        continue;
+      }
+      rep.skipped.push({ folder: p.F.key, why: 'live' }); rep.owed.push({ folder: p.F.key, why: `${spec.name}-write-live` }); rep.pending = true; continue;
+    }
   }
+  if (!dry) o.testHook?.('tasks-planned', { mode });
   if (!dry && full && m.removed.length) {
     const log = accPath(ctx, spec.deletedLog);
     mkdirSync(ctx.acc, { recursive: true });
@@ -161,7 +223,15 @@ function mergeFiles(group, spec, o) {
   }
   for (const p of plan) {
     if (dry) continue;
-    if (!full && live.has(p.F.key)) continue;
+    if (!full && live.has(p.F.key)) {
+      if (p.runOnly && p.runText !== p.own.text) {
+        const w = writeRunState(p, spec, m.merged, { ctx, state, guard, hook: o.testHook });
+        if (w.status === 'written') rep.written.push(p.F.key);
+        else if (w.status === 'unchanged') rep.unchanged++;
+        else { rep.owed.push({ folder: p.F.key, why: `${spec.name}-write-live` }); rep.pending = true; if (w.status === 'skipped') rep.skipped.push({ folder: p.F.key, why: 'live' }); }
+      } else if (p.runOnly) rep.unchanged++;
+      continue;
+    }
     tickMutation();
     if (p.own.exists) backupCopy(ctx, p.own.file, { reason: `${spec.name}-merge`, folder: p.F.key, name: `${spec.name}-${p.F.acct}-${p.F.org}.json` });
     if (spec.createDir && !p.own.exists) mkdirSync(join(p.F.path, 'backlog'), { recursive: true });

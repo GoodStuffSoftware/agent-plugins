@@ -16,7 +16,7 @@ import { listFolders, groupOf, accountsOf, pendingPairs, RECORD } from './folder
 import { appState, nameIsHeld } from './appstate.mjs';
 import { owedWork } from './pass.mjs';
 import { waiterStatus } from './waiter.mjs';
-import { accountLists, tasksDueCatchUp } from './lists.mjs';
+import { accountLists, tasksDueCatchUp, tasksSkippedAtLimit } from './lists.mjs';
 import { unknownAccountKeys, CFG as DESKTOP_CONFIG } from './settings.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 
@@ -185,6 +185,8 @@ export function collectStatus(ctx, o = {}) {
   // tasks due a catch-up: the linked group's files, or (before an answer) what a yes would combine
   const dueScope = group.length >= 2 ? group : pendingPairs(state, accts).length ? folders : [];
   const tasksDue = dueScope.length ? tasksDueCatchUp(dueScope, ctx.now()) : null;
+  const skippedAll = dueScope.length ? tasksSkippedAtLimit(dueScope, ctx.now()) : null;
+  const tasksSkipped = skippedAll && (skippedAll.catchUp.length || skippedAll.lost.length) ? skippedAll : null;
   const dups = remoteList?.ids ? Object.entries(remoteList.ids).filter(([, k]) => k.length > 1).length : null;
   return {
     accounts: accts.map((a) => ({ id: id8(a), signedIn: a === app.signedIn, folders: folders.filter((f) => f.acct === a).length })),
@@ -205,6 +207,7 @@ export function collectStatus(ctx, o = {}) {
     remote: remoteList ? { checkedAt: remoteList.at ?? null, ids: Object.keys(remoteList.ids ?? {}).length, duplicates: dups } : null,
     lists,
     tasksDue,
+    tasksSkipped,
     unknownKeys: unknown,
     // a restart of Claude is asked for only by an account that is not linked yet: not linked at all, or joined a linked group later
     gainedAccounts: state.linked ? [...new Set(group.filter((f) => !new Set((state.group ?? []).map((k) => String(k).split('/')[0])).has(f.acct)).map((f) => id8(f.acct)))] : [],
@@ -248,6 +251,8 @@ export function formatStatus(st, { all = false } = {}) {
     const t = st.tasksDue;
     out.push(`Tasks due a catch-up run when the app next loads: ${t.count}${t.names.length ? ` - ${t.names.join('; ')}${t.count > t.names.length ? `; and ${t.count - t.names.length} more` : ''}` : ''}.`);
   }
+  if (st.tasksSkipped?.catchUp.length) out.push(`Skipped at the usage limit, made up once when the app next loads: ${st.tasksSkipped.catchUp.join('; ')}.`);
+  if (st.tasksSkipped?.lost.length) out.push(`Skipped at the usage limit, will not be made up: ${st.tasksSkipped.lost.join('; ')}. Run each by hand if it matters.`);
   for (const v of st.lists.views) {
     const tag = st.lists.views.length > 1 ? ` for ${v.account}` : '';
     const cl = all ? v.connectorsMissing : v.connectorsMissing.slice(0, 10);

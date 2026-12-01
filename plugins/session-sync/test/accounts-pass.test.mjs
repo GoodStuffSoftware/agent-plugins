@@ -179,7 +179,7 @@ test('live pass: the signed-in (live) folder is untouched, the other is updated,
   assert.equal(owedWork(w.ctx, {}).owed, false);
 });
 
-test('live pass with an unknown signed-in account treats every folder as live: no task or backlog file is written', async () => {
+test('live pass with an unknown signed-in account treats every folder as live: only run state is written to a task file, no backlog file', async () => {
   const w = world();
   assert.equal((await link(w.ctx, {})).ok, true);
   w.sim.setApp({ running: true, signedIn: null, startedAtMs: w.clock.t });
@@ -189,8 +189,12 @@ test('live pass with an unknown signed-in account treats every folder as live: n
   assert.equal(rep.ok, true);
   assert.deepEqual(rep.live.sort(), [w.fA.key, w.fB.key].sort());
   const after = ['A', 'B'].map((x) => readFileSync(join((x === 'A' ? w.fA : w.fB).path, 'scheduled-tasks.json'), 'utf8'));
-  assert.deepEqual(after, before);
-  assert.equal(rep.owed, true);
+  assert.equal(after[0], before[0]);
+  const strip = (txt) => JSON.parse(txt).scheduledTasks.map(({ lastRunAt, lastScheduledFor, ...d }) => d);   // eslint-disable-line no-unused-vars
+  assert.deepEqual(strip(after[1]), strip(before[1]), 'B keeps its definitions');
+  const tA = (txt) => JSON.parse(txt).scheduledTasks.find((t) => t.id === 'tA');
+  assert.ok(tA(before[0]).lastRunAt && tA(after[1]).lastRunAt === tA(before[0]).lastRunAt, 'B got the run state');
+  assert.equal(rep.owed, false);
 });
 
 test("S5 live pass: after an in-app switch A -> B, B's task run reaches A's file once A has cooled, so switching back does not re-fire the catch-up", async () => {

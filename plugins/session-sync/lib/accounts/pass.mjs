@@ -201,9 +201,10 @@ export async function livePass(ctx, o = {}) {
       if (rec.skipped) return { ...rep, skipped: rec.skipped };
       // a group that gained a folder (an account linked later) needs a full pass: it takes the safety backup and finishes the new folders
       if (group.some((f) => !(state.group ?? []).includes(f.key))) state.fullPassOwed = true;
-      // The scheduler holds ONE task file and drops it on a switch, so scheduled-tasks.json of a loaded or just-left folder is not
-      // written; every other folder gets it at once (so a switch back does not re-fire a catch-up, S5).
-      rep.tasks = mergeTasks(group, { mode: 'live', ctx, state, live: pinned });
+      // The scheduler holds ONE task file and drops it on a switch, so a just-left folder's scheduled-tasks.json is not written, and a
+      // loaded folder's only in its run state (last run times; a re-read, atomic write that is skipped when nothing changes, so a
+      // catch-up another folder already recorded is not run twice, S5). Every other folder gets the whole merge at once.
+      rep.tasks = mergeTasks(group, { mode: 'live', ctx, state, live: pinned, loaded: roles.loaded });
       rep.backlog = mergeBacklog(group, { mode: 'live', ctx, state, live: pinned });
       rep.settings = mergeSettings(group, { mode: 'live', ctx, state, signedIn: app.signedIn });
       rep.memory = mergeCoworkMemory(group, { mode: 'live', ctx, state });

@@ -209,6 +209,48 @@ export function taskIsDue(t, now) {
 }
 
 /**
+ * 0.5.19: tasks whose newest recorded skip is a usage-limit skip (`recordedSkips[id]` holds `{at, reason: 'global_limit'}` in the
+ * folder of the account that skipped) with no run after it, by the run times combined as the merge does (newest of each).
+ * The app's own missed-run scan makes such a task up once, for its latest slot, when it next loads a task file that still shows the
+ * slot as missed (a skip leaves lastRunAt and lastScheduledFor as they were; the merge only raises them to a run that happened).
+ *   catchUp  the scan still sees the slot (`taskIsDue`): it will run once
+ *   lost     the run state is already past the skipped moment with no run recorded after it: the scan will not fire it
+ * Detection only: nothing is written (a rewind would be undone by the newest-wins merge of run times). Names only.
+ */
+export function tasksSkippedAtLimit(folders, now) {
+  const merged = new Map();
+  const skipAt = new Map();
+  for (const f of folders) {
+    let doc = null;
+    try { doc = JSON.parse(readFileSync(join(f.path, 'scheduled-tasks.json'), 'utf8')); } catch { continue; }
+    const skips = doc?.recordedSkips;
+    if (skips && typeof skips === 'object' && !Array.isArray(skips)) {
+      for (const [id, list] of Object.entries(skips)) {
+        for (const s of Array.isArray(list) ? list : []) {
+          if (s?.reason === 'global_limit' && Number.isFinite(s.at)) skipAt.set(id, Math.max(skipAt.get(id) ?? 0, s.at));
+        }
+      }
+    }
+    for (const t of Array.isArray(doc?.scheduledTasks) ? doc.scheduledTasks : []) {
+      if (!t || typeof t !== 'object' || typeof t.id !== 'string') continue;
+      const prev = merged.get(t.id);
+      if (!prev) { merged.set(t.id, { ...t }); continue; }
+      for (const k of RUNTIME) if (toMs(t[k]) > toMs(prev[k])) prev[k] = t[k];
+    }
+  }
+  const out = { catchUp: [], lost: [] };
+  for (const [id, at] of skipAt) {
+    const t = merged.get(id);
+    if (!t || t.enabled !== true) continue;
+    const ran = toMs(t.lastRunAt);
+    if (Number.isFinite(ran) && ran >= at) continue;                  // it ran after the skip: nothing to make up
+    (taskIsDue(t, now) ? out.catchUp : out.lost).push(clean(t.displayName ?? t.id, 60));
+  }
+  out.catchUp.sort(); out.lost.sort();
+  return out;
+}
+
+/**
  * Tasks that will catch up once when the signed-in account next loads its task file. The files
  * of `folders` are combined by id with each run-time at its newest (what a full pass writes), so
  * this also answers "what would the first link make the app run". Names only, control characters
