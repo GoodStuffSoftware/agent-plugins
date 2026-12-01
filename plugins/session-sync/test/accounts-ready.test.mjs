@@ -518,3 +518,69 @@ test('ready connectors: connectorParity.enabled false skips the comparison with 
   r = await w.run({ to: 'bbbb', deps: { config: () => { throw new Error('unreadable'); } } });
   assert.deepEqual(codes(r), ['connectors-missing']);
 });
+
+/* ------------------------------------------------------------------ 0.5.21 fix round 2: both sets judged (F5 F6 F7), no redacted URL printed */
+
+test('ready connectors: an unsettled, withheld or stale TARGET with connectors that look missing is a WARN naming them, never a NO-GO, and no restore plan', async () => {
+  const w = world();
+  const old = new Date(w.ctx.now() - 20 * 86400_000).toISOString();
+  for (const [fields, code] of [[{ settled: false }, 'connectors-unsettled'], [{ withheld: true }, 'connectors-withheld'], [{ eventAt: old }, 'connectors-stale-capture']]) {
+    putSets(w.ctx, entry(4), entry(2, { uuidSeed: 'f', fields }));
+    const r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }) } });
+    assert.equal(r.verdict, 'GO', `${code}: ${JSON.stringify(r.reasons)}`);
+    assert.deepEqual(codes(r), []);
+    assert.ok(warns(r).includes('connectors-missing-unconfirmed') && warns(r).includes(code), `${code}: ${warns(r)}`);
+    assert.match(r.warnings.find((x) => x.code === 'connectors-missing-unconfirmed').text, /Calendar.*Notes/);
+    assert.equal(r.connectors.confirmed, false);
+    assert.equal(r.restore, null, 'no restore plan for an unconfirmed gap');
+  }
+  putSets(w.ctx, entry(4), entry(2, { uuidSeed: 'f' }));   // settled, full, recent: the NO-GO stands
+  const r = await w.run({ to: 'bbbb' });
+  assert.deepEqual(codes(r), ['connectors-missing']);
+  assert.equal(r.connectors.confirmed, true);
+});
+
+test('ready connectors: an unsettled, withheld or stale SOURCE gets its own WARN so a GO is not taken for a full match', async () => {
+  const w = world();
+  const old = new Date(w.ctx.now() - 20 * 86400_000).toISOString();
+  for (const [fields, code] of [[{ settled: false }, 'connectors-source-unsettled'], [{ withheld: true }, 'connectors-source-withheld'], [{ eventAt: old }, 'connectors-source-stale-capture']]) {
+    putSets(w.ctx, entry(2, { fields }), entry(2, { uuidSeed: 'f' }));
+    const r = await w.run({ to: 'bbbb' });
+    assert.equal(r.verdict, 'GO', `${code}: ${JSON.stringify(r.reasons)}`);
+    assert.deepEqual(warns(r), [code]);
+    assert.match(r.warnings[0].text, /may (be short|lack)|may be missing|connectors may be missing/);
+  }
+  putSets(w.ctx, entry(2, { fields: { settled: false } }), entry(1, { uuidSeed: 'f' }));   // source short but already shows a gap on a solid target: still a NO-GO
+  const r = await w.run({ to: 'bbbb' });
+  assert.deepEqual(codes(r), ['connectors-missing']);
+  assert.ok(warns(r).includes('connectors-source-unsettled'));
+});
+
+test('ready connectors: the JSON says whether the sets were compared at all (compared:false when either set is unknown)', async () => {
+  const w = world();
+  putSets(w.ctx, entry(3), null);
+  let r = await w.run({ to: 'bbbb' });
+  assert.equal(r.connectors.compared, false);
+  putSets(w.ctx, entry(3), entry(3, { uuidSeed: 'f' }));
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.connectors.compared, true);
+});
+
+test('ready connectors: a connector whose URL was redacted is named without a URL everywhere ready prints it, with urlHidden set and the how-to in the restore data', async () => {
+  const w = world();
+  const secret = { name: 'Hooks', url: 'https://hooks.example.test/<redacted>', uuid: uuid('e', 9) };
+  putSets(w.ctx, entry(3, { fields: { connectors: [...entry(3).connectors, secret], serverCount: 4 } }), entry(3, { uuidSeed: 'f' }));
+  const r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }) } });
+  assert.deepEqual(codes(r), ['connectors-missing']);
+  assert.match(r.reasons[0].text, /Hooks(?!\s*http)/);
+  const m = r.connectors.missing.find((x) => x.name === 'Hooks');
+  assert.equal(m.url, null);
+  assert.equal(m.urlHidden, true);
+  const item = r.restore.items.find((x) => x.name === 'Hooks');
+  assert.equal(item.url, null);
+  assert.equal(item.urlHidden, true);
+  assert.ok(item.getUrl && item.byUrl === null);
+  const all = JSON.stringify(r) + formatReady(r).join('\n');
+  assert.ok(!all.includes('<redacted>'), 'no redacted URL printed');
+  assert.ok(!all.includes('hooks.example.test'));
+});

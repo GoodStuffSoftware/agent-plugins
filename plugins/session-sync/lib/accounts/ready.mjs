@@ -30,6 +30,7 @@ import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
 import { ensureSets, readWaivers, diffSets, restoreInfo, STALE_CAPTURE_MS } from './connsets.mjs';
+import { isRedactedUrl } from './lists.mjs';
 import { loadConfig, connectorParitySettings } from '../config.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 
@@ -378,10 +379,18 @@ export async function runReady(ctx, o = {}) {
   };
 }
 
-const cname = (c) => `${c.name}${c.url ? ` ${c.url}` : ''}`;
-const sideOf = (a, e) => (e ? { acct: id8(a), count: e.connectors.length, eventAt: e.eventAt, settled: e.settled } : { acct: id8(a), count: null, eventAt: null, settled: null });
+/** A connector as ready prints it: name and URL; a URL that was redacted for display (it held a secret) is never printed, only `urlHidden` says so. */
+const shown = (c) => { const hidden = isRedactedUrl(c.url); return { name: c.name, url: c.url && !hidden ? c.url : null, ...(hidden ? { urlHidden: true } : {}) }; };
+const cname = (c) => `${c.name}${c.url && !isRedactedUrl(c.url) ? ` ${c.url}` : ''}`;
+const sideOf = (a, e) => (e ? { acct: id8(a), count: e.connectors.length, eventAt: e.eventAt, settled: e.settled, withheld: !!e.withheld } : { acct: id8(a), count: null, eventAt: null, settled: null, withheld: null });
+const ageDays = (e, now) => Math.floor((now - (Date.parse(e.eventAt) || 0)) / 86400000);
 
-/** Step 6: compares the two accounts' captured connector sets. Adds NO-GO reasons and WARN lines; returns the facts for the JSON and the text. */
+/**
+ * Step 6: compares the two accounts' captured connector sets. Adds NO-GO reasons and WARN lines; returns the facts for the JSON and the text.
+ * Both sets are judged. A set that is unsettled (captured soon after a sign-in, may be short), withheld (the app hid some entries) or stale (over
+ * 14 days) is no basis for a verdict that something is missing, so a TARGET like that gives a WARN naming what looks missing and no NO-GO (the
+ * target may already have them). A SOURCE like that may under-report what the loaded account has, so a GO on it carries a WARN too.
+ */
 function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   if (!loaded) { warn('connectors-unknown', 'connectors not compared: the loaded account is not known'); return null; }
   const { sets } = deps.sets(ctx, { signedIn: loaded, now, need: [loaded, target] });
@@ -389,27 +398,38 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   const tgt = sets.accounts[String(target).toLowerCase()] ?? null;
   if (!src) warn('connectors-unknown', `no captured connector set for the loaded account ${id8(loaded)}; connectors not compared`);
   if (!tgt) warn('connectors-unknown', `no captured connector set for account ${id8(target)} (it is only visible while that account is signed in); the post-switch check will tell`);
-  if (!src || !tgt) return { source: sideOf(loaded, src), target: sideOf(target, tgt), missing: [], waived: [], extra: [] };
+  if (!src || !tgt) return { compared: false, source: sideOf(loaded, src), target: sideOf(target, tgt), missing: [], waived: [], extra: [] };
   const d = diffSets(src, tgt, deps.waivers(ctx), target);
   const email = emailOf(deps.emails(), target);
   const addWhere = { where: 'claude.ai Settings > Connectors', email: email ?? null, org: id8(tgt.org) };
-  if (d.missing.length) why('connectors-missing', `account ${id8(target)} lacks ${d.missing.length} connector(s) the loaded account has: ${d.missing.map(cname).join(', ')}`);
+  const tgtStale = now - (Date.parse(tgt.eventAt) || 0) > STALE_CAPTURE_MS;
+  const srcStale = now - (Date.parse(src.eventAt) || 0) > STALE_CAPTURE_MS;
+  // the target's list decides a NO-GO only when it is a full, settled, recent capture
+  const tgtSolid = !!tgt.settled && !tgt.withheld && !tgtStale;
+  const shownMissing = d.missing.map(shown);
+  if (d.missing.length) {
+    if (tgtSolid) why('connectors-missing', `account ${id8(target)} lacks ${d.missing.length} connector(s) the loaded account has: ${shownMissing.map(cname).join(', ')}`);
+    else warn('connectors-missing-unconfirmed', `account ${id8(target)}'s connector set is not a settled, recent, full capture, so ${d.missing.length} connector(s) that look missing are not a NO-GO (check them in claude.ai Settings > Connectors): ${shownMissing.map(cname).join(', ')}`);
+  }
   if (!tgt.settled) warn('connectors-unsettled', `account ${id8(target)}'s connector set was captured soon after a sign-in and may be short`);
-  const age = now - (Date.parse(tgt.eventAt) || 0);
-  if (age > STALE_CAPTURE_MS) warn('connectors-stale-capture', `account ${id8(target)}'s connector set is ${Math.floor(age / 86400000)} days old`);
+  if (tgt.withheld) warn('connectors-withheld', `account ${id8(target)}'s connector set is shorter than the app's own count (the app withheld some entries), so it may be short`);
+  if (tgtStale) warn('connectors-stale-capture', `account ${id8(target)}'s connector set is ${ageDays(tgt, now)} days old`);
+  if (!src.settled) warn('connectors-source-unsettled', `the loaded account ${id8(loaded)}'s connector set was captured soon after a sign-in and may be short, so connectors may be missing that are not listed here`);
+  if (src.withheld) warn('connectors-source-withheld', `the loaded account ${id8(loaded)}'s connector set is shorter than the app's own count (the app withheld some entries), so connectors may be missing that are not listed here`);
+  if (srcStale) warn('connectors-source-stale-capture', `the loaded account ${id8(loaded)}'s connector set is ${ageDays(src, now)} days old, so it may lack connectors added since`);
   if (d.waived.length) warn('connectors-waived', `${d.waived.length} connector(s) waived for account ${id8(target)}: ${d.waived.map((w) => w.name).join(', ')}`);
-  const missing = d.missing.map((c) => ({ name: c.name, url: c.url, waived: false, add: addWhere }));
+  const missing = shownMissing.map((c) => ({ ...c, waived: false, add: addWhere }));
   let restore = null;
-  if (missing.length) {
-    try { restore = restoreInfo({ target, email, org: tgt.org, missing, shareState: deps.share() }); } catch { restore = null; }
+  if (missing.length && tgtSolid) {   // a restore plan only for a confirmed gap: it would send the person to add what is already there
+    try { restore = restoreInfo({ target, email, org: tgt.org, missing: d.missing, shareState: deps.share() }); } catch { restore = null; }
   }
   return {
-    source: sideOf(loaded, src), target: sideOf(target, tgt), missing,
-    waived: d.waived.map((w) => ({ name: w.name, url: w.url, since: w.since })), extra: d.extra, restore,
+    compared: true, confirmed: tgtSolid, source: sideOf(loaded, src), target: sideOf(target, tgt), missing,
+    waived: d.waived.map((w) => ({ ...shown(w), since: w.since })), extra: d.extra.map(shown), restore,
   };
 }
 
-/** Short plain lines: ids and counts only. */
+/** Short plain lines: verdict, reasons, WARN lines, then ids, counts, connector names, the configured email and org; never a record, uuid or secret URL. */
 export function formatReady(r) {
   const out = [r.verdict];
   for (const x of r.reasons) out.push(`  ${x.text}`);
