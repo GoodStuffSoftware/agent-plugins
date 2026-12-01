@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, statSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { mergeTasks, RUNTIME } from '../lib/accounts/tasks.mjs';
 import { tasksSkippedAtLimit, tasksDueCatchUp, taskIsDue } from '../lib/accounts/lists.mjs';
@@ -42,8 +42,10 @@ test('gap 1: the loaded folder ends a live pass holding the merged run state', (
   // B (the account just left) ran t1 and t2; A, the loaded folder, still shows the old state
   const later = [iso(NOW - 7200_000), iso(NOW - 3600_000)];
   putTasks(w.fB.path, [makeTask('t1', { lastRunAt: later[0], lastScheduledFor: later[0] }), makeTask('t2', { lastRunAt: later[1] })], {}, 2_000);
+  const mtimeBefore = statSync(w.fileOf(w.fA)).mtimeMs;
   const rep = w.liveA();
   assert.ok(rep.written.includes(w.fA.key), 'the loaded folder was written');
+  assert.ok(Math.abs(statSync(w.fileOf(w.fA)).mtimeMs - mtimeBefore) < 5, 'the run-state write keeps the file\'s mtime (it must not decide the next conflict check)');
   const a = Object.fromEntries(w.tasksOf(w.fA).map((t) => [t.id, t]));
   assert.equal(a.t1.lastRunAt, later[0]);
   assert.equal(a.t1.lastScheduledFor, later[0]);
@@ -77,6 +79,65 @@ test('gap 1: a change the app makes to the loaded file during the pass survives'
   assert.equal(a[0].displayName, 'edited again', 'the app\'s newest edit is kept');
   assert.equal(a[0].lastRunAt, iso(NOW - 3600_000), 'and the run state is merged into it');
   assert.ok(rep.written.includes(w.fA.key));
+});
+
+test('gap 1: the app saves in the gap between our temp write and the rename: its file survives, nothing is overwritten', () => {
+  const w = world();
+  putTasks(w.fA.path, [makeTask('t1')], {}, 1_000);
+  putTasks(w.fB.path, [makeTask('t1')], {}, 1_000);
+  w.full();
+  putTasks(w.fB.path, [makeTask('t1', { lastRunAt: iso(NOW - 3600_000) })], {}, 2_000);
+  const stages = [];
+  w.liveA({
+    testHook: (stage, info) => {
+      if (stage.startsWith('tasks-runstate')) stages.push(`${stage}:${info.attempt}`);
+      // the temp file is written and synced; the app replaces its file before our last compare
+      if (stage === 'tasks-runstate-tmp-written' && info.attempt === 0) {
+        putTasks(w.fA.path, [makeTask('t1', { displayName: 'saved in the gap' }), makeTask('fresh', { displayName: 'made in the gap' })], {}, 3_000);
+      }
+    },
+  });
+  assert.deepEqual(stages.filter((s) => s.startsWith('tasks-runstate-tmp-written')), ['tasks-runstate-tmp-written:0', 'tasks-runstate-tmp-written:1'], 'the second try ran on the app\'s copy');
+  const a = w.tasksOf(w.fA);
+  assert.deepEqual(a.map((t) => t.id), ['t1', 'fresh'], 'the app\'s save was not overwritten');
+  assert.equal(a[0].displayName, 'saved in the gap');
+  assert.equal(a[0].lastRunAt, iso(NOW - 3600_000), 'the run state is raised on the app\'s copy');
+});
+
+test('gap 1: a rename that fails (the app holds the file) leaves the write owed; it does not throw', () => {
+  const w = world();
+  putTasks(w.fA.path, [makeTask('t1')], {}, 1_000);
+  putTasks(w.fB.path, [makeTask('t1')], {}, 1_000);
+  w.full();
+  putTasks(w.fB.path, [makeTask('t1', { lastRunAt: iso(NOW - 3600_000) })], {}, 2_000);
+  let rep;
+  assert.doesNotThrow(() => {
+    rep = w.liveA({
+      testHook: (stage) => {
+        // a rename onto a directory fails (EPERM on Windows, EISDIR elsewhere), as a rename onto a held file does
+        if (stage === 'tasks-runstate-compared') { rmSync(w.fileOf(w.fA)); mkdirSync(w.fileOf(w.fA)); }
+      },
+    });
+  });
+  assert.ok(!rep.written.includes(w.fA.key));
+  assert.ok(rep.owed.some((o) => o.folder === w.fA.key), 'the write is owed to the full pass');
+  assert.equal(rep.pending, true);
+  assert.equal(readdirSync(w.fA.path).filter((n) => n.startsWith('.session-sync-link-')).length, 0, 'no temp file is left behind');
+});
+
+test('gap 1: when the app already holds the merged run state, its text is not recorded as ours', () => {
+  const w = world();
+  putTasks(w.fA.path, [makeTask('t1')], {}, 1_000);
+  putTasks(w.fB.path, [makeTask('t1')], {}, 1_000);
+  w.full();
+  const ran = iso(NOW - 3600_000);
+  putTasks(w.fB.path, [makeTask('t1', { lastRunAt: ran })], {}, 2_000);
+  delete w.state.tasksWritten[w.fA.key];
+  const rep = w.liveA({
+    testHook: (stage) => { if (stage === 'tasks-planned') putTasks(w.fA.path, [makeTask('t1', { lastRunAt: ran })], {}, 3_000); },
+  });
+  assert.ok(!rep.written.includes(w.fA.key));
+  assert.equal(w.state.tasksWritten[w.fA.key], undefined);
 });
 
 test('gap 1: definitions are byte-identical apart from run-state fields; no task is added, dropped or reordered', () => {

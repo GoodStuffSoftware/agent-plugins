@@ -149,7 +149,7 @@ test('0.5.19: agent-companion state and ci-budget are excluded from the scan and
     assert.ok(tree['projects/p/s.jsonl']);
     assert.ok(tree['local-agent-mode-sessions/x/local_1.json']);
     const ex = resolveAll().excludes;
-    assert.ok(ex.includes('agent-companion/state/**') && ex.includes('agent-companion/ci-budget/**'));
+    assert.ok(ex.includes('/agent-companion/state/**') && ex.includes('/agent-companion/ci-budget/**'));
     assert.ok(!ex.some((e) => /^(projects|local-agent-mode-sessions)/.test(e)));
   } finally { cleanup(root); }
 });

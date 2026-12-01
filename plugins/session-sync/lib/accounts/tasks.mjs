@@ -88,7 +88,7 @@ export function runStateText(own, merged, runtime = RUNTIME) {
       const mv = m[f];
       if (mv === undefined || mv === null) continue;
       const ov = t[f];
-      const raise = ov === undefined || ov === null || (Number.isFinite(toMs(mv)) && toMs(mv) > toMs(ov));
+      const raise = Number.isFinite(toMs(mv)) && (ov === undefined || ov === null || toMs(mv) > toMs(ov));
       if (!raise || ov === mv) continue;
       if (out === t) out = { ...t };
       out[f] = mv;
@@ -103,8 +103,10 @@ export function runStateText(own, merged, runtime = RUNTIME) {
 /**
  * Write the loaded folder's run state. The desktop app owns this file while it runs and replaces it by tmp + rename, so the file is
  * RE-READ here (what the pass read earlier may be old), the run state is raised on that fresh copy, and the write is skipped when it
- * changes nothing. The file is read once more just before the rename; a change in between (the app saved) starts over, three tries
- * at most, then the write stays owed to the full pass. The rename is atomic and the old file is backed up first.
+ * changes nothing. The file is compared once more by the guard that runs immediately before the rename (after the temp file is written
+ * and synced); a change in between (the app saved) starts over on the app's copy, three tries at most, then the write stays owed to
+ * the full pass. Only the gap between that last read and the rename itself stays open. The rename is atomic and the old file is
+ * backed up first. A backup or rename failure (the app holds the file) is not an error of the pass: the write stays owed.
  */
 function writeRunState(p, spec, merged, { ctx, state, guard, hook }) {
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -112,18 +114,34 @@ function writeRunState(p, spec, merged, { ctx, state, guard, hook }) {
     if (fresh.bad || !fresh.exists) return { status: 'skipped' };
     const text = runStateText(fresh, merged);
     hook?.('tasks-runstate-read', { file: fresh.file, attempt });
-    if (text === fresh.text) { state.tasksWritten[p.F.key] = sha(text); return { status: 'unchanged' }; }
-    tickMutation();
-    backupCopy(ctx, fresh.file, { reason: `${spec.name}-merge`, folder: p.F.key, name: `${spec.name}-${p.F.acct}-${p.F.org}.json` });
-    let again = null;
-    try { again = readFileSync(fresh.file, 'utf8'); } catch { return { status: 'skipped' }; }
-    if (again !== fresh.text) continue;                    // the app saved while we worked: start over on its copy
-    writeTextAtomic(fresh.file, text, { guard: () => guard?.(spec.name, p.F.key) });
+    if (text === fresh.text) return { status: 'unchanged' };
+    try {
+      tickMutation();
+      backupCopy(ctx, fresh.file, { reason: `${spec.name}-merge`, folder: p.F.key, name: `${spec.name}-${p.F.acct}-${p.F.org}.json` });
+      writeTextAtomic(fresh.file, text, {
+        mtimeMs: fresh.mtimeMs || undefined,                 // keep the file's mtime: it must not decide the next full pass's conflict check
+        guard: () => {
+          hook?.('tasks-runstate-tmp-written', { file: fresh.file, attempt });
+          let again;
+          try { again = readFileSync(fresh.file, 'utf8'); } catch { throw new AppSavedError('gone'); }
+          if (again !== fresh.text) throw new AppSavedError('changed');   // the app saved while we worked
+          guard?.(spec.name, p.F.key);
+          hook?.('tasks-runstate-compared', { file: fresh.file, attempt });
+        },
+      });
+    } catch (e) {
+      if (e instanceof AppSavedError) continue;              // start over on the app's copy
+      if (typeof e?.code === 'string') return { status: 'owed' };   // EPERM, EBUSY, EACCES ...: the app holds the file; owed to the full pass
+      throw e;
+    }
     state.tasksWritten[p.F.key] = sha(text);
     return { status: 'written' };
   }
   return { status: 'owed' };
 }
+
+/** Thrown from the pre-rename guard when the app saved the file after we read it. */
+class AppSavedError extends Error {}
 
 /**
  * @param {Array}  group

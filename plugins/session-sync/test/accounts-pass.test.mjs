@@ -6,7 +6,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync,
+  readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, rmSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -220,6 +220,26 @@ test("S5 live pass: after an in-app switch A -> B, B's task run reaches A's file
   w.sim.setApp({ running: true, signedIn: A, startedAtMs: started });         // switch back: the scheduler re-reads A's file
   const fired = w.sim.catchUp(join(w.fA.path, 'scheduled-tasks.json'), now) ?? [];
   assert.equal(fired.includes('tA'), false, 'the slot B already ran must not fire again');   // tB never ran anywhere: it may fire
+});
+
+test('0.5.19 live pass: a rename that fails on the loaded task file is owed, not thrown, and the backlog still merges', async () => {
+  const w = world();
+  assert.equal((await link(w.ctx, {})).ok, true);
+  w.sim.setApp({ running: true, signedIn: A, startedAtMs: w.clock.tick() });
+  w.sim.runTask(w.fB, 'tB', w.clock.tick());                                  // B's task ran: A (loaded) needs the run state
+  putBacklog(w.fA.path, [{ id: 'bA', title: 'backlog A' }, { id: 'bNew', title: 'new in A' }], 1, w.clock.tick());
+  const tasksFile = join(w.fA.path, 'scheduled-tasks.json');
+  const rep = await livePass(w.ctx, {
+    testHook: (stage) => {
+      // the app holds the file: a rename onto a directory fails the same way (EPERM on Windows, EISDIR elsewhere)
+      if (stage === 'tasks-runstate-compared') { rmSync(tasksFile); mkdirSync(tasksFile); }
+    },
+  });
+  assert.equal(rep.ok, true, JSON.stringify(rep));
+  assert.ok(rep.tasks.owed.some((o) => o.folder === w.fA.key), 'the run-state write is owed to the full pass');
+  assert.equal(rep.owed, true);
+  assert.equal(loadState(w.ctx).fullPassOwed, true);
+  assert.ok(readJsonFile(join(w.fB.path, 'backlog', 'tasks.json')).items.some((i) => i.id === 'bNew'), 'the backlog merge after the tasks merge still ran');
 });
 
 /* ---------------------------------------------------------------- unlink (T16) */

@@ -141,8 +141,8 @@ export function resolveAll() {
       'statsig/**',
       'shell-snapshots/**',
       // agent-companion working files change mid-copy and cause most sync.log errors
-      'agent-companion/state/**',
-      'agent-companion/ci-budget/**',
+      '/agent-companion/state/**',
+      '/agent-companion/ci-budget/**',
     ],
   };
 }

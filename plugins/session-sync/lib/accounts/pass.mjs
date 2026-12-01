@@ -204,7 +204,7 @@ export async function livePass(ctx, o = {}) {
       // The scheduler holds ONE task file and drops it on a switch, so a just-left folder's scheduled-tasks.json is not written, and a
       // loaded folder's only in its run state (last run times; a re-read, atomic write that is skipped when nothing changes, so a
       // catch-up another folder already recorded is not run twice, S5). Every other folder gets the whole merge at once.
-      rep.tasks = mergeTasks(group, { mode: 'live', ctx, state, live: pinned, loaded: roles.loaded });
+      rep.tasks = mergeTasks(group, { mode: 'live', ctx, state, live: pinned, loaded: roles.loaded, testHook: o.testHook });
       rep.backlog = mergeBacklog(group, { mode: 'live', ctx, state, live: pinned });
       rep.settings = mergeSettings(group, { mode: 'live', ctx, state, signedIn: app.signedIn });
       rep.memory = mergeCoworkMemory(group, { mode: 'live', ctx, state });
