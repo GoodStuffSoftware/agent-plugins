@@ -29,6 +29,9 @@ import { heldConversations } from './report.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
+import { ensureSets, readWaivers, diffSets, STALE_CAPTURE_MS } from './connsets.mjs';
+import { loadConfig } from '../config.mjs';
+import { emailOf } from '../artifacts.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const IN_USE = '.in_use';
@@ -273,10 +276,13 @@ export async function runReady(ctx, o = {}) {
   const self = o.self ?? { kind: 'self', path: SELF_ROOT, version: PLUGIN_VERSION ?? '' };
   const deps = {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
-    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x), ...(o.deps ?? {}),
+    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
+    sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {}, ...(o.deps ?? {}),
   };
   const reasons = [];
+  const warnings = [];
   const why = (code, text) => reasons.push({ code, text });
+  const warn = (code, text) => warnings.push({ code, text });
 
   const folders = listFolders(ctx.store);
   const state = loadState(ctx);
@@ -350,10 +356,41 @@ export async function runReady(ctx, o = {}) {
   try { rc = await deps.rcNames(ctx, { ...(o.rc ?? {}), appRunning: app.running, now }); } catch (e) { rc = { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
   if (rc?.attention) why('rc-sweep-missing', `Remote Control names: ${rc.attentionWhy}`);
 
+  // 6 (0.5.21): the connectors the loaded account has and the target lacks (from the app's refresh log, not from copied records)
+  let connectors = null;
+  try { connectors = connectorParity(ctx, { loaded, target, now, deps, why, warn }); } catch (e) { warn('connectors-unknown', `connector check failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
+  };
+}
+
+const cname = (c) => `${c.name}${c.url ? ` ${c.url}` : ''}`;
+const sideOf = (a, e) => (e ? { acct: id8(a), count: e.connectors.length, eventAt: e.eventAt, settled: e.settled } : { acct: id8(a), count: null, eventAt: null, settled: null });
+
+/** Step 6: compares the two accounts' captured connector sets. Adds NO-GO reasons and WARN lines; returns the facts for the JSON and the text. */
+function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
+  if (!loaded) { warn('connectors-unknown', 'connectors not compared: the loaded account is not known'); return null; }
+  const { sets } = deps.sets(ctx, { signedIn: loaded, now, need: [loaded, target] });
+  const src = sets.accounts[String(loaded).toLowerCase()] ?? null;
+  const tgt = sets.accounts[String(target).toLowerCase()] ?? null;
+  if (!src) warn('connectors-unknown', `no captured connector set for the loaded account ${id8(loaded)}; connectors not compared`);
+  if (!tgt) warn('connectors-unknown', `no captured connector set for account ${id8(target)} (it is only visible while that account is signed in); the post-switch check will tell`);
+  if (!src || !tgt) return { source: sideOf(loaded, src), target: sideOf(target, tgt), missing: [], waived: [], extra: [] };
+  const d = diffSets(src, tgt, deps.waivers(ctx), target);
+  const email = emailOf(deps.emails(), target);
+  const addWhere = { where: 'claude.ai Settings > Connectors', email: email ?? null, org: id8(tgt.org) };
+  if (d.missing.length) why('connectors-missing', `account ${id8(target)} lacks ${d.missing.length} connector(s) the loaded account has: ${d.missing.map(cname).join(', ')}`);
+  if (!tgt.settled) warn('connectors-unsettled', `account ${id8(target)}'s connector set was captured soon after a sign-in and may be short`);
+  const age = now - (Date.parse(tgt.eventAt) || 0);
+  if (age > STALE_CAPTURE_MS) warn('connectors-stale-capture', `account ${id8(target)}'s connector set is ${Math.floor(age / 86400000)} days old`);
+  if (d.waived.length) warn('connectors-waived', `${d.waived.length} connector(s) waived for account ${id8(target)}: ${d.waived.map((w) => w.name).join(', ')}`);
+  return {
+    source: sideOf(loaded, src), target: sideOf(target, tgt),
+    missing: d.missing.map((c) => ({ name: c.name, url: c.url, waived: false, add: addWhere })),
+    waived: d.waived.map((w) => ({ name: w.name, url: w.url, since: w.since })), extra: d.extra,
   };
 }
 
@@ -361,6 +398,7 @@ export async function runReady(ctx, o = {}) {
 export function formatReady(r) {
   const out = [r.verdict];
   for (const x of r.reasons) out.push(`  ${x.text}`);
+  for (const x of r.warnings ?? []) out.push(`WARN ${x.text}`);
   out.push(`target ${r.target} (loaded ${r.loaded ?? 'unknown'}); newest copy ${r.newest.version}`);
   for (const c of r.copies) {
     const where = c.kind === 'desktop' ? `app ${c.acct}/${c.org}` : 'cache';
@@ -370,6 +408,11 @@ export function formatReady(r) {
   out.push(`waiter ${w.before.alive ? (w.before.version ?? '?') : 'none'} -> ${w.after.alive ? (w.after.version ?? '?') : 'none'}`);
   out.push(`behind copies: target ${r.behind.target}, source ${r.behind.source}${r.behind.target ? ` (${r.behind.targetIds.slice(0, 10).join(', ')})` : ''}`);
   out.push(`mid-turn: ${r.midTurn.length ? r.midTurn.map((m) => m.id).join(', ') : 'none'}`);
+  const cp = r.connectors;
+  if (cp?.source?.count !== null && cp?.target?.count !== null && cp) {
+    out.push(`connectors: target ${cp.target.acct} has ${cp.target.count} of ${cp.source.count} (missing ${cp.missing.length}, waived ${cp.waived.length})`);
+    for (const m of cp.missing) out.push(`  add ${cname(m)}: ${m.add.where}, signed in as ${m.add.email ?? `the ${cp.target.acct} account's email`}${m.add.org ? `, org ${m.add.org}` : ''}`);
+  }
   out.push(...formatRcNames(r.rc));
   out.push(`${r.elapsedMs} ms`);
   return out;
