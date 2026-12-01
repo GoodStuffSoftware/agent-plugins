@@ -58,13 +58,25 @@ export function parseIdentityLog(text) {
   return out;
 }
 
+/** Per log path: the parse of the last read, and the size and mtime it was read at. The waiter looks at the history on every poll; an unchanged log is not read again. */
+const seedCache = new Map();
+let seedReads = 0;
+/** How many times a log has actually been read and parsed (a test hook: the steady-state poll must not add to it). */
+export const logSeedReads = () => seedReads;
+
 function readLogSeed(rcLog) {
   if (!rcLog) return [];
   let fd; try { fd = openSync(rcLog, 'r'); } catch { return []; }
   try {
-    const size = fstatSync(fd).size; const len = Math.min(size, 16 * 1024 * 1024);
+    const st = fstatSync(fd);
+    const hit = seedCache.get(rcLog);
+    if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.entries.map((e) => ({ ...e }));
+    const size = st.size; const len = Math.min(size, 16 * 1024 * 1024);
     const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, size - len);
-    return parseIdentityLog(buf.toString('utf8'));
+    seedReads++;
+    const entries = parseIdentityLog(buf.toString('utf8'));
+    seedCache.set(rcLog, { size, mtimeMs: st.mtimeMs, entries });
+    return entries.map((e) => ({ ...e }));
   } catch { return []; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }
 

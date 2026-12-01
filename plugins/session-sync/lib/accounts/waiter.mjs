@@ -36,7 +36,7 @@ import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
-import { queueBouncedRepairs } from './rcrepair.mjs';
+import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
@@ -464,6 +464,25 @@ export async function runWaiter(ctx, o = {}) {
       finally { w.sweeping = false; }
     })();
   };
+  /**
+   * 0.5.20: kept turn-end requests (rc-turn-end/<cli>.json) whose session is idle. A request is kept when its helper was refused (the accounts
+   * lock was busy) or when no turn of that session ended since it was queued; an idle session never has a next turn, so the waiter serves it
+   * (the repair itself refuses a session that is mid-turn, and that session's own Stop hook serves it then). One at a time, in the background.
+   * `w.turnEnd` is the promise.
+   */
+  const turnEndLook = () => {
+    if (w.turnEnding || !rcCfg()) return;
+    let id = null;
+    try { id = dueTurnEndRequests(ctx).find((x) => !(clock() < (w.turnEndNext.get(x) ?? 0))) ?? null; } catch { return; }
+    if (!id) return;
+    w.turnEnding = true; w.turnEndNext.set(id, clock() + TURN_END_WAITER_GAP_MS);
+    o.log?.(`waiter: kept turn-end request for ${id.slice(0, 8)}: serving it`);
+    w.turnEnd = (async () => {
+      try { await serveTurnEndRequest(ctx, id, { projects: o.rcOpts?.projects, rcLog: o.rcOpts?.rcLog, platform: ctx.platform, log: (l) => o.log?.(l), ...(o.turnEndOpts ?? {}) }); }
+      catch (e) { o.log?.(`waiter: turn-end request failed: ${e?.message ?? e}`); }
+      finally { w.turnEnding = false; }
+    })();
+  };
   const switchSweep = sweepLook;   // the switch seen by this watcher's own pass is a hint: the record on disk decides
   /**
    * Sessions started from claude.ai under another account (rcspawn.mjs). While the app runs: detect and report only ("pending, fixed at the
@@ -501,7 +520,8 @@ export async function runWaiter(ctx, o = {}) {
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
-    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0 };
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0,
+    turnEnd: null, turnEnding: false, turnEndNext: new Map() };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
   /** The accounts are not linked and nothing asks for a link: this watcher only does the Remote Control restore. */
@@ -572,7 +592,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running) sweepLook();   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
+      if (app.running) { sweepLook(); turnEndLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 

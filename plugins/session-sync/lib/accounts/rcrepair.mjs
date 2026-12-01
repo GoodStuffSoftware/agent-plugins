@@ -15,7 +15,7 @@
  *
  * Test seams: o.listProcs (async () => [{pid, ids, resume}] | null), o.stopPids ((pids) => any), o.acct, o.projects, o.now, o.rcLog.
  */
-import { copyFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
@@ -206,8 +206,10 @@ const RETRY_REASONS = new Set(['locked', 'unknown-processes', 'cli-still-live', 
 
 /**
  * The helper: wait, then the existing `--stop-cli` repair for the request's conversation, then delete the request. A mid-turn refusal (the
- * app has not yet marked the turn as ended) is retried a few times, TURN_END_DELAY_MS apart.
- * o: { cliSessionId, delayMs, midTurnTries (5), sleep(ms), log(line), + rcRepair's seams: listProcs, stopPids, acct, projects, now, rcLog, platform }
+ * app has not yet marked the turn as ended) is retried a few times, TURN_END_DELAY_MS apart. A refusal because another pass holds the accounts
+ * lock (several helpers end at once, or a sweep runs) is retried too, with growing waits and jitter, for up to TURN_END_LOCK_WAIT_MS: an idle
+ * session has no next turn to try again at (0.5.20).
+ * o: { cliSessionId, delayMs, midTurnTries (5), lockWaitMs (90 s), random() (jitter seam), sleep(ms), log(line), + rcRepair's seams: listProcs, stopPids, acct, projects, now, rcLog, platform }
  * @returns {Promise<{ran:boolean, reason?:string, result?:object}>}
  */
 export async function runTurnEnd(ctx, o = {}) {
@@ -218,17 +220,73 @@ export async function runTurnEnd(ctx, o = {}) {
   if (!req || req.cliSessionId !== id) return { ran: false, reason: 'no-request' };
   const sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   await sleep(o.delayMs ?? TURN_END_DELAY_MS);
-  const { cliSessionId: _a, delayMs: _b, midTurnTries: _c, sleep: _d, ...seams } = o;
-  let r = null;
-  for (let i = 0; i < Math.max(1, o.midTurnTries ?? 5); i++) {
-    r = await rcRepair(ctx, { ...seams, id, stopCli: true, force: req.force === true, log });
-    if (r.reason !== 'mid-turn') break;
-    await sleep(o.delayMs ?? TURN_END_DELAY_MS);
+  const { cliSessionId: _a, delayMs: _b, midTurnTries: _c, sleep: _d, lockWaitMs: _e, random: _f, ...seams } = o;
+  const lockWaitMs = o.lockWaitMs ?? TURN_END_LOCK_WAIT_MS;
+  const random = o.random ?? Math.random;
+  let r = null; let lockWaited = 0; let lockTries = 0; let backoff = 1000;
+  for (;;) {
+    for (let i = 0; i < Math.max(1, o.midTurnTries ?? 5); i++) {
+      r = await rcRepair(ctx, { ...seams, id, stopCli: true, force: req.force === true, log });
+      if (r.reason !== 'mid-turn') break;
+      await sleep(o.delayMs ?? TURN_END_DELAY_MS);
+    }
+    if (r.reason !== 'locked' || lockWaited >= lockWaitMs) break;
+    const wait = Math.round(backoff * (0.5 + random()));   // 0.5x to 1.5x: helpers that collided do not collide again
+    await sleep(wait);
+    lockWaited += wait; lockTries++; backoff = Math.min(backoff * 2, 10_000);
   }
+  if (lockTries) log(`rc-turn-end: ${id.slice(0, 8)}: the accounts lock was busy, ${lockTries} retr${lockTries === 1 ? 'y' : 'ies'} over ${Math.round(lockWaited / 1000)} s`);
   const keep = !r.ok && RETRY_REASONS.has(r.reason);
   if (!keep) removeTurnEndRequest(ctx, id);
   log(`rc-turn-end: ${id.slice(0, 8)}: ${r.ok ? r.status : `refused (${r.reason})`}${keep ? ', request kept for the next turn' : ''}`);
   return { ran: true, result: r, kept: keep };
+}
+
+/** How long a helper keeps retrying a busy accounts lock before it keeps the request. */
+export const TURN_END_LOCK_WAIT_MS = 90 * 1000;
+/** The waiter serves a kept request itself, at most this many times (looks that find the session mid-turn do not count). */
+export const TURN_END_WAITER_MAX_TRIES = 5;
+/** The waiter looks at a kept request again no sooner than this after its own try (the waiter keeps the time in memory). */
+export const TURN_END_WAITER_GAP_MS = 2 * 60 * 1000;
+
+/**
+ * 0.5.20: the requests the waiter may serve now. A request that is kept (its helper was refused, or no turn of that session ended since it
+ * was queued) is no longer left for a next turn that an idle session never has. Expired requests are dropped. Not due: a helper started by the
+ * hook is in flight (TURN_END_GAP_MS), or the waiter already tried TURN_END_WAITER_MAX_TRIES times. Never throws.
+ * @returns {string[]} CLI session ids, oldest request first
+ */
+export function dueTurnEndRequests(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const due = [];
+  try {
+    for (const name of readdirSync(turnEndDir(ctx))) {
+      const m = /^(.+)\.json$/.exec(name);
+      if (!m || !SAFE_ID.test(m[1])) continue;
+      const id = m[1].toLowerCase();
+      const req = readJson(turnEndFile(ctx, id), null);
+      if (!req || req.cliSessionId !== id) continue;
+      if (!(now - req.at < TURN_END_MAX_AGE_MS)) { removeTurnEndRequest(ctx, id); continue; }
+      if ((req.waiterTries ?? 0) >= TURN_END_WAITER_MAX_TRIES) continue;
+      if (now - (req.launchedAt ?? 0) < TURN_END_GAP_MS) continue;
+      due.push({ id, at: req.at });
+    }
+  } catch { /* no folder: nothing is queued */ }
+  return due.sort((a, b) => a.at - b.at).map((d) => d.id);
+}
+
+/**
+ * Serve one kept request from the waiter: the helper's work without the 2 s wait. A session that is mid-turn is refused by the repair itself
+ * (its own Stop hook serves it then); any other kept refusal counts as one waiter try. o: runTurnEnd's seams.
+ */
+export async function serveTurnEndRequest(ctx, id, o = {}) {
+  const r = await runTurnEnd(ctx, { ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });
+  try {
+    if (r.kept && r.result?.reason !== 'mid-turn') {
+      const req = readJson(turnEndFile(ctx, id), null);
+      if (req && req.cliSessionId === String(id).toLowerCase()) writeJsonAtomic(turnEndFile(ctx, id), { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+    }
+  } catch { /* the count is a bound, not a promise */ }
+  return r;
 }
 
 /**

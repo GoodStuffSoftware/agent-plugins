@@ -10,8 +10,8 @@ import { mkdirSync, writeFileSync, existsSync, appendFileSync, unlinkSync, rmSyn
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime, treeHashes } from './fixtures/store.mjs';
 import { lastBridgeEntry } from '../lib/accounts/rcrestore.mjs';
-import { switchHistoryFile, readSweepDone, writeSweepDone, sweepRanFor, sweepDoneFile, SWEEP_SECOND_MS, SWEEP_ATTENTION_MS } from '../lib/accounts/rclinks.mjs';
-import { rcNameStatus, formatRcNames, writeTurnEndRequest } from '../lib/accounts/rcrepair.mjs';
+import { switchHistoryFile, readSweepDone, writeSweepDone, sweepRanFor, sweepDoneFile, logSeedReads, SWEEP_SECOND_MS, SWEEP_ATTENTION_MS } from '../lib/accounts/rclinks.mjs';
+import { rcNameStatus, formatRcNames, writeTurnEndRequest, turnEndFile, dueTurnEndRequests, TURN_END_WAITER_MAX_TRIES } from '../lib/accounts/rcrepair.mjs';
 import { runReady, formatReady } from '../lib/accounts/ready.mjs';
 import { emptyState, saveState, resetMutations } from '../lib/accounts/state.mjs';
 import { formatStatus } from '../lib/accounts/report.mjs';
@@ -202,6 +202,71 @@ test('R8 the switch sweep clears a link older than rcRestore.days (the periodic 
   await watch(w, { extra: WIDE, rcOpts, steps: 14 });
   assert.equal(lastBridgeEntry(old).bridgeSessionId, '', 'older than rcRestore.days: cleared by the switch sweep');
   assert.equal(readFileSync(liveTp, 'utf8'), liveBefore, 'a session with a live CLI is never written');
+});
+
+test('R14 steady state: a lagging switch history re-reads the app log only when the log changed, never on a poll with no change', async () => {
+  const w = world();
+  // the history lags: it ends with OLD, the app is signed in as ME, and the app's own log says when that began (the log's local clock)
+  writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(SWITCH - 30 * DAY), acct: OLD }]));
+  const pad = (n) => String(n).padStart(2, '0');
+  const d = new Date(SWITCH);
+  const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const rcLog = join(w.root, 'remote-control.log');
+  const line = `${stamp} [info] start identity=${uuid('9', 1)}:${ME}\n`;
+  writeFileSync(rcLog, line);
+  const before = logSeedReads();
+  const rec = recorder();
+  await watch(w, { liveRelinkFn: rec.fn, extra: WIDE, rcOpts: { rcLog }, steps: 20 });
+  assert.equal(sweeps(rec.calls), 1, 'the switch seen only through the log is still swept');
+  assert.equal(logSeedReads() - before, 1, 'twenty polls, one read of the log');
+  // the log grows (the app wrote a line): the next look reads it again, once
+  appendFileSync(rcLog, `${stamp} [info] other line\n`);
+  const mid = logSeedReads();
+  await watch(w, { liveRelinkFn: recorder().fn, extra: WIDE, rcOpts: { rcLog }, steps: 10, keepState: true });
+  assert.equal(logSeedReads() - mid, 1);
+});
+
+/* ------------------------------------------------------------------ kept turn-end requests (0.5.20) */
+
+/** A stale-link session with its CLI conversation id set, idle or mid-turn. */
+function repairable(w, n, { running = false } = {}) {
+  const tp = session(w, n, { link: `cse_dead${n}`, nhb: true, at: '2026-11-17T06:10:00.000Z' });   // a gone-bounce link: noHistoryBackfill
+  putRecord(w.folder.path, n, { title: `Session ${n}`, cliSessionId: cli(n), cwd: `C:\\synthetic\\project-${n}`, isRunning: running, lastActivityAt: iso(NOW - 3600_000), remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`] });
+  return tp;
+}
+const fakeProcs = (list) => { const st = { list, stopped: [] }; return { st, listProcs: async () => st.list.map((p) => ({ ...p })), stopPids: (pids) => { st.stopped.push(...pids); st.list = st.list.filter((p) => !pids.includes(p.pid)); return pids; } }; };
+
+test('R15 the waiter serves a kept request of an idle session itself (no next turn needed) and leaves a mid-turn session to its own Stop hook', async () => {
+  const w = world();
+  const idle = repairable(w, 1);
+  const busy = repairable(w, 2, { running: true });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: sid(1), now: NOW - 1000 });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(2), session: sid(2), now: NOW - 500 });
+  const p = fakeProcs([{ pid: 111, ids: [cli(1)], resume: [cli(1)] }, { pid: 222, ids: [cli(2)], resume: [cli(2)] }]);
+  const busyBefore = readFileSync(busy, 'utf8');
+  const logs = await watch(w, { liveRelinkFn: recorder().fn, extra: { ...WIDE, turnEndOpts: { listProcs: p.listProcs, stopPids: p.stopPids, sleep: async () => {} } }, steps: 20 });
+  await new Promise((r) => setTimeout(r, 200));   // the serve runs in the background (a waiter that stops does not wait for it)
+  assert.equal(lastBridgeEntry(idle).bridgeSessionId, '', `the idle session was cleared without waiting for a turn\n${logs.join('\n')}`);
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false, 'its request is gone');
+  assert.deepEqual(p.st.stopped, [111], 'only the idle session\'s CLI was stopped');
+  assert.equal(readFileSync(busy, 'utf8'), busyBefore, 'the mid-turn session is untouched');
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(2))), true, 'and its request waits for its own turn end');
+  assert.equal(JSON.parse(readFileSync(turnEndFile(w.ctx, cli(2)), 'utf8')).waiterTries ?? 0, 0, 'a mid-turn look is not a try');
+  assert.equal(logs.filter((l) => /kept turn-end request for/.test(l)).length >= 2, true);
+});
+
+test('R16 dueTurnEndRequests: an in-flight helper, an exhausted request and an expired request are not due; the expired one is dropped', () => {
+  const w = world();
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: null, now: NOW - 1000 });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(2), session: null, now: NOW - 1000 });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(3), session: null, now: NOW - 1000 });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(4), session: null, now: NOW - 7 * 3600_000 });
+  const edit = (n, patch) => { const f = turnEndFile(w.ctx, cli(n)); writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), ...patch })); };
+  edit(2, { launchedAt: NOW - 10_000 });
+  edit(3, { waiterTries: TURN_END_WAITER_MAX_TRIES });
+  assert.deepEqual(dueTurnEndRequests(w.ctx), [cli(1)]);
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(4))), false, 'the expired one is dropped');
+  assert.deepEqual(dueTurnEndRequests(world().ctx), [], 'no folder, nothing due');
 });
 
 /* ------------------------------------------------------------------ the report */
