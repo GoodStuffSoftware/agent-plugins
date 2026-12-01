@@ -67,7 +67,7 @@ test('T23 lists: what the current account lacks, newest first, deduplicated, red
   const v = out.views[0];
   assert.equal(v.account, B.slice(0, 8));
   assert.deepEqual(v.connectorsMissing.map((c) => c.name), ['Wiki', 'Tracker'], 'newest lastActivityAt first; Docs (same URL, trailing slash) is not missing');
-  assert.equal(v.connectorsMissing[1].url, 'https://tracker.example.test/mcp/<redacted>', 'token-like path segment redacted; no query, no fragment');
+  assert.equal(v.connectorsMissing[1].url, 'https://tracker.example.test/<redacted>', 'a query hides the whole path; no fragment');
   assert.deepEqual(v.artifactsFromOthers.map((a) => a.url), [
     'https://claude.ai/public/artifacts/ccc', 'https://claude.ai/public/artifacts/aaa', 'https://claude.ai/public/artifacts/ddd',
   ], 'newest first, undated last; the current account\'s own artifact and the non-claude.ai URL are dropped');
@@ -110,7 +110,7 @@ test('T23 status text: counts and a short list, the secrets stay out, --all lift
   const st = collectStatus(w.ctx, { probe: false });
   const text = formatStatus({ ...st, lists: accountLists(w.ctx, w.folders, w.state, { signedIn: B }) }).join('\n');
   assert.match(text, /Connectors missing: 2/);
-  assert.match(text, /Tracker \(https:\/\/tracker\.example\.test\/mcp\/<redacted>\)/);
+  assert.match(text, /Tracker \(https:\/\/tracker\.example\.test\/<redacted>\)/);
   assert.match(text, /Artifacts from other accounts: 3/);
   assert.match(text, /Plugins missing: alpha/);
   assert.doesNotMatch(text, /SECRET|sourcePath/);
@@ -150,4 +150,33 @@ test('T23 tasks due: the missed-run rule (cron slot after the last run, floor, 7
   const text = formatStatus(st).join('\n');
   assert.match(text, /Tasks due a catch-up run when the app next loads: 2 - Late job; Reminder\./);
   assert.doesNotMatch(text, /\u0007/);
+});
+
+/* 0.5.21 fix round: F1 (shorter tokens), F2 (a redacted URL is no identity and no URL to type) */
+import { displayUrl, isRedactedUrl } from '../lib/accounts/lists.mjs';
+import { connectorKey, restoreInfo } from '../lib/accounts/connsets.mjs';
+
+test('F1 displayUrl: 16-20 char and mixed digit/letter path tokens, a query, userinfo and a token host label are all hidden', () => {
+  for (const u of ['https://mcp.example.com/s/abc123def456', 'https://mcp.example.com/mcp/k_12345678', 'https://mcp.example.com/s/abcdefghijklmnopq', 'https://mcp.example.com/mcp?token=x', 'https://u:p@mcp.example.com/mcp']) {
+    assert.ok(isRedactedUrl(displayUrl(u)), u);
+    assert.ok(!/abc123def456|k_12345678|abcdefghijklmnopq|token=|u:p/.test(displayUrl(u)), `${u} leaks`);
+  }
+  assert.equal(displayUrl('https://tok3nabcdef12.example.com/mcp'), 'https://<redacted>');
+  assert.equal(displayUrl('https://mcp.example.com/mcp/'), 'https://mcp.example.com/mcp', 'a plain URL is kept');
+  assert.equal(displayUrl('https://mcp.example.com/s/<redacted>'), 'https://mcp.example.com/s/<redacted>', 'idempotent');
+});
+
+test('F2 a redacted URL is keyed by name and host, never by the URL, and is never offered as a URL to type', () => {
+  const a = { name: 'Wiki', url: 'https://h.example.com/s/<redacted>' };
+  const b = { name: 'Wiki', url: 'https://h.example.com/<redacted>' };
+  const c = { name: 'Other', url: 'https://h.example.com/s/<redacted>' };
+  assert.equal(connectorKey(a), connectorKey(b));
+  assert.notEqual(connectorKey(a), connectorKey(c), 'two connectors with different names stay apart');
+  const info = restoreInfo({ target: 'aaaaaaaa-0000-4000-8000-000000000001', email: 'x@y.test', org: 'bbbbbbbb-0000-4000-8000-000000000002', missing: [a, { name: 'Plain', url: 'https://p.example.com/mcp' }] });
+  assert.equal(info.items[0].url, null);
+  assert.equal(info.items[0].byUrl, null);
+  assert.equal(info.items[0].urlHidden, true);
+  assert.match(info.items[0].getUrl, /not shown because it holds a secret/);
+  assert.equal(info.items[1].url, 'https://p.example.com/mcp');
+  assert.ok(!JSON.stringify(info.items.map((i) => ({ url: i.url, byUrl: i.byUrl }))).includes('<redacted>'), 'no redacted URL is offered as a URL');
 });

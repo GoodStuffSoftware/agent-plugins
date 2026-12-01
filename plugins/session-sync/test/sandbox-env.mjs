@@ -64,6 +64,9 @@ process.env.SESSION_SYNC_TEST_LAUNCH = 'spawn';
 // The switch-history seed (rclinks.mjs) reads the app's remote-control.log; tests never read the real one.
 process.env.SESSION_SYNC_RC_LOG = '';
 
+// The connector-set capture (connsets.mjs) reads the app's main.log; tests never read the real one (a test points SESSION_SYNC_APP_LOG_DIR or ctx.appLogDir at a fixture).
+process.env.SESSION_SYNC_APP_LOG_DIR = '';
+
 // A stray CLAUDE_SESSION_SYNC_REMOTE in the developer's own shell would point
 // real pushes at a real remote. Tests set their own per-case.
 delete process.env.CLAUDE_SESSION_SYNC_REMOTE;

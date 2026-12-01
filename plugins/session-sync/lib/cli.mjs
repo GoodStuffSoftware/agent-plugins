@@ -34,7 +34,7 @@ import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
 import { makeCtx, loadState, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './accounts/folders.mjs';
-import { appState, lockfilePresent } from './accounts/appstate.mjs';
+import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
@@ -47,6 +47,9 @@ import { launchDetached, launchViaHelper } from './accounts/launcher.mjs';
 import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnectorReport, HOOK_THROTTLE_MS } from './accounts/connectors.mjs';
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
+import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
+import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
+import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -522,6 +525,8 @@ async function accountsHookStep() {
     try { const ctx = makeCtx(); if (ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
     // 0.5.14: after an account switch, scheduled tasks whose connector is not connected on the new account (once per switch and task)
     try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = takeConnectorReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
+    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch)
+    try { if (CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     await accountsHookStepInner(parts);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
@@ -830,6 +835,95 @@ function connectorCheckCommand(ctx, args) {
   return 0;
 }
 
+/**
+ * 0.5.21: `accounts connectors [--json] [--backfill]` (each account's captured connector set, the waivers and the diff against the loaded account)
+ * and `accounts connector-waive <name|url> [--account <a>] [--reason <text>] | --remove <name|url> [--account <a>] | --list`. Names and display URLs only.
+ */
+async function connectorsCommand(ctx, args) {
+  if (args.includes('--restore-plan')) return restorePlanCommand(ctx, args);
+  const r = connectorsReport(ctx, { backfill: args.includes('--backfill') });
+  emit({ ok: true, command: 'connectors', ...r }, formatConnectors(r));
+  return 0;
+}
+
+/**
+ * `accounts connectors --restore-plan [--to <acct>] [--json]`: the ordered steps that bring the signed-in account's connector set (or the `--to` account's)
+ * level with the other accounts', and where they stop (hard stops). Read only: it adds nothing. Names, display URLs, the configured email and the org id.
+ */
+async function restorePlanCommand(ctx, args) {
+  const i = args.indexOf('--to');
+  let target;
+  try { if (i >= 0) target = resolveWaiverAccount(ctx, args[i + 1]); } catch (e) { console.error(String(e?.message ?? e)); return 2; }
+  const A = await import('./artifacts.mjs');
+  let email = null; let shareState = null;
+  const cfg = loadConfig();
+  const active = target ?? signedInNow(ctx);
+  try { email = active ? A.emailOf(cfg.artifactShare?.emails ?? {}, active) : null; } catch { email = null; }
+  try { shareState = A.readShareState(A.QUEUE_DIR); } catch { shareState = null; }
+  const r = restorePlan(ctx, { target, email, shareState });
+  emit({ ok: true, command: 'connectors-restore-plan', ...r }, formatRestorePlan(r));
+  return 0;
+}
+
+/** `accounts connector-stale [--days n] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set. */
+function connectorStaleCommand(ctx, args) {
+  const i = args.indexOf('--days');
+  const days = i >= 0 ? Number(args[i + 1]) : loadConfig().connectorParity.staleDays;
+  if (!Number.isFinite(days) || days < 1 || days > 90) { console.error('Usage: accounts connector-stale [--days <1-90>] [--json]'); return 2; }
+  const r = staleSessions(ctx, { days });
+  emit({ ok: true, command: 'connector-stale', ...r }, formatStale(r));
+  return 0;
+}
+
+/** `accounts bus-failures [--since <iso>] [--json]`: sessions with failed Deckhand bus calls since the last switch (or --since). Counts and status numbers only. */
+function busFailuresCommand(ctx, args) {
+  const i = args.indexOf('--since');
+  let since;
+  if (i >= 0) {
+    since = Date.parse(args[i + 1] ?? '');
+    if (!Number.isFinite(since)) { console.error('Usage: accounts bus-failures [--since <iso date-time>] [--json]  (--since needs a date-time such as 2026-12-01T13:18:00Z)'); return 2; }
+  }
+  const r = busFailures(ctx, { since, busUrls: loadConfig().connectorParity.busUrls });
+  emit({ ok: true, command: 'bus-failures', ...r }, formatBusFailures(r));
+  return 0;
+}
+
+function connectorWaiveCommand(ctx, args) {
+  const valueFlags = new Set(['--account', '--reason', '--remove']);
+  const eq = (f) => { const a = args.find((x) => x.startsWith(`${f}=`)); return a === undefined ? null : a.slice(f.length + 1); };
+  const val = (f) => { const i = args.indexOf(f); return i >= 0 && args[i + 1] !== undefined && !args[i + 1].startsWith('--') ? args[i + 1] : null; };
+  const get = (f) => eq(f) ?? val(f);
+  const positional = args.filter((a, i) => !a.startsWith('--') && !valueFlags.has(args[i - 1]));
+  const usage = 'Usage: accounts connector-waive <connector name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list  [--json]';
+  const shortW = (w) => ({ account: w.account === '*' ? '*' : w.account.slice(0, 8), name: w.name ?? w.key, key: w.key, since: w.since, reason: w.reason });
+  try {
+    if (args.includes('--list')) {
+      const ws = readWaivers(ctx).map(shortW);
+      emit({ ok: true, command: 'connector-waive', action: 'list', waivers: ws }, ws.length ? ws.map((w) => `${w.name} for ${w.account === '*' ? 'any account' : w.account}, since ${w.since ?? 'unknown'}${w.reason ? `: ${w.reason}` : ''}`) : ['No connector waivers.']);
+      return 0;
+    }
+    const acctArg = get('--account');
+    if ((args.includes('--account') || eq('--account') !== null) && !acctArg) throw new Error('--account needs an account id (or the start of one)');
+    const account = acctArg === null ? undefined : resolveWaiverAccount(ctx, acctArg);
+    if (args.includes('--remove') || eq('--remove') !== null) {
+      const target = get('--remove');
+      if (!target || !waiverKeyOf(target)) { console.error(usage); return 2; }
+      const r = removeWaiver(ctx, target, { account });
+      emit({ ok: true, command: 'connector-waive', action: 'remove', removed: r.removed }, [r.removed ? `Removed ${r.removed} waiver(s) for ${target}.` : `No waiver found for ${target}.`]);
+      return 0;
+    }
+    const target = positional[0];
+    if (!target || !waiverKeyOf(target)) { console.error(usage); return 2; }
+    const r = addWaiver(ctx, target, { account: account ?? '*', reason: get('--reason') ?? '' });
+    emit({ ok: true, command: 'connector-waive', action: 'add', added: r.added, waiver: shortW(r.waiver) },
+      [`${r.added ? 'Waived' : 'Updated the waiver for'} ${r.waiver.name ?? r.waiver.key} for ${r.waiver.account === '*' ? 'any account' : r.waiver.account.slice(0, 8)}. Undo: accounts connector-waive --remove ${JSON.stringify(target)}`]);
+    return 0;
+  } catch (e) {
+    emit({ ok: false, command: 'connector-waive', error: String(e?.message ?? e) }, [`accounts connector-waive: ${e?.message ?? e}`]);
+    return 2;
+  }
+}
+
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
   const ctx = makeCtx();
@@ -1017,6 +1111,12 @@ async function accountsCommand(sub, args) {
   // 0.5.14: scheduled tasks whose connector is not connected on the account the app switched to (accounts connector-check [--since <iso>] [--json] [--dry-run])
   if (sub === 'connector-check') return connectorCheckCommand(ctx, args);
 
+  // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
+  if (sub === 'connectors') return connectorsCommand(ctx, args);
+  if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
+  if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
+  if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
+
   // 0.5.10: the helper the Stop hook starts (rc-turn-end): waits about 2 s, stops that session's CLI, clears its stale link, deletes the request.
   if (sub === 'rc-turn-end-run') {
     const r = await runTurnEnd(ctx, { cliSessionId: args[0], platform: platform(), log });
@@ -1073,7 +1173,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background]');
+  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
   return 2;
 }
 
@@ -1169,6 +1269,30 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'artifactShare.email': { [acct.toLowerCase()]: mail }, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.enabled') {
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.enabled <true|false>   (a value is required: leaving it out would turn the check off)'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ connectorParity: { enabled: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'connectorParity.staleDays') {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > 90) { console.error(`"${value}" is not a valid connectorParity.staleDays: use a whole number of days from 1 to 90.`); process.exit(2); }
+    saveConfig({ connectorParity: { staleDays: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
+    const urls = value.split(/[\s,]+/).filter(Boolean);
+    if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
+    saveConfig({ connectorParity: { busUrls: urls } });
+    log(`config: ${key} set (${urls.length})`);
+    console.log(JSON.stringify({ ok: true, [key]: urls, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'rcRestore.liveRelink') {
     if (!LIVE_RELINK_MODES.includes(value)) {
       console.error(`"${value}" is not a valid rcRestore.liveRelink: use ${LIVE_RELINK_MODES.join(' or ')}.`);
@@ -1211,7 +1335,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.staleDays, connectorParity.busUrls');
   process.exit(2);
 }
 

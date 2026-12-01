@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.21 - 2026-12-01
+
+### Added
+
+* **session-sync:** connector parity at an account switch. The plugin records each account's connector set (name, url, uuid only) from the app's own refresh log into `accounts/connector-sets.json` on every live pass. `accounts ready` gets a `connectors-missing` NO-GO for connectors the target lacks, WARN lines (`connectors-unknown`, `connectors-unsettled`, `connectors-stale-capture`, `connectors-waived`, `connectors-off`), a `connectors` block and a `restore` key in the JSON.
+* **session-sync:** a connector gap that cannot be confirmed (unsettled, withheld or stale data on either account) gives a WARN in `accounts ready`, never a NO-GO and never a false GO.
+* **session-sync:** `accounts connectors [--json] [--backfill]` prints the sets and the diff; `--restore-plan [--to <acct>]` prints the read-only work list, ordered manual steps and hard stops. `accounts connector-waive <name|url> [--account] [--reason]` (`--list`, `--remove`) accepts a gap (`accounts/connector-waivers.json`). `accounts connector-stale [--days n]` lists sessions still holding the old account's connector ids. `accounts bus-failures [--since iso]` lists sessions with failed Deckhand bus calls since the switch (status codes only, no result text).
+* **session-sync:** the SessionStart hook tells once per switch how the new account's connectors compare and which sessions need one click (`accounts/connector-stale.json` marker, `connector-stale-told-*` claim). It reads only small state files.
+* **session-sync:** new skill `session-sync:restore-connectors`: asks once per switch, then a background browser subagent adds the missing connectors in the desktop app's browser pane as the target account, stopping at any password, code, account chooser or unreadable consent screen, and ends with a copyable manual fallback.
+* **session-sync:** config keys `connectorParity.enabled`, `connectorParity.staleDays`, `connectorParity.busUrls`. `accounts status` reads "Connectors missing" from the captured sets and tags the old estimate "(estimate from session records)".
+
 ## 0.5.20 - 2026-12-01
 
 ### Fixed

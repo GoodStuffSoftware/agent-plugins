@@ -258,6 +258,16 @@ The SessionStart hook never scans: it reads the marker and, at most once per 15 
 
 A tray balloon says when the quit-time relink and restore start and end, with counts (`config progressIcon false` silences it). `config rcRestore.enabled false` turns the whole feature off.
 
+### Connector parity at a switch (0.5.21)
+
+Connectors belong to the claude.ai account and organization. After a switch to an account that lacks one (Gmail, Drive, the Deckhand bus), sessions and scheduled tasks lose it silently, and sessions opened before the switch keep calling the old account's connector ids. 0.5.21 makes that visible and, with a click-free path, fixable.
+
+* **Source.** The app's own connector refresh lines in `main.log`, joined with the switch history, give each account's connector set (name, url and uuid only). They are kept in `accounts/connector-sets.json`, refreshed by every live pass; waivers live in `accounts/connector-waivers.json`. Nothing else from the app's config is read, and nothing is printed except name and url.
+* **Before a switch.** `accounts ready` prints a `connectors-missing` NO-GO for each connector the target lacks (unless waived) and WARN lines when the target's set is unknown, unsettled or stale. `accounts connectors` shows the sets and the diff; `accounts connectors --restore-plan` prints the work list and copyable manual steps.
+* **Restore.** The `session-sync:restore-connectors` skill asks once per switch, then a background browser subagent adds the missing connectors in the desktop app's browser pane, signed in as the target account. It never enters a password or code, never uses Chrome or claude.ai APIs, and stops at any account chooser or consent screen it cannot read as plainly the connector, handing that step to you.
+* **After a switch.** The SessionStart hook says once per switch how many connectors the account has and which sessions still hold old connector ids (`accounts connector-stale`); each needs one click in the sidebar, no restart. `accounts bus-failures` lists sessions whose Deckhand bus calls failed since the switch so they can redo their updates. `accounts connector-waive <name>` accepts a gap on purpose.
+* **Config.** `config connectorParity.enabled|staleDays|busUrls` (default on, 7 days, the Deckhand bus URL). Adding a connector needs a sign-in; the plugin cannot do that for you.
+
 ## Notes from actually running this on Windows
 
 These cost real debugging time. If you're building something similar, they'll save you a day:

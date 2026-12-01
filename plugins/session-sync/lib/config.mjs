@@ -64,6 +64,25 @@ export function artifactShareSettings(cfg = {}) {
   return { enabled: raw.enabled !== false, emails };
 }
 
+/**
+ * Connector parity at an account switch (accounts/connsets.mjs, busfail.mjs). enabled: false skips the connector comparison in `accounts ready`
+ * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
+ * back `accounts connector-stale` looks for sessions.
+ */
+export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7 });
+
+/** The `connectorParity` settings from a loaded config, validated: a partial block keeps the other defaults, a bad value falls back. */
+export function connectorParitySettings(cfg = {}) {
+  const raw = cfg?.connectorParity && typeof cfg.connectorParity === 'object' ? cfg.connectorParity : {};
+  const days = Number(raw.staleDays);
+  const urls = Array.isArray(raw.busUrls) ? raw.busUrls.filter((u) => typeof u === 'string' && /^https:\/\/\S+$/i.test(u.trim())).map((u) => u.trim()) : [];
+  return {
+    enabled: raw.enabled === undefined ? CONNECTOR_PARITY_DEFAULTS.enabled : raw.enabled !== false,
+    busUrls: urls.length ? urls : [...CONNECTOR_PARITY_DEFAULTS.busUrls],
+    staleDays: Number.isInteger(days) && days >= 1 && days <= 90 ? days : CONNECTOR_PARITY_DEFAULTS.staleDays,
+  };
+}
+
 export const DEFAULTS = Object.freeze({
   // <rclone remote>:<path>. The path is yours — put it wherever you keep things.
   remote: 'gdrive:Claude/live',
@@ -114,6 +133,8 @@ export const DEFAULTS = Object.freeze({
   rcRestore: RC_DEFAULTS,
   // Share new artifacts with the other linked account (invite sent and accepted by an agent-driven browser; artifacts.mjs; `config artifactShare.enabled|email`).
   artifactShare: Object.freeze({ enabled: true, emails: Object.freeze({}) }),
+  // Connector parity at an account switch (see connectorParitySettings; `config connectorParity.enabled|staleDays|busUrls`).
+  connectorParity: CONNECTOR_PARITY_DEFAULTS,
 });
 
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
@@ -123,6 +144,7 @@ export function loadConfig() {
   try { file = JSON.parse(readFileSync(CONFIG_FILE, 'utf8')); } catch { /* absent or corrupt -> defaults */ }
   const cfg = { ...DEFAULTS, ...file };
   cfg.artifactShare = artifactShareSettings(file);
+  cfg.connectorParity = connectorParitySettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
@@ -149,6 +171,7 @@ export function saveConfig(patch) {
     next.artifactShare = { ...cur, ...patch.artifactShare };
     if (patch.artifactShare.emails) next.artifactShare.emails = { ...(cur.emails && typeof cur.emails === 'object' ? cur.emails : {}), ...patch.artifactShare.emails };
   }
+  if (patch.connectorParity && typeof patch.connectorParity === 'object') next.connectorParity = { ...(current.connectorParity && typeof current.connectorParity === 'object' ? current.connectorParity : {}), ...patch.connectorParity };
   // Never persist derived fields
   delete next.remoteFrom;
   mkdirSync(dirname(CONFIG_FILE), { recursive: true });
@@ -204,6 +227,7 @@ export function describeConfig(cfg = loadConfig()) {
     progressIcon: cfg.progressIcon !== false,
     rcRestore: rcSettings(cfg),
     artifactShare: artifactShareSettings(cfg),
+    connectorParity: connectorParitySettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),

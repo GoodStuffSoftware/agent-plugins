@@ -142,7 +142,7 @@ export function compareTask({ called = [], preAvail = [], postAvail = [], prompt
 /* ------------------------------------------------------------------ transcripts (streamed; only names are read) */
 
 /** Stream a file's lines to fn(line, n); fn returning true stops. Reads in 64 KB chunks, never loads the file. */
-function streamLines(file, fn, capBytes = Infinity) {
+export function streamLines(file, fn, capBytes = Infinity) {
   let fd;
   try { fd = openSync(file, 'r'); } catch { return null; }
   try {
@@ -192,7 +192,7 @@ export function scanTranscript(file, { wantCalls = false } = {}) {
 }
 
 /** `<projects>/<project key>/<cliSessionId>.jsonl`: the key derived from the cwd first, then every project folder. */
-function findTranscript(projects, rec) {
+export function findTranscript(projects, rec) {
   const id = rec?.cliSessionId;
   if (!/^[0-9a-f-]{36}$/i.test(id ?? '')) return null;
   if (typeof rec.cwd === 'string') {

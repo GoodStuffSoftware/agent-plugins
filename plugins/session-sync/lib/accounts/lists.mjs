@@ -16,10 +16,10 @@ import { toMs } from './merge3.mjs';
 import { RUNTIME } from './tasks.mjs';
 
 const CTRL = /[\u0000-\u001f\u007f-\u009f]/g;
-const clean = (s, max) => String(s ?? '').replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+export const clean = (s, max) => String(s ?? '').replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 
 /** Normalized form of a connector URL for comparing: lowercased host, origin + path, no trailing slash. */
-function normUrl(raw) {
+export function normUrl(raw) {
   try {
     const u = new URL(String(raw));
     const path = u.pathname.replace(/\/+$/, '');
@@ -27,11 +27,28 @@ function normUrl(raw) {
   } catch { return null; }
 }
 
-/** Display form: origin + path, no query, fragment or userinfo; long token-like path segments redacted. */
+/** A text that may be a secret: 16 or more characters, an `=` pair, or 8 or more letters and digits that mix both. */
+const secretLike = (s) => s.length >= 16 || s.includes('=') || (/[0-9]/.test(s) && /[A-Za-z]/.test(s) && s.replace(/[^A-Za-z0-9]/g, '').length >= 8);
+
+/** The marker a redacted part of a display URL carries. */
+export const REDACTED = '<redacted>';
+
+/** True for a display URL that had a part hidden (secret path, query, userinfo or host): it is not a URL to type anywhere and not an identity. */
+export const isRedactedUrl = (u) => typeof u === 'string' && u.includes(REDACTED);
+
+/**
+ * Display form: origin + path, never a query, fragment or userinfo. The URL of a custom connector can carry its secret anywhere: a path segment that
+ * may be one becomes `<redacted>`; a URL with a query or userinfo is shown as `scheme://host/<redacted>`, and one with a host label that may be a
+ * secret as `scheme://<redacted>`. A display URL with `<redacted>` in it is no identity and no URL to type (isRedactedUrl).
+ */
 export function displayUrl(raw) {
+  if (isRedactedUrl(raw)) return clean(String(raw), 200);   // already a display form: idempotent
   try {
     const u = new URL(String(raw));
-    const path = u.pathname.split('/').map((seg) => (/[A-Za-z0-9_-]{24,}/.test(seg) ? '<redacted>' : seg)).join('/').replace(/\/+$/, '');
+    const hostSecret = u.hostname.split('.').some((l) => /[0-9]/.test(l) && /[A-Za-z]/.test(l) && l.replace(/[^A-Za-z0-9]/g, '').length >= 12);
+    if (hostSecret) return `${u.protocol}//${REDACTED}`;
+    if (u.search.length > 1 || u.username || u.password) return `${u.protocol}//${u.host.toLowerCase()}/${REDACTED}`;
+    const path = u.pathname.split('/').map((seg) => (secretLike(seg) ? REDACTED : seg)).join('/').replace(/\/+$/, '');
     return clean(`${u.protocol}//${u.host.toLowerCase()}${path}`, 200);
   } catch { return null; }
 }

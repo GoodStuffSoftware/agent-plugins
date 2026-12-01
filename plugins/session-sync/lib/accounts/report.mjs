@@ -20,6 +20,7 @@ import { accountLists, tasksDueCatchUp, tasksSkippedAtLimit } from './lists.mjs'
 import { unknownAccountKeys, CFG as DESKTOP_CONFIG } from './settings.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { formatRcNames } from './rcrepair.mjs';
+import { viewsFromSets } from './connsets.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 
@@ -178,6 +179,7 @@ export function collectStatus(ctx, o = {}) {
   const owed = state.linked ? owedWork(ctx, { state, app }) : { owed: false, parts: { flag: !!state.fullPassOwed } };
   const health = group.length >= 2 ? groupHealth(group) : null;
   const lists = (o.lists ?? true) && accts.length >= 2 ? accountLists(ctx, folders, state, { signedIn: app.signedIn, remoteList }) : { current: id8(app.signedIn), views: [] };
+  if (lists.views.length) { try { lists.views = viewsFromSets(ctx, lists.views, accts); } catch { /* captured sets unreadable: keep the estimate */ } }
   let unknown = [];
   if (group.length >= 2) {
     const cfg = readJson(join(ctx.userData, DESKTOP_CONFIG), null);
@@ -258,7 +260,7 @@ export function formatStatus(st, { all = false } = {}) {
   for (const v of st.lists.views) {
     const tag = st.lists.views.length > 1 ? ` for ${v.account}` : '';
     const cl = all ? v.connectorsMissing : v.connectorsMissing.slice(0, 10);
-    out.push(`Connectors missing${tag}: ${v.connectorsMissing.length}${cl.length ? ` - ${cl.map((c) => (c.url ? `${c.name} (${c.url})` : c.name)).join('; ')}` : ''}${v.connectorsMissing.length > cl.length ? `; and ${v.connectorsMissing.length - cl.length} more` : ''}.`);
+    out.push(`Connectors missing${tag}: ${v.connectorsMissing.length}${cl.length ? ` - ${cl.map((c) => (c.url ? `${c.name} (${c.url})` : c.name)).join('; ')}` : ''}${v.connectorsMissing.length > cl.length ? `; and ${v.connectorsMissing.length - cl.length} more` : ''}${v.connectorsSource === 'estimate' ? ' (estimate from session records)' : ''}.`);
     if (v.connectorsMissing.length) out.push('Add each at claude.ai Settings, Connectors.');
     const al = all ? v.artifactsFromOthers : v.artifactsFromOthers.slice(0, 20);
     out.push(`Artifacts from other accounts${tag}: ${v.artifactsFromOthers.length}${al.length ? ` (${all ? 'all' : `newest ${al.length}`})` : ''}.`);

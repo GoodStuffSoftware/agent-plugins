@@ -8,7 +8,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateRemote, DEFAULTS } from '../lib/config.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS } from '../lib/config.mjs';
+import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
+
+test.after(() => cleanupWorlds());
 
 test('accepts a normal remote:path', () => {
   const v = validateRemote('gdrive:Claude/live');
@@ -102,4 +107,51 @@ test('rcRestore: defaults, a partial block keeps the other defaults, a bad value
     assert.deepEqual(JSON.parse((await import('node:fs')).readFileSync(CONFIG_FILE, 'utf8')).rcRestore, { days: 5, wake: false });
     assert.deepEqual(loadConfig().rcRestore, { enabled: true, days: 5, wake: false, wakeMax: 4, logonTask: true, liveRelink: 'idle-only', liveMax: 10, liveEveryMs: 600000, spawnFix: 'auto' });
   } finally { try { unlinkSync(CONFIG_FILE); } catch { /* none */ } }
+});
+
+/* ------------------------------------------------------------------ 0.5.21: connectorParity */
+
+test('connectorParity: defaults when absent; a partial block keeps the other defaults; bad values fall back', () => {
+  assert.deepEqual(connectorParitySettings({}), { enabled: true, busUrls: ['https://deckhand.goodstuff.software/mcp'], staleDays: 7 });
+  assert.deepEqual(connectorParitySettings(undefined), connectorParitySettings({}));
+  assert.deepEqual(DEFAULTS.connectorParity, CONNECTOR_PARITY_DEFAULTS);
+  assert.deepEqual(connectorParitySettings({ connectorParity: { enabled: false } }), { enabled: false, busUrls: ['https://deckhand.goodstuff.software/mcp'], staleDays: 7 });
+  assert.equal(connectorParitySettings({ connectorParity: { staleDays: 30 } }).staleDays, 30);
+  for (const bad of [0, 91, 1.5, 'x', null, -3]) assert.equal(connectorParitySettings({ connectorParity: { staleDays: bad } }).staleDays, 7, `staleDays ${bad}`);
+  assert.deepEqual(connectorParitySettings({ connectorParity: { busUrls: ['http://insecure.example.test', 'https://ok.example.test/mcp', 5, 'https://has space'] } }).busUrls, ['https://ok.example.test/mcp']);
+  assert.deepEqual(connectorParitySettings({ connectorParity: { busUrls: [] } }).busUrls, ['https://deckhand.goodstuff.software/mcp']);
+  assert.deepEqual(connectorParitySettings({ connectorParity: 'nonsense' }), connectorParitySettings({}));
+  assert.equal(connectorParitySettings({ connectorParity: { enabled: 'false' } }).enabled, true, 'only the boolean false switches it off');
+});
+
+test('cli: config connectorParity.* saves into a nested block that keeps the other keys, and refuses bad values', () => {
+  const w = cworld({ config: { remote: 'nas:backup/live', connectorParity: { staleDays: 3 } } });
+  const file = join(w.stateDir, 'config.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(w.run(['config', 'connectorParity.enabled', 'false']).status, 0);
+  assert.deepEqual(read().connectorParity, { staleDays: 3, enabled: false });
+  assert.equal(read().remote, 'nas:backup/live');
+  assert.equal(w.run(['config', 'connectorParity.staleDays', '14']).status, 0);
+  assert.deepEqual(read().connectorParity, { staleDays: 14, enabled: false });
+  assert.equal(w.run(['config', 'connectorParity.busUrls', 'https://a.example.test/mcp,https://b.example.test/mcp']).status, 0);
+  assert.deepEqual(read().connectorParity.busUrls, ['https://a.example.test/mcp', 'https://b.example.test/mcp']);
+  assert.equal(w.run(['config', 'connectorParity.busUrls', 'https://c.example.test/mcp', 'https://d.example.test/mcp']).status, 0, 'urls separated by spaces');
+  assert.deepEqual(read().connectorParity.busUrls, ['https://c.example.test/mcp', 'https://d.example.test/mcp']);
+  const before = readFileSync(file, 'utf8');
+  for (const args of [['connectorParity.staleDays', '0'], ['connectorParity.staleDays', '91'], ['connectorParity.staleDays', 'soon'], ['connectorParity.busUrls', 'http://insecure.example.test/mcp'], ['connectorParity.busUrls', 'not-a-url']]) {
+    assert.equal(w.run(['config', ...args]).status, 2, args.join(' '));
+  }
+  assert.equal(readFileSync(file, 'utf8'), before, 'a refused value changes nothing');
+  assert.equal(w.run(['config', 'connectorParity.enabled', 'true']).status, 0);
+  assert.equal(read().connectorParity.enabled, true);
+});
+
+test('cli: config connectorParity.enabled needs a value (leaving it out must not turn the check off); config.json is untouched', () => {
+  const w = cworld({ config: { remote: 'nas:backup/live' } });
+  const file = join(w.stateDir, 'config.json');
+  const before = readFileSync(file, 'utf8');
+  assert.equal(w.run(['config', 'connectorParity.enabled']).status, 2, 'no value');
+  assert.equal(w.run(['config', 'connectorParity.enabled', 'maybe']).status, 2, 'not a boolean word');
+  assert.equal(readFileSync(file, 'utf8'), before, 'a refused call changes nothing');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).connectorParity, undefined);
 });
