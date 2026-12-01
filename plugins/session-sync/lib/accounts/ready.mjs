@@ -141,6 +141,7 @@ export function backupCopy(path, version, home, now) {
   for (let n = 2; existsSync(dir); n++) dir = `${base}-${n}`;
   mkdirSync(dirname(dir), { recursive: true });
   cpSync(path, dir, { recursive: true, filter: (p) => !kept(relative(path, p).split(sep).join('/')) });
+  rmSync(join(dir, IN_USE), { recursive: true, force: true });   // some Node versions on Windows still create the filtered-out folder
   return dir;
 }
 
