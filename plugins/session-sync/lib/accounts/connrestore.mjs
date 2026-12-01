@@ -197,7 +197,7 @@ export async function restoreWake(o = {}) {
   const emails = o.cfg?.artifactShare?.emails ?? {};
   const email = emailOf(emails, active);
   const shareState = o.shareState ?? readShareState(QUEUE_DIR);
-  const info = restoreInfo({ target: active, email, org: mine.org, missing: due, shareState });
+  const info = restoreInfo({ target: active, email, org: mine.org, missing: due, shareState, ctx });
   if (!info.possible) return { act: false, reason: 'cannot-act' };
   if (info.browser !== 'pane') return { act: false, reason: 'no-browser-pane' };
 

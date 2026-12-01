@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.22 - 2026-12-01
+
+### Added
+
+* **session-sync:** automatic connector restore wake. A `UserPromptSubmit` hook (`artifact-hook.mjs restore`) tells an interactive session to run `session-sync:restore-connectors` when the signed-in account has a restore plan the session can act on. One session per account per 30 minutes (exclusive claim); per connector wake budget 30 minutes, 1 hour, 2 hours, parked after 4, revived when the account's captured set changes or a newer switch is recorded. Cheap when nothing is due; every error exits 0.
+* **session-sync:** `accounts connector-approve [--account] [--standing] [--org-name] [--provider <name>=<email>]`, `--list`, `--remove`: saved restore answers in `accounts/connector-sets.json`. `--restore-plan --json` carries them as `saved`. No provider account is applied unless the user named it.
+
+### Changed
+
+* **session-sync:** `session-sync:restore-connectors` skips the question when an approval is standing or was given since the last switch, and otherwise asks once and saves the answers. UI labels now match the app's pane (Settings > Connectors opens the Plugins page; search the directory and press Add; Add dropdown, Add custom connector with Name and MCP server URL, Continue, Add). The restore plan steps use the same labels.
+
+### Fixed
+
+* **session-sync:** the restore plan said "no org known" for an account whose captured set sat in several orgs (copied records). The org now falls back to the app's own `skills-plugin/<org>/<account>` folder.
+
 ## 0.5.21 - 2026-12-01
 
 ### Added

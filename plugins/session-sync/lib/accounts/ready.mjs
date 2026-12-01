@@ -421,7 +421,7 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   const missing = shownMissing.map((c) => ({ ...c, waived: false, add: addWhere }));
   let restore = null;
   if (missing.length && tgtSolid) {   // a restore plan only for a confirmed gap: it would send the person to add what is already there
-    try { restore = restoreInfo({ target, email, org: tgt.org, missing: d.missing, shareState: deps.share() }); } catch { restore = null; }
+    try { restore = restoreInfo({ target, email, org: tgt.org, missing: d.missing, shareState: deps.share(), ctx }); } catch { restore = null; }
   }
   return {
     compared: true, confirmed: tgtSolid, source: sideOf(loaded, src), target: sideOf(target, tgt), missing,

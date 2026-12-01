@@ -675,12 +675,26 @@ export function formatStale(r) {
 const URL_HIDDEN_HOW = "its URL is not shown because it holds a secret; the user gets it from the loaded account (claude.ai Settings > Connectors, that connector's entry) or from the service's own setup page";
 
 /**
+ * The org that belongs to an account, from the app's own skills-plugin folder (`local-agent-mode-sessions/skills-plugin/<org>/<account>`, folder
+ * names only, no file is opened). The app creates it for the org an account is a member of, while session-sync copies of records can sit in
+ * several orgs of one account. Exactly one org holding the account's folder gives the org, otherwise null.
+ */
+export function ownOrgOf(ctx, acct) {
+  try {
+    const root = join(ctx.userData ?? '', 'local-agent-mode-sessions', 'skills-plugin');
+    const orgs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && UUID.test(d.name) && existsSync(join(root, d.name, acct)));
+    return orgs.length === 1 ? orgs[0].name : null;
+  } catch { return null; }
+}
+
+/**
  * What it takes to add each connector the target lacks, from data only: the name and URL of the connector (the loaded account has it), the
  * target's configured email and org (its last capture), and whether the app's browser pane is registered as signed in to that email. No
  * directory-or-custom guess is made: both routes are stated and the person (or the browser worker) picks the one the page offers.
  * @returns {{target, email, org, items:[{name, url, byName, byUrl}], possible, browser, reason}}
  */
-export function restoreInfo({ target, email, org, missing, shareState }) {
+export function restoreInfo({ target, email, org, missing, shareState, ctx }) {
+  if (!org && ctx) org = ownOrgOf(ctx, target);   // 0.5.22: the capture can be ambiguous (copied records sit in several orgs); the app's own per-account folder is not
   const pane = shareState?.browsers?.pane;
   const paneEmail = typeof pane?.email === 'string' ? pane.email.trim().toLowerCase() : null;
   const sameEmail = !!(email && paneEmail && paneEmail === String(email).trim().toLowerCase());
@@ -763,12 +777,12 @@ export function restorePlan(ctx, o = {}) {
   if (!mine) return { ...base, reason: `no captured connector set for account ${id8(target)} (it is only visible while that account is signed in)` };
   const others = Object.entries(sets.accounts).filter(([a]) => a !== target);
   const saved = savedView(mine.restore);
-  if (!others.length) return { ...base, org: id8(mine.org), saved, reason: 'no other account has a captured connector set to level with' };
+  if (!others.length) return { ...base, org: id8(mine.org ?? ownOrgOf(ctx, target)), saved, reason: 'no other account has a captured connector set to level with' };
   const waivers = readWaivers(ctx);
   const miss = new Map();
   for (const [, e] of others) for (const c of diffSets(e, mine, waivers, target).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), { name: c.name, url: c.url ?? null });
   const missing = [...miss.values()];
-  const info = restoreInfo({ target, email: o.email ?? null, org: mine.org, missing, shareState: o.shareState });
+  const info = restoreInfo({ target, email: o.email ?? null, org: mine.org, missing, shareState: o.shareState, ctx });
   const warnings = [];
   if (!mine.settled) warnings.push(`account ${id8(target)}'s set was captured soon after a sign-in and may be short; some items may already be there`);
   if (others.some(([, e]) => !e.settled)) warnings.push('another account\'s set is not settled; the list may be too long');

@@ -268,6 +268,15 @@ Connectors belong to the claude.ai account and organization. After a switch to a
 * **After a switch.** The SessionStart hook says once per switch how many connectors the account has and which sessions still hold old connector ids (`accounts connector-stale`); each needs one click in the sidebar, no restart. `accounts bus-failures` lists sessions whose Deckhand bus calls failed since the switch so they can redo their updates. `accounts connector-waive <name>` accepts a gap on purpose.
 * **Config.** `config connectorParity.enabled|staleDays|busUrls` (default on, 7 days, the Deckhand bus URL). Adding a connector needs a sign-in; the plugin cannot do that for you.
 
+### Automatic connector restore (0.5.22)
+
+0.5.21 made the missing connectors visible and fixable on request. 0.5.22 lets the plugin ask for the fix by itself, and remember the answers.
+
+* **Wake.** On a prompt in an interactive session (never a scheduled or headless one), when the signed-in account has a restore plan this session can act on (connectors missing, waivers excluded, an email and org known, the browser pane signed in as that account), the session gets one instruction to run `session-sync:restore-connectors`. One session per account per 30 minutes (an exclusive claim file). Each connector is nudged at 30 minutes, 1 hour and 2 hours after the last wake, then parked after 4 wakes; it revives when the account's captured set changes or a newer switch to the account is recorded. When nothing is due, a prompt costs one small file read, and any error exits 0.
+* **Saved answers.** `accounts connector-approve [--account <id>] [--standing] [--org-name <name|single>] [--provider google=<email>]` saves what the skill otherwise asks (in `accounts/connector-sets.json` under `accounts.<acct>.restore`); `--list` shows them, `--remove` (with `--provider <name>` for one) undoes them. A standing approval, or one given since the last switch, skips the question; the first run asks once and saves. No provider account is ever assumed: with none saved, the browser stops at every provider consent screen. `accounts connectors --restore-plan --json` carries the saved answers as `saved`.
+* **Org.** The org of an account comes from its captured set and, when that is ambiguous (copied records sit in several orgs), from the app's own `skills-plugin/<org>/<account>` folder name.
+* **Labels.** The skill uses the labels the app's pane shows: Settings > Connectors opens the Plugins page, search the directory and press **Add**, or open the **Add** dropdown, **Add custom connector** (Name, MCP server URL, Continue, then Add). Every rule and hard stop is unchanged.
+
 ## Notes from actually running this on Windows
 
 These cost real debugging time. If you're building something similar, they'll save you a day:

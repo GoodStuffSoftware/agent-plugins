@@ -283,3 +283,17 @@ test('hook: the connector restore command is wired as a UserPromptSubmit hook be
   assert.ok(cmds.some((c) => c.args?.[0].endsWith('artifact-hook.mjs') && c.args[1] === 'restore'));
   assert.ok(statSync(HOOK).isFile());
 });
+
+test('org falls back to the app skills-plugin folder when the captured set has none; two orgs holding the account give none', async () => {
+  const w = world({ org: null });
+  const sp = join(w.ctx.userData, 'local-agent-mode-sessions', 'skills-plugin');
+  assert.equal((await w.wake()).act, false, 'no org anywhere: not actionable');
+  mkdirSync(join(sp, OB, B), { recursive: true });
+  const d = await w.wake();
+  assert.equal(d.act, true, d.reason);
+  const plan = () => restorePlan(w.ctx, { target: B, active: B, email: 'bee@example.test', shareState: pane, sets: w.sets(), now: w.now });
+  assert.equal(plan().org, OB.slice(0, 8));
+  assert.equal(plan().possible, true);
+  mkdirSync(join(sp, uuid('9', 9), B), { recursive: true });
+  assert.equal(plan().org, null, 'two orgs hold the account: never guess');
+});
