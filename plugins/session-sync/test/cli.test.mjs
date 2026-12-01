@@ -217,6 +217,22 @@ test('a hook push blocked by the sync lock keeps its request and retries — it 
   } finally { cleanup(home, remote); }
 });
 
+test('0.5.20: a sync.lock naming a real, exited pid (a worker killed at an account switch) is reclaimed on the deferred-push path: the push runs, no wait', { skip: skipReason }, () => {
+  const { home, remote, stateDir } = sandbox();
+  try {
+    // a REAL pid that has exited (not an assumed-never-real number): what a hook-spawned push leaves when the app's teardown kills it
+    const child = spawnSync(process.execPath, ['-e', '0'], { windowsHide: true });
+    assert.ok(child.pid, 'spawnSync reports the pid it used');
+    writeFileSync(join(stateDir, 'sync.lock'), JSON.stringify({ pid: child.pid, at: Date.now(), host: 'test' }));
+    const env = { CLAUDE_SESSION_SYNC_DEFER_RETRY_MS: '400', CLAUDE_SESSION_SYNC_DEFER_MAX_ATTEMPTS: '60' };
+    assert.equal(run(['config', 'debounceMinutes', '0'], home, remote).status, 0);
+    assert.equal(run(['push', '--from-hook'], home, remote, env).status, 0);
+    assert.ok(waitFor(() => existsSync(join(remote, 'dot-claude', 'CLAUDE.md')), { timeoutMs: 30000 }), 'the deferred push must run despite the dead holder');
+    assert.ok(waitFor(() => !existsSync(join(stateDir, DEFERRED)), { timeoutMs: 15000 }));
+    assert.doesNotMatch(readFileSync(join(stateDir, 'sync.log'), 'utf8'), /deferred push: another sync is running/, 'a dead holder is never waited on');
+  } finally { cleanup(home, remote); }
+});
+
 test('a request left behind by a dead worker (machine shut down mid-window) is picked up by the next session', { skip: skipReason }, () => {
   const { home, remote, stateDir } = sandbox();
   try {

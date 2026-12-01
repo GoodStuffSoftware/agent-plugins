@@ -490,3 +490,51 @@ test('T10 accounts rc-sweep rejects an unreadable --before with exit 2 and write
   const stop = hooks.Stop.flatMap((g) => g.hooks);
   assert.ok(stop.some((h) => h.args?.includes('rc-turn-end') && h.timeout <= 10));
 });
+
+/* ------------------------------------------------------------------ 0.5.20: helpers that collide on the accounts lock */
+
+test('T11 two helpers end at once and contend for the accounts lock: the one refused waits (backoff, jitter) and both clear', async () => {
+  const w = repairWorld();
+  session(w, 2, { link: 'cse_dead2', at: '2026-11-15T10:00:00.000Z', rec: { cliSessionId: cli(2), cwd: 'C:\\synthetic\\project-2', isRunning: false } });
+  putRecord(w.folder.path, 1, { title: 'Session 1', cliSessionId: cli(1), cwd: 'C:\\synthetic\\project-1', isRunning: false });
+  const t1 = tpOf(w, 1); const t2 = tpOf(w, 2);
+  const b1 = readFileSync(t1, 'utf8'); const b2 = readFileSync(t2, 'utf8');
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: sid(1), now: NOW });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(2), session: sid(2), now: NOW });
+  const p = procs([proc(111, 1), proc(222, 2)]);
+  // the lock holder is slow: the process list yields to the event loop, so the other helper reaches the lock while it is held
+  const listProcs = async () => { await new Promise((r) => setImmediate(r)); return p.listProcs(); };
+  const waits = []; const logs = [];
+  const run = (n) => runTurnEnd(w.ctx, { cliSessionId: cli(n), projects: w.projects, rcLog: null, listProcs, stopPids: p.stopPids, random: () => 0.5,
+    sleep: async (ms) => { waits.push(ms); await new Promise((r) => setImmediate(r)); }, log: (l) => logs.push(l) });
+  const [a, b] = await Promise.all([run(1), run(2)]);
+  assert.equal(a.result.status, 'cleared', JSON.stringify(a.result));
+  assert.equal(b.result.status, 'cleared', JSON.stringify(b.result));
+  assert.ok(logs.some((l) => /the accounts lock was busy/.test(l)), logs.join('\n'));
+  assert.ok(waits.includes(1000), `a lock retry waited with the first backoff: ${waits}`);
+  assert.equal(readFileSync(t1, 'utf8').slice(b1.length), `${CLEAR(cli(1))}\n`);
+  assert.equal(readFileSync(t2, 'utf8').slice(b2.length), `${CLEAR(cli(2))}\n`);
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(2))), false);
+});
+
+test('T12 a lock that stays busy is retried only up to lockWaitMs, then the request is kept; the waits grow', async () => {
+  const w = repairWorld();
+  putRecord(w.folder.path, 1, { title: 'Session 1', cliSessionId: cli(1), cwd: 'C:\\synthetic\\project-1', isRunning: false });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: sid(1), now: NOW });
+  const p = procs([proc(111, 1)]);
+  const { acquireLock } = await import('../lib/lock.mjs');
+  const { accPath } = await import('../lib/accounts/state.mjs');
+  const held = acquireLock(accPath(w.ctx, 'accounts.lock'), { ttlMs: 600_000 });
+  assert.equal(held.acquired, true);
+  const waits = [];
+  try {
+    const r = await runTurnEnd(w.ctx, { cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, random: () => 0.5, delayMs: 0, lockWaitMs: 20_000, sleep: async (ms) => { waits.push(ms); } });
+    assert.equal(r.result.reason, 'locked');
+    assert.equal(r.kept, true);
+    assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), true);
+  } finally { held.release(); }
+  const retries = waits.slice(1);                    // the first entry is the initial delay
+  assert.deepEqual(retries, [1000, 2000, 4000, 8000, 10000]);
+  assert.deepEqual(p.st.stopped, [], 'nothing stopped while the lock was not held');
+});

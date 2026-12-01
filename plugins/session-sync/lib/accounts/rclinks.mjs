@@ -58,13 +58,25 @@ export function parseIdentityLog(text) {
   return out;
 }
 
+/** Per log path: the parse of the last read, and the size and mtime it was read at. The waiter looks at the history on every poll; an unchanged log is not read again. */
+const seedCache = new Map();
+let seedReads = 0;
+/** How many times a log has actually been read and parsed (a test hook: the steady-state poll must not add to it). */
+export const logSeedReads = () => seedReads;
+
 function readLogSeed(rcLog) {
   if (!rcLog) return [];
   let fd; try { fd = openSync(rcLog, 'r'); } catch { return []; }
   try {
-    const size = fstatSync(fd).size; const len = Math.min(size, 16 * 1024 * 1024);
+    const st = fstatSync(fd);
+    const hit = seedCache.get(rcLog);
+    if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.entries.map((e) => ({ ...e }));
+    const size = st.size; const len = Math.min(size, 16 * 1024 * 1024);
     const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, size - len);
-    return parseIdentityLog(buf.toString('utf8'));
+    seedReads++;
+    const entries = parseIdentityLog(buf.toString('utf8'));
+    seedCache.set(rcLog, { size, mtimeMs: st.mtimeMs, entries });
+    return entries.map((e) => ({ ...e }));
   } catch { return []; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }
 
@@ -131,6 +143,38 @@ export function recordSwitch(ctx, acct, atMs, o = {}) {
     writeHistory(ctx, list);
     return true;
   } catch { return false; }
+}
+
+/* ------------------------------------------------------------------ the switch sweep record (0.5.20) */
+
+/**
+ * A sign-in whose switch is younger than this and has no finished sweep on record is swept (level-triggered: the record decides, not the edge of
+ * one process's own pass). An older switch is left to the quit-time relink and the wake hook.
+ */
+export const SWEEP_RECENT_MS = 24 * 60 * 60 * 1000;
+/** The second sweep of a sign-in, this long after the first finished: it catches the CLIs that reconnected (and minted a random-named link) meanwhile. */
+export const SWEEP_SECOND_MS = 4 * 60 * 1000;
+/** The report flags the sign-in when no sweep has finished this long after the switch. */
+export const SWEEP_ATTENTION_MS = 5 * 60 * 1000;
+
+/** Which sign-in the switch sweep has run for: {acct, at (the switch, ms), startedAt, firstDoneAt, secondDoneAt} (ms). Its own file: never part of the state or the history. */
+export const sweepDoneFile = (ctx) => accPath(ctx, 'rc-sweep-done.json');
+
+/** The sweep record, or null when none is saved or it is unreadable. */
+export function readSweepDone(ctx) {
+  const j = readJson(sweepDoneFile(ctx), null);
+  if (!j || typeof j !== 'object' || !Number.isFinite(j.at)) return null;
+  return { acct: lower(j.acct), at: j.at, startedAt: Number.isFinite(j.startedAt) ? j.startedAt : null, firstDoneAt: Number.isFinite(j.firstDoneAt) ? j.firstDoneAt : null, secondDoneAt: Number.isFinite(j.secondDoneAt) ? j.secondDoneAt : null };
+}
+
+/** Save the sweep record (atomic). Never throws. */
+export function writeSweepDone(ctx, rec) {
+  try { writeJsonAtomic(sweepDoneFile(ctx), { v: 1, ...rec, acct: lower(rec.acct) }); return true; } catch { return false; }
+}
+
+/** Has the sweep of the sign-in that began at `at` for `acct` finished its first pass? (what the waiter and the report both ask) */
+export function sweepRanFor(done, acct, at) {
+  return !!done && done.acct === lower(acct) && done.at === at && done.firstDoneAt !== null;
 }
 
 export function readLedger(ctx) {

@@ -38,7 +38,8 @@ import { appState, lockfilePresent } from './accounts/appstate.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
-import { rcRepair, turnEndHook, runTurnEnd } from './accounts/rcrepair.mjs';
+import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
+import { recentSwitch, readSweepDone, writeSweepDone } from './accounts/rclinks.mjs';
 import { spawnPlan, spawnFixStep, spawnLook, spawnLine } from './accounts/rcspawn.mjs';
 import { installLogonTask, uninstallLogonTask, ensureLogonTask } from './accounts/logontask.mjs';
 import { createProgressUi } from './accounts/progress.mjs';
@@ -726,6 +727,18 @@ async function rcSweepCommand(ctx, args) {
     if (!Number.isFinite(before)) { console.error('Usage: accounts rc-sweep [--before <iso date-time>] [--dry-run] [--json]  (--before needs a date-time such as 2026-11-20T18:09:00Z)'); return 2; }
   }
   const r = await rcSweep(ctx, { before, dryRun: dry, log });
+  // 0.5.20: a sweep by hand that finished (nothing unknown, nothing failed) is the switch sweep of the current sign-in too: `ready` and `status` name this
+  // command as the remedy for "needs attention", so it must clear that flag. The waiter's second pass still runs (the record keeps secondDoneAt empty).
+  if (!dry && r.ran && r.failed === 0 && !r.unknown && r.acct && before === undefined) {
+    try {
+      const sw = recentSwitch(ctx, r.acct, ctx.now(), Infinity, {});
+      if (sw !== null) {
+        const prev = readSweepDone(ctx);
+        const same = !!prev && prev.acct === String(r.acct).toLowerCase() && prev.at === sw;
+        writeSweepDone(ctx, same ? { ...prev, firstDoneAt: prev.firstDoneAt ?? ctx.now() } : { acct: r.acct, at: sw, startedAt: ctx.now(), firstDoneAt: ctx.now(), secondDoneAt: null });
+      }
+    } catch { /* the report flag is a courtesy, never a failure of the sweep */ }
+  }
   const sessions = r.sessions ?? [];
   const facts = {
     ok: r.ran, command: 'rc-sweep', dryRun: dry, ran: r.ran, reason: r.reason ?? null, acct: r.acct,
@@ -842,7 +855,8 @@ async function accountsCommand(sub, args) {
       if (eq !== undefined) to = eq.slice('--to='.length);
       else if (ti >= 0) to = args[ti + 1] ?? '';
       if (to !== null && (!to || to.startsWith('--'))) throw new ReadyError('--to needs an account id (or the start of one)');
-      const r = await runReady(ctx, { to });
+      const rcs = rcRestoreNow();
+      const r = await runReady(ctx, { to, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
       emit(r, formatReady(r));
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -855,6 +869,8 @@ async function accountsCommand(sub, args) {
     let remote = null;
     if (has('--remote')) remote = await accountsRemoteCheck(ctx);
     const st = collectStatus(ctx, { probe: true });
+    const rcs = rcRestoreNow();
+    st.rcNames = await rcNameStatus(ctx, { appRunning: st.app.running, sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' });   // 0.5.20: read only
     const lines = formatStatus(st, { all: has('--all') });
     if (remote) lines.push(remote.checked ? `Remote check: ${remote.ids} record(s), ${remote.duplicates} duplicate(s)${remote.neverPushed ? ' (nothing has been pushed yet)' : ''}.` : `Remote check not run: ${remote.reason}.`);
     emit({ command: 'status', ...st, ...(remote ? { remoteCheck: remote } : {}) }, lines);

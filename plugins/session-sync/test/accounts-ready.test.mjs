@@ -343,6 +343,7 @@ test('cli: accounts ready exits 2 for an unknown --to and for --to without a val
   assert.equal(j.verdict, r.status === 0 ? 'GO' : 'NO-GO');
   assert.equal(j.target, CB.slice(0, 8));
   assert.ok(Array.isArray(j.copies) && typeof j.elapsedMs === 'number' && 'before' in j.waiter && 'after' in j.waiter);
+  assert.ok('rc' in j, 'the Remote Control name report is part of the JSON');
 });
 
 test('cli: accounts ready exits 2 (not 3) when the desktop store is missing', () => {

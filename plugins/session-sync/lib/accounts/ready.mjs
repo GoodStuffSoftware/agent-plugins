@@ -28,6 +28,7 @@ import { inventory, classify, makeSummarizer } from './rectify.mjs';
 import { heldConversations } from './report.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
+import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const IN_USE = '.in_use';
@@ -140,6 +141,7 @@ export function backupCopy(path, version, home, now) {
   for (let n = 2; existsSync(dir); n++) dir = `${base}-${n}`;
   mkdirSync(dirname(dir), { recursive: true });
   cpSync(path, dir, { recursive: true, filter: (p) => !kept(relative(path, p).split(sep).join('/')) });
+  rmSync(join(dir, IN_USE), { recursive: true, force: true });   // some Node versions on Windows still create the filtered-out folder
   return dir;
 }
 
@@ -271,7 +273,7 @@ export async function runReady(ctx, o = {}) {
   const self = o.self ?? { kind: 'self', path: SELF_ROOT, version: PLUGIN_VERSION ?? '' };
   const deps = {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
-    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, ...(o.deps ?? {}),
+    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x), ...(o.deps ?? {}),
   };
   const reasons = [];
   const why = (code, text) => reasons.push({ code, text });
@@ -343,10 +345,15 @@ export async function runReady(ctx, o = {}) {
     if (midTurn.length) why('mid-turn', `${midTurn.length} session(s) still running: ${midTurn.map((m) => m.id).join(', ')}`);
   }
 
+  // 5 (0.5.20): the Remote Control names after a switch: read only; a sign-in with no switch sweep within about 5 minutes needs attention
+  let rc = null;
+  try { rc = await deps.rcNames(ctx, { ...(o.rc ?? {}), appRunning: app.running, now }); } catch (e) { rc = { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
+  if (rc?.attention) why('rc-sweep-missing', `Remote Control names: ${rc.attentionWhy}`);
+
   return {
     ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
-    copies, waiter: { before, after, takeover: take }, behind, midTurn, elapsedMs: Date.now() - t0,
+    copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
 }
 
@@ -363,6 +370,7 @@ export function formatReady(r) {
   out.push(`waiter ${w.before.alive ? (w.before.version ?? '?') : 'none'} -> ${w.after.alive ? (w.after.version ?? '?') : 'none'}`);
   out.push(`behind copies: target ${r.behind.target}, source ${r.behind.source}${r.behind.target ? ` (${r.behind.targetIds.slice(0, 10).join(', ')})` : ''}`);
   out.push(`mid-turn: ${r.midTurn.length ? r.midTurn.map((m) => m.id).join(', ') : 'none'}`);
+  out.push(...formatRcNames(r.rc));
   out.push(`${r.elapsedMs} ms`);
   return out;
 }

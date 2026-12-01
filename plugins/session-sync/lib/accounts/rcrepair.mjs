@@ -15,12 +15,13 @@
  *
  * Test seams: o.listProcs (async () => [{pid, ids, resume}] | null), o.stopPids ((pids) => any), o.acct, o.projects, o.now, o.rcLog.
  */
-import { copyFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason } from './rcrestore.mjs';
-import { makeForeign } from './rclinks.mjs';
+import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS } from './rcrestore.mjs';
+import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
+import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
 
@@ -73,6 +74,12 @@ export async function rcRepair(ctx, o = {}) {
   }
 
   if (rec.isRunning === true && o.atTurnEnd !== true) return refuse('mid-turn', 'That session is mid-turn. Wait until it is idle.', base);   // a request for the end of the turn is made mid-turn by definition
+  // 0.5.20: the waiter serves a kept request without the session's own Stop hook, so the record's flag is not the only gate: a transcript written
+  // within quietMs means a turn has just started (or is running) even if the record does not say so yet (liveRelinkPass asks the same, LIVE_QUIET_MS).
+  if (o.quietMs > 0) {
+    let age = null; try { age = nowMs() - statSync(transcript).mtimeMs; } catch { /* unreadable: the repair itself fails later */ }
+    if (age !== null && age < o.quietMs) return refuse('mid-turn', 'That session wrote its transcript a moment ago, so it may be mid-turn. Wait until it is idle.', base);
+  }
   const entry = lastBridgeEntry(transcript);
   // stale: noHistoryBackfill, minted under another account, or minted before this sign-in began (read only: nothing is kept). An explicit
   // repair does not apply the automatic passes' gone-bounce guard (isGoneBounce): the user asked for this session.
@@ -205,8 +212,10 @@ const RETRY_REASONS = new Set(['locked', 'unknown-processes', 'cli-still-live', 
 
 /**
  * The helper: wait, then the existing `--stop-cli` repair for the request's conversation, then delete the request. A mid-turn refusal (the
- * app has not yet marked the turn as ended) is retried a few times, TURN_END_DELAY_MS apart.
- * o: { cliSessionId, delayMs, midTurnTries (5), sleep(ms), log(line), + rcRepair's seams: listProcs, stopPids, acct, projects, now, rcLog, platform }
+ * app has not yet marked the turn as ended) is retried a few times, TURN_END_DELAY_MS apart. A refusal because another pass holds the accounts
+ * lock (several helpers end at once, or a sweep runs) is retried too, with growing waits and jitter, for up to TURN_END_LOCK_WAIT_MS: an idle
+ * session has no next turn to try again at (0.5.20).
+ * o: { cliSessionId, delayMs, midTurnTries (5), lockWaitMs (90 s), random() (jitter seam), sleep(ms), log(line), + rcRepair's seams: listProcs, stopPids, acct, projects, now, rcLog, platform }
  * @returns {Promise<{ran:boolean, reason?:string, result?:object}>}
  */
 export async function runTurnEnd(ctx, o = {}) {
@@ -217,17 +226,78 @@ export async function runTurnEnd(ctx, o = {}) {
   if (!req || req.cliSessionId !== id) return { ran: false, reason: 'no-request' };
   const sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   await sleep(o.delayMs ?? TURN_END_DELAY_MS);
-  const { cliSessionId: _a, delayMs: _b, midTurnTries: _c, sleep: _d, ...seams } = o;
-  let r = null;
-  for (let i = 0; i < Math.max(1, o.midTurnTries ?? 5); i++) {
-    r = await rcRepair(ctx, { ...seams, id, stopCli: true, force: req.force === true, log });
-    if (r.reason !== 'mid-turn') break;
-    await sleep(o.delayMs ?? TURN_END_DELAY_MS);
+  const { cliSessionId: _a, delayMs: _b, midTurnTries: _c, sleep: _d, lockWaitMs: _e, random: _f, ...seams } = o;
+  const lockWaitMs = o.lockWaitMs ?? TURN_END_LOCK_WAIT_MS;
+  const random = o.random ?? Math.random;
+  let r = null; let lockWaited = 0; let lockTries = 0; let backoff = 1000;
+  for (;;) {
+    for (let i = 0; i < Math.max(1, o.midTurnTries ?? 5); i++) {
+      r = await rcRepair(ctx, { ...seams, id, stopCli: true, force: req.force === true, log });
+      if (r.reason !== 'mid-turn') break;
+      await sleep(o.delayMs ?? TURN_END_DELAY_MS);
+    }
+    if (r.reason !== 'locked' || lockWaited >= lockWaitMs) break;
+    const wait = Math.round(backoff * (0.5 + random()));   // 0.5x to 1.5x: helpers that collided do not collide again
+    await sleep(wait);
+    lockWaited += wait; lockTries++; backoff = Math.min(backoff * 2, 10_000);
   }
+  if (lockTries) log(`rc-turn-end: ${id.slice(0, 8)}: the accounts lock was busy, ${lockTries} retr${lockTries === 1 ? 'y' : 'ies'} over ${Math.round(lockWaited / 1000)} s`);
   const keep = !r.ok && RETRY_REASONS.has(r.reason);
   if (!keep) removeTurnEndRequest(ctx, id);
   log(`rc-turn-end: ${id.slice(0, 8)}: ${r.ok ? r.status : `refused (${r.reason})`}${keep ? ', request kept for the next turn' : ''}`);
   return { ran: true, result: r, kept: keep };
+}
+
+/** How long a helper keeps retrying a busy accounts lock before it keeps the request. */
+export const TURN_END_LOCK_WAIT_MS = 90 * 1000;
+/** The waiter serves a kept request itself, at most this many times (looks that find the session mid-turn do not count). */
+export const TURN_END_WAITER_MAX_TRIES = 5;
+/** The waiter looks at a kept request again no sooner than this after its own try (the waiter keeps the time in memory). */
+export const TURN_END_WAITER_GAP_MS = 2 * 60 * 1000;
+
+/**
+ * 0.5.20: the requests the waiter may serve now. A request that is kept (its helper was refused, or no turn of that session ended since it
+ * was queued) is no longer left for a next turn that an idle session never has. Expired requests are dropped. Not due: a helper started by the
+ * hook is in flight (TURN_END_GAP_MS), or the waiter already tried TURN_END_WAITER_MAX_TRIES times. Never throws.
+ * @returns {string[]} CLI session ids, oldest request first
+ */
+export function dueTurnEndRequests(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const due = [];
+  try {
+    for (const name of readdirSync(turnEndDir(ctx))) {
+      const m = /^(.+)\.json$/.exec(name);
+      if (!m || !SAFE_ID.test(m[1])) continue;
+      const id = m[1].toLowerCase();
+      const req = readJson(turnEndFile(ctx, id), null);
+      if (!req || req.cliSessionId !== id) continue;
+      if (!(now - req.at < TURN_END_MAX_AGE_MS)) { removeTurnEndRequest(ctx, id); continue; }
+      if ((req.waiterTries ?? 0) >= TURN_END_WAITER_MAX_TRIES) continue;
+      if (now - (req.launchedAt ?? 0) < TURN_END_GAP_MS) continue;
+      due.push({ id, at: req.at });
+    }
+  } catch { /* no folder: nothing is queued */ }
+  return due.sort((a, b) => a.at - b.at).map((d) => d.id);
+}
+
+/**
+ * Serve one kept request from the waiter: the helper's work without the 2 s wait. A session that is mid-turn is refused by the repair itself
+ * (its own Stop hook serves it then); any other kept refusal counts as one waiter try. A transcript written within LIVE_QUIET_MS also counts as
+ * mid-turn (o.quietMs, default LIVE_QUIET_MS). o: runTurnEnd's seams.
+ *
+ * The try count is a read-modify-write of the request file with no lock: the Stop hook's helper may delete the file (or the hook rewrite
+ * launchedAt) between the read and the rename. Worst case: a deleted request comes back for one more no-op round (not-stale), or one extra
+ * helper starts (the accounts lock serializes them). Bounded by TURN_END_MAX_AGE_MS, 3 hook launches and TURN_END_WAITER_MAX_TRIES: accepted.
+ */
+export async function serveTurnEndRequest(ctx, id, o = {}) {
+  const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });
+  try {
+    if (r.kept && r.result?.reason !== 'mid-turn') {
+      const req = readJson(turnEndFile(ctx, id), null);
+      if (req && req.cliSessionId === String(id).toLowerCase()) writeJsonAtomic(turnEndFile(ctx, id), { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+    }
+  } catch { /* the count is a bound, not a promise */ }
+  return r;
 }
 
 /**
@@ -250,4 +320,64 @@ export function queueBouncedRepairs(ctx, bounced, o = {}) {
     } catch (e) { try { o.log?.(`rc-bounce: queue failed ${e?.message ?? e}`); } catch { /* never throws */ } }
   }
   return queued;
+}
+
+/* ------------------------------------------------------------------ the report after a switch (0.5.20) */
+
+const shortId = (id) => String(id ?? '').replace(/^local_/, '').slice(0, 8);
+
+/**
+ * Read-only: where the Remote Control names stand for the signed-in account, for `accounts ready` and `accounts status`. It runs the live relink
+ * as a dry run over every record (nothing is cleared, nothing is stopped, no ledger is written) and reads the sweep record and the spawn records.
+ *   randomNamed   sessions that have a random name now: the CLI is live and holds a gone-bounce link minted after the switch; `queued` says whether
+ *                 the repair for the end of that session's turn is on file (rc-turn-end/<cli id>.json)
+ *   staleLeft     sessions with a stale or foreign link and no live CLI: they would come back with a random name on the next resume (the sweep clears them)
+ *   spawnPending  sessions started from claude.ai under another account, waiting for the spawn fix
+ *   sweep         the switch sweep of the current sign-in: ran (first pass finished), when, and the second pass
+ *   attention     the sign-in began more than SWEEP_ATTENTION_MS ago (within the sweep window), Claude runs, and no sweep has finished for it
+ * o: { acct, now, appRunning (default true), sweepExpected (default true; false when rcRestore or its live relink is off: the waiter then never sweeps), projects, rcLog, liveCliIds (test seam), cimTimeoutMs }. Never throws: { checked:false, error } on failure.
+ */
+export async function rcNameStatus(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const out = { checked: false, acct: null, switchAt: null, randomNamed: [], randomNamedCount: 0, queuedCount: 0, staleLeft: 0, liveUnknown: false,
+    spawnPending: 0, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
+  try {
+    const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
+    out.acct = acct ? String(acct).slice(0, 8) : null;
+    if (!acct || !ctx.store || !ctx.userData) return out;
+    const sw = recentSwitch(ctx, acct, now, Infinity, { rcLog: o.rcLog });
+    out.switchAt = sw === null ? null : new Date(sw).toISOString();
+    const done = readSweepDone(ctx);
+    const ran = sw !== null && sweepRanFor(done, acct, sw);
+    const mine = sw !== null && !!done && done.at === sw && done.acct === String(acct).toLowerCase();
+    out.sweep = { ran, startedAt: mine && done.startedAt ? new Date(done.startedAt).toISOString() : null,
+      firstDoneAt: mine && done.firstDoneAt ? new Date(done.firstDoneAt).toISOString() : null, secondDoneAt: mine && done.secondDoneAt ? new Date(done.secondDoneAt).toISOString() : null };
+    try { out.spawnPending = spawnStatus(ctx, { acct }).pending.length; } catch { /* a status line never fails the report */ }
+    const res = await liveRelinkPass(ctx, { dryRun: true, all: true, acct, now, projects: o.projects, rcLog: o.rcLog, cimTimeoutMs: o.cimTimeoutMs ?? 10000,
+      ...('liveCliIds' in o ? { liveCliIds: o.liveCliIds } : {}) });
+    if (res.ran) {
+      out.checked = true;
+      out.randomNamed = res.bounced.map((b) => ({ id: shortId(b.id), cliSessionId: String(b.cliSessionId).slice(0, 8), title: b.title ?? '', queued: existsSync(turnEndFile(ctx, b.cliSessionId)) }));
+      out.randomNamedCount = out.randomNamed.length;
+      out.queuedCount = out.randomNamed.filter((b) => b.queued).length;
+      out.liveUnknown = res.unknown > 0;
+      out.staleLeft = res.unknown > 0 ? res.candidates : Math.max(0, res.candidates - res.skippedLive);
+    }
+    const age = sw === null ? null : now - sw;
+    if (sw !== null && !ran && o.appRunning !== false && o.sweepExpected !== false && age >= (o.attentionMs ?? SWEEP_ATTENTION_MS) && age <= SWEEP_RECENT_MS) {
+      out.attention = true;
+      out.attentionWhy = mine && done.startedAt ? 'the switch sweep started but has not finished' : 'no switch sweep has run for the current sign-in';
+    }
+  } catch (e) { out.error = String(e?.message ?? e).slice(0, 200); }
+  return out;
+}
+
+/** Plain lines for the report: ids and counts only. */
+export function formatRcNames(rc) {
+  if (!rc) return [];
+  if (!rc.checked) return [`Remote Control names: not checked${rc.error ? ` (${rc.error})` : ''}.`];
+  const sweep = rc.switchAt === null ? 'no switch recorded' : rc.sweep.ran ? `switch sweep ran ${rc.sweep.firstDoneAt}${rc.sweep.secondDoneAt ? `, second pass ${rc.sweep.secondDoneAt}` : ', second pass pending'}` : rc.sweep.startedAt ? 'switch sweep started, not finished' : 'switch sweep has NOT run for this sign-in';
+  const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}.`];
+  if (rc.attention) out.push(`  needs attention: ${rc.attentionWhy}. Run: accounts rc-sweep (the accounts skill, \`Random Remote Control name on a running session\`).`);
+  return out;
 }

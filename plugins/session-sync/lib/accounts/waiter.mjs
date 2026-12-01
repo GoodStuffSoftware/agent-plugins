@@ -34,9 +34,9 @@ import { PLUGIN_VERSION, codeHash, compareVersions } from './version.mjs';
 import { verifyProcess, WAITER_MARKER } from './procid.mjs';
 import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
-import { recentSwitch } from './rclinks.mjs';
+import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
-import { queueBouncedRepairs } from './rcrepair.mjs';
+import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
@@ -46,8 +46,10 @@ const LAUNCH_LOOK_MS = 10 * 60 * 1000;
 const SWEEP_BACKOFF_MS = [3000, 10000, 30000, 60000, 60000];
 /** No per-pass cap for the switch sweep (rcRestore.liveMax stays the cap of the periodic pass). */
 const SWEEP_MAX = 1000;
-/** A watcher that starts this soon after a switch sweeps at once. */
-const SWEEP_RECENT_MS = 15 * 60 * 1000;
+/** 0.5.20: the sweep windows (SWEEP_RECENT_MS, SWEEP_SECOND_MS) live in rclinks.mjs: the report asks the same questions. */
+export { SWEEP_SECOND_MS };
+/** 0.5.20: a failed sweep is not started again for this long (no hot loop on a broken pass). */
+const SWEEP_FAIL_WAIT_MS = 60 * 1000;
 /** 0.5.12: after a switch the sweep runs again every SWEEP_RETRY_MS until nothing is left to clear, for at most SWEEP_WINDOW_MS in all (RC reconnects about 3.5 minutes after a switch). */
 export const SWEEP_RETRY_MS = 15 * 1000;
 export const SWEEP_WINDOW_MS = 3 * 60 * 1000;
@@ -55,7 +57,7 @@ export const SWEEP_WINDOW_MS = 3 * 60 * 1000;
 const SWEEP_RETRY_VERDICTS = new Set(['quiet', 'unknown', 'mid-turn', 'failed', 'deferred', 'live']);
 
 /** Is anything left for another sweep pass? The result of liveRelinkPass: a session still waiting, or a pass that found the accounts lock held. */
-export const sweepLeft = (res) => !!res && (res.reason === 'locked' || (res.sessions ?? []).some((x) => SWEEP_RETRY_VERDICTS.has(x.outcome)));
+export const sweepLeft = (res) => !!res && (res.reason === 'locked' || res.reason === 'failed' || (res.sessions ?? []).some((x) => SWEEP_RETRY_VERDICTS.has(x.outcome)));
 
 /**
  * The switch sweep with retries (0.5.12): run `pass()` (one liveRelinkPass result), and again every retryMs while sweepLeft, until the window
@@ -425,37 +427,72 @@ export async function runWaiter(ctx, o = {}) {
       // 0.5.12: a session that came back from a switch with a random name (idle, its CLI live): the repair is queued for the end of its own turn, never run mid-turn
       if (res?.bounced?.length) queueBouncedRepairs(ctx, res.bounced, { log: (l) => o.log?.(l) });
       return res;
-    } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return null; }
+    } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return { ran: false, reason: 'failed' }; }
   };
   /**
    * The switch sweep, in the background (its back-off takes minutes; the watcher goes on serving the folders). One at a time, and one per
    * sign-in: a second trigger for the same switch (the switch event and a new waiter's start-up look) does nothing. `w.sweep` is the promise.
    */
-  const switchSweep = () => {
+  const sweepLook = () => {
     const c = rcCfg();
     if (!c || c.liveRelink !== 'idle-only') return;
-    let at = null; try { at = recentSwitch(ctx, readSignedIn(ctx.userData), ctx.now(), Infinity, { rcLog: o.rcOpts?.rcLog }); } catch { /* no history: sweep anyway */ }
-    if (at !== null && w.sweptSwitch === at) return;
-    w.sweptSwitch = at;
-    if (w.sweeping) { w.sweepAgain = true; return; }
-    w.sweeping = true;
+    let acct = null; let at = null;
+    try {
+      acct = readSignedIn(ctx.userData);
+      at = recentSwitch(ctx, acct, ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog });
+    } catch (e) { o.log?.(`waiter: sweep look failed: ${e?.message ?? e}`); return; }
+    if (at === null) return;
+    if (w.sweeping) { if (at !== w.sweepAt) w.sweepAgain = true; return; }
+    if (clock() < w.sweepFailUntil) return;
+    const done = readSweepDone(ctx);
+    const same = !!done && done.acct === String(acct).toLowerCase() && done.at === at;
+    let kind = null;
+    if (!sweepRanFor(done, acct, at)) kind = 'first';
+    else if (same && done.secondDoneAt === null && ctx.now() - done.firstDoneAt >= (o.sweepSecondMs ?? SWEEP_SECOND_MS)) kind = 'second';
+    if (kind) startSweep(acct, at, kind, same ? done : null);
+  };
+  const startSweep = (acct, at, kind, prev) => {
+    w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
+    const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
+    // claimed before the work; a record without firstDoneAt is an unfinished sweep, run again by the next look (this watcher's or a replaced one's).
+    // A record that cannot be written must not turn every poll into a new sweep: wait SWEEP_FAIL_WAIT_MS (review 0.5.20).
+    if (kind === 'first' && !writeSweepDone(ctx, rec)) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+    o.log?.(`waiter: switch sweep (${kind}) for the sign-in that began ${new Date(at).toISOString()}`);
     w.sweep = (async () => {
       try {
-        do {
-          w.sweepAgain = false;
-          await sweepWithRetry(() => liveStep(true), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
-        } while (w.sweepAgain);
-      }
+        let last = null;
+        await sweepWithRetry(async () => (last = await liveStep(true)), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
+        if (last?.reason === 'locked' || last?.reason === 'failed' || last?.unknown > 0) {
+          // the lock stayed busy, the pass failed or the process list stayed unreadable for the whole window: nothing was cleared, so the sweep is not finished and
+          // the report must not say it ran (review 0.5.20). The next look sweeps again, after SWEEP_FAIL_WAIT_MS, while the switch is recent (SWEEP_RECENT_MS).
+          // Sessions that are merely busy (live, mid-turn) stay what they were: the sweep ran, their repair is the turn-end request's job.
+          if (!w.sweepAgain) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+          o.log?.(`waiter: switch sweep (${kind}) could not read or lock; it runs again`);
+        } else if (!writeSweepDone(ctx, kind === 'first' ? { ...rec, firstDoneAt: ctx.now() } : { ...rec, secondDoneAt: ctx.now() })) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+      } catch (e) { w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS; o.log?.(`waiter: switch sweep failed: ${e?.message ?? e}`); }
       finally { w.sweeping = false; }
     })();
   };
-  /** A watcher that starts within SWEEP_RECENT_MS of a switch (the old one was replaced, or the app was just started) sweeps at once, not after liveEveryMs. */
-  const startupSweep = () => {
-    if (!rcCfg()) return;
-    try {
-      if (recentSwitch(ctx, readSignedIn(ctx.userData), ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog }) !== null) switchSweep();
-    } catch (e) { o.log?.(`waiter: start-up sweep look failed: ${e?.message ?? e}`); }
+  /**
+   * 0.5.20: kept turn-end requests (rc-turn-end/<cli>.json) whose session is idle. A request is kept when its helper was refused (the accounts
+   * lock was busy) or when no turn of that session ended since it was queued; an idle session never has a next turn, so the waiter serves it
+   * (the repair itself refuses a session that is mid-turn, and that session's own Stop hook serves it then). One at a time, in the background.
+   * `w.turnEnd` is the promise.
+   */
+  const turnEndLook = () => {
+    if (w.turnEnding || !rcCfg()) return;
+    let id = null;
+    try { id = dueTurnEndRequests(ctx).find((x) => !(clock() < (w.turnEndNext.get(x) ?? 0))) ?? null; } catch { return; }
+    if (!id) return;
+    w.turnEnding = true; w.turnEndNext.set(id, clock() + TURN_END_WAITER_GAP_MS);
+    o.log?.(`waiter: kept turn-end request for ${id.slice(0, 8)}: serving it`);
+    w.turnEnd = (async () => {
+      try { await serveTurnEndRequest(ctx, id, { projects: o.rcOpts?.projects, rcLog: o.rcOpts?.rcLog, platform: ctx.platform, log: (l) => o.log?.(l), ...(o.turnEndOpts ?? {}) }); }
+      catch (e) { o.log?.(`waiter: turn-end request failed: ${e?.message ?? e}`); }
+      finally { w.turnEnding = false; }
+    })();
   };
+  const switchSweep = sweepLook;   // the switch seen by this watcher's own pass is a hint: the record on disk decides
   /**
    * Sessions started from claude.ai under another account (rcspawn.mjs). While the app runs: detect and report only ("pending, fixed at the
    * next quit or switch"), once per change of the flagged set. At a stop with rcRestore off (rcQuitStep does it otherwise): repair.
@@ -492,7 +529,8 @@ export async function runWaiter(ctx, o = {}) {
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
-    sweep: null, sweeping: false, sweepAgain: false, sweptSwitch: null, startupLooked: false };
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0,
+    turnEnd: null, turnEnding: false, turnEndNext: new Map() };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
   /** The accounts are not linked and nothing asks for a link: this watcher only does the Remote Control restore. */
@@ -563,7 +601,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running && !w.startupLooked) { w.startupLooked = true; startupSweep(); }
+      if (app.running) { sweepLook(); turnEndLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 
