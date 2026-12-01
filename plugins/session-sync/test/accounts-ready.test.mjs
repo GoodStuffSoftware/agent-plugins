@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { runReady, mirrorTree, backupCopy, resolveTarget, waiterOlderThanSelf, formatReady, ReadyError } from '../lib/accounts/ready.mjs';
 import { emptyState, saveState, accPath } from '../lib/accounts/state.mjs';
 import { pairKey } from '../lib/accounts/folders.mjs';
+import { addWaiver, removeWaiver } from '../lib/accounts/connsets.mjs';
 import { makeRoot, makeClock, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { CLI } from './fixtures/cliworld.mjs';
 
@@ -392,4 +393,89 @@ test('hook: a live waiter older than this copy starts the takeover through the l
   writeFileSync(claim, JSON.stringify({ pid: process.pid, at: Date.now(), version: ver }));
   hook();   // a current waiter
   assert.equal(takeovers(), 0);
+});
+
+/* ------------------------------------------------------------------ 0.5.21: connector parity (leg A) */
+
+const entry = (n, over = {}) => ({
+  org: null, capturedAt: '2026-01-15T00:00:00.000Z', eventAt: new Date(1_800_000_000_000 - 3600_000).toISOString(), sessionId: `local_${uuid('c', 1)}`, serverCount: n, settled: true, withheld: false,
+  intervalStart: null, connectors: Array.from({ length: n }, (_, i) => ({ name: ['Gmail', 'Drive', 'Calendar', 'Notes'][i], url: `https://${['gmail', 'drive', 'cal', 'notes'][i]}.example.test/mcp`, uuid: uuid(over.uuidSeed ?? 'e', i + 1) })), ...over.fields,
+});
+const putSets = (ctx, a, b) => writeFileSync(accPath(ctx, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { ...(a ? { [A]: a } : {}), ...(b ? { [B]: b } : {}) } }));
+const codes = (r) => r.reasons.map((x) => x.code);
+const warns = (r) => (r.warnings ?? []).map((x) => x.code);
+
+test('ready connectors: a target that lacks connectors the loaded account has is a NO-GO with one add line each; the JSON and text carry names and URLs, never uuids', async () => {
+  const w = world();
+  putSets(w.ctx, entry(4), entry(2, { uuidSeed: 'f' }));
+  const r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }) } });
+  assert.equal(r.verdict, 'NO-GO');
+  assert.ok(codes(r).includes('connectors-missing'));
+  assert.match(r.reasons.find((x) => x.code === 'connectors-missing').text, /lacks 2 connector\(s\).*Calendar https:\/\/cal\.example\.test\/mcp.*Notes/);
+  assert.deepEqual(r.connectors.missing.map((m) => m.name), ['Calendar', 'Notes']);
+  assert.equal(r.connectors.source.count, 4);
+  assert.equal(r.connectors.target.count, 2);
+  assert.equal(r.connectors.missing[0].add.email, 'second@example.test');
+  const text = formatReady(r);
+  assert.ok(text.includes('connectors: target bbbbbbbb has 2 of 4 (missing 2, waived 0)'), text.join('\n'));
+  const add = text.filter((l) => l.startsWith('  add '));
+  assert.equal(add.length, 2);
+  assert.match(add[0], /^  add Calendar https:\/\/cal\.example\.test\/mcp: claude\.ai Settings > Connectors, signed in as second@example\.test/);
+  const all = JSON.stringify(r) + text.join('\n');
+  assert.ok(!all.includes(uuid('e', 1)) && !all.includes(uuid('f', 1)), 'no connector uuid is printed');
+});
+
+test('ready connectors: the same connectors under other uuids, and extra ones on the target, are no reason and no WARN', async () => {
+  const w = world();
+  putSets(w.ctx, entry(3), entry(4, { uuidSeed: 'f' }));
+  const r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.deepEqual(warns(r), []);
+  assert.deepEqual(r.connectors.missing, []);
+  assert.deepEqual(r.connectors.extra.map((c) => c.name), ['Notes']);
+});
+
+test('ready connectors: WARN lines never block: no captured set for the target, an unsettled set, a capture older than 14 days', async () => {
+  const w = world();
+  putSets(w.ctx, entry(3), null);
+  let r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.deepEqual(warns(r), ['connectors-unknown']);
+  assert.ok(formatReady(r).some((l) => l.startsWith('WARN ') && /no captured connector set for account bbbbbbbb/.test(l)));
+  putSets(w.ctx, entry(3), entry(3, { fields: { settled: false } }));
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO');
+  assert.deepEqual(warns(r), ['connectors-unsettled']);
+  putSets(w.ctx, entry(3), entry(3, { fields: { eventAt: new Date(w.ctx.now() - 20 * 86400_000).toISOString() } }));
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO');
+  assert.deepEqual(warns(r), ['connectors-stale-capture']);
+  putSets(w.ctx, null, entry(3));
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO');
+  assert.ok(warns(r).includes('connectors-unknown'), 'no set for the loaded account: not compared, not blocked');
+  assert.deepEqual(r.connectors.missing, []);
+});
+
+test('ready connectors: a waiver turns the NO-GO into a GO with a WARN naming it; it applies to its account only; removing it brings the NO-GO back', async () => {
+  const w = world();
+  putSets(w.ctx, entry(4), entry(3));
+  let r = await w.run({ to: 'bbbb' });
+  assert.deepEqual(codes(r), ['connectors-missing']);
+  addWaiver(w.ctx, 'Notes', { account: A, reason: 'wrong account' });
+  r = await w.run({ to: 'bbbb' });
+  assert.deepEqual(codes(r), ['connectors-missing'], 'a waiver for the loaded account does not cover the target');
+  addWaiver(w.ctx, 'https://notes.example.test/mcp', { account: B, reason: 'not needed here' });
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.deepEqual(warns(r), ['connectors-waived']);
+  assert.match(r.warnings[0].text, /1 connector\(s\) waived for account bbbbbbbb: Notes/);
+  assert.deepEqual(r.connectors.waived.map((x) => x.name), ['Notes']);
+  assert.deepEqual(r.connectors.missing, []);
+  assert.ok(formatReady(r).includes('connectors: target bbbbbbbb has 3 of 4 (missing 0, waived 1)'));
+  assert.deepEqual(removeWaiver(w.ctx, 'Notes', { account: A }), { removed: 1 });
+  assert.deepEqual(removeWaiver(w.ctx, 'https://notes.example.test/mcp', { account: B }), { removed: 1 });
+  r = await w.run({ to: 'bbbb' });
+  assert.deepEqual(codes(r), ['connectors-missing']);
+  assert.deepEqual(warns(r), []);
 });
