@@ -255,6 +255,39 @@ test('R15 the waiter serves a kept request of an idle session itself (no next tu
   assert.equal(logs.filter((l) => /kept turn-end request for/.test(l)).length >= 2, true);
 });
 
+test('R17 the waiter does not serve a request whose transcript was written a moment ago (a turn may have just started): not a try, no stop, no write', async () => {
+  const w = world();
+  const tp = repairable(w, 1);
+  setMtime(tp, NOW - 10_000);   // the record says idle, the transcript says otherwise
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: sid(1), now: NOW - 1000 });
+  const p = fakeProcs([{ pid: 111, ids: [cli(1)], resume: [cli(1)] }]);
+  const before = readFileSync(tp, 'utf8');
+  const logs = await watch(w, { liveRelinkFn: recorder().fn, extra: { ...WIDE, turnEndOpts: { listProcs: p.listProcs, stopPids: p.stopPids, sleep: async () => {} } }, steps: 6 });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(readFileSync(tp, 'utf8'), before, `nothing written\n${logs.join('\n')}`);
+  assert.deepEqual(p.st.stopped, [], 'no CLI was stopped');
+  const req = JSON.parse(readFileSync(turnEndFile(w.ctx, cli(1)), 'utf8'));
+  assert.equal(req.waiterTries ?? 0, 0, 'a quiet-window refusal is not a try');
+  setMtime(tp, NOW - 3600_000);   // quiet now: the same request is served by the next look
+  const { serveTurnEndRequest } = await import('../lib/accounts/rcrepair.mjs');
+  const r = await serveTurnEndRequest(w.ctx, cli(1), { projects: w.projects, rcLog: null, platform: 'win32', listProcs: p.listProcs, stopPids: p.stopPids, sleep: async () => {} });
+  assert.equal(r.result.status, 'cleared');
+  assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
+});
+
+test('R18 a switch sweep that could not take the lock (or read the process list) is not recorded as finished: the report does not say it ran, and it is retried after a wait', async () => {
+  const w = world();
+  let n = 0;
+  const logs = await watch(w, { liveRelinkFn: async () => { n++; return { ran: false, reason: 'locked', sessions: [], bounced: [] }; },
+    extra: { ...WIDE, sweepRetryMs: 1, sweepWindowMs: 5, sweepSleep: async () => {} }, steps: 30 });
+  const d = readSweepDone(w.ctx);
+  assert.equal(d?.firstDoneAt ?? null, null, 'no finished first pass on record');
+  assert.equal(sweepRanFor(d, ME, SWITCH), false);
+  assert.ok(n >= 1);
+  assert.equal(logs.filter((l) => /switch sweep \(first\) for/.test(l)).length, 1, 'one sweep within the wait (no hot loop)');
+  assert.ok(logs.some((l) => /could not read or lock/.test(l)));
+});
+
 test('R16 dueTurnEndRequests: an in-flight helper, an exhausted request and an expired request are not due; the expired one is dropped', () => {
   const w = world();
   writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: null, now: NOW - 1000 });

@@ -57,7 +57,7 @@ export const SWEEP_WINDOW_MS = 3 * 60 * 1000;
 const SWEEP_RETRY_VERDICTS = new Set(['quiet', 'unknown', 'mid-turn', 'failed', 'deferred', 'live']);
 
 /** Is anything left for another sweep pass? The result of liveRelinkPass: a session still waiting, or a pass that found the accounts lock held. */
-export const sweepLeft = (res) => !!res && (res.reason === 'locked' || (res.sessions ?? []).some((x) => SWEEP_RETRY_VERDICTS.has(x.outcome)));
+export const sweepLeft = (res) => !!res && (res.reason === 'locked' || res.reason === 'failed' || (res.sessions ?? []).some((x) => SWEEP_RETRY_VERDICTS.has(x.outcome)));
 
 /**
  * The switch sweep with retries (0.5.12): run `pass()` (one liveRelinkPass result), and again every retryMs while sweepLeft, until the window
@@ -427,7 +427,7 @@ export async function runWaiter(ctx, o = {}) {
       // 0.5.12: a session that came back from a switch with a random name (idle, its CLI live): the repair is queued for the end of its own turn, never run mid-turn
       if (res?.bounced?.length) queueBouncedRepairs(ctx, res.bounced, { log: (l) => o.log?.(l) });
       return res;
-    } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return null; }
+    } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return { ran: false, reason: 'failed' }; }
   };
   /**
    * The switch sweep, in the background (its back-off takes minutes; the watcher goes on serving the folders). One at a time, and one per
@@ -454,12 +454,21 @@ export async function runWaiter(ctx, o = {}) {
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
-    if (kind === 'first') writeSweepDone(ctx, rec);   // claimed before the work; a record without firstDoneAt is an unfinished sweep, run again by the next look (this watcher's or a replaced one's)
+    // claimed before the work; a record without firstDoneAt is an unfinished sweep, run again by the next look (this watcher's or a replaced one's).
+    // A record that cannot be written must not turn every poll into a new sweep: wait SWEEP_FAIL_WAIT_MS (review 0.5.20).
+    if (kind === 'first' && !writeSweepDone(ctx, rec)) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
     o.log?.(`waiter: switch sweep (${kind}) for the sign-in that began ${new Date(at).toISOString()}`);
     w.sweep = (async () => {
       try {
-        await sweepWithRetry(() => liveStep(true), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
-        writeSweepDone(ctx, kind === 'first' ? { ...rec, firstDoneAt: ctx.now() } : { ...rec, secondDoneAt: ctx.now() });
+        let last = null;
+        await sweepWithRetry(async () => (last = await liveStep(true)), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
+        if (last?.reason === 'locked' || last?.reason === 'failed' || last?.unknown > 0) {
+          // the lock stayed busy, the pass failed or the process list stayed unreadable for the whole window: nothing was cleared, so the sweep is not finished and
+          // the report must not say it ran (review 0.5.20). The next look sweeps again, after SWEEP_FAIL_WAIT_MS, while the switch is recent (SWEEP_RECENT_MS).
+          // Sessions that are merely busy (live, mid-turn) stay what they were: the sweep ran, their repair is the turn-end request's job.
+          if (!w.sweepAgain) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+          o.log?.(`waiter: switch sweep (${kind}) could not read or lock; it runs again`);
+        } else if (!writeSweepDone(ctx, kind === 'first' ? { ...rec, firstDoneAt: ctx.now() } : { ...rec, secondDoneAt: ctx.now() })) w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
       } catch (e) { w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS; o.log?.(`waiter: switch sweep failed: ${e?.message ?? e}`); }
       finally { w.sweeping = false; }
     })();

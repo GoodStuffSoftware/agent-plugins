@@ -15,11 +15,11 @@
  *
  * Test seams: o.listProcs (async () => [{pid, ids, resume}] | null), o.stopPids ((pids) => any), o.acct, o.projects, o.now, o.rcLog.
  */
-import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass } from './rcrestore.mjs';
+import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS } from './rcrestore.mjs';
 import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
@@ -74,6 +74,12 @@ export async function rcRepair(ctx, o = {}) {
   }
 
   if (rec.isRunning === true && o.atTurnEnd !== true) return refuse('mid-turn', 'That session is mid-turn. Wait until it is idle.', base);   // a request for the end of the turn is made mid-turn by definition
+  // 0.5.20: the waiter serves a kept request without the session's own Stop hook, so the record's flag is not the only gate: a transcript written
+  // within quietMs means a turn has just started (or is running) even if the record does not say so yet (liveRelinkPass asks the same, LIVE_QUIET_MS).
+  if (o.quietMs > 0) {
+    let age = null; try { age = nowMs() - statSync(transcript).mtimeMs; } catch { /* unreadable: the repair itself fails later */ }
+    if (age !== null && age < o.quietMs) return refuse('mid-turn', 'That session wrote its transcript a moment ago, so it may be mid-turn. Wait until it is idle.', base);
+  }
   const entry = lastBridgeEntry(transcript);
   // stale: noHistoryBackfill, minted under another account, or minted before this sign-in began (read only: nothing is kept). An explicit
   // repair does not apply the automatic passes' gone-bounce guard (isGoneBounce): the user asked for this session.
@@ -276,10 +282,15 @@ export function dueTurnEndRequests(ctx, o = {}) {
 
 /**
  * Serve one kept request from the waiter: the helper's work without the 2 s wait. A session that is mid-turn is refused by the repair itself
- * (its own Stop hook serves it then); any other kept refusal counts as one waiter try. o: runTurnEnd's seams.
+ * (its own Stop hook serves it then); any other kept refusal counts as one waiter try. A transcript written within LIVE_QUIET_MS also counts as
+ * mid-turn (o.quietMs, default LIVE_QUIET_MS). o: runTurnEnd's seams.
+ *
+ * The try count is a read-modify-write of the request file with no lock: the Stop hook's helper may delete the file (or the hook rewrite
+ * launchedAt) between the read and the rename. Worst case: a deleted request comes back for one more no-op round (not-stale), or one extra
+ * helper starts (the accounts lock serializes them). Bounded by TURN_END_MAX_AGE_MS, 3 hook launches and TURN_END_WAITER_MAX_TRIES: accepted.
  */
 export async function serveTurnEndRequest(ctx, id, o = {}) {
-  const r = await runTurnEnd(ctx, { ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });
+  const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });
   try {
     if (r.kept && r.result?.reason !== 'mid-turn') {
       const req = readJson(turnEndFile(ctx, id), null);
