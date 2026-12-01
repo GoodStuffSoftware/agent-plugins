@@ -47,6 +47,7 @@ import { launchDetached, launchViaHelper } from './accounts/launcher.mjs';
 import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnectorReport, HOOK_THROTTLE_MS } from './accounts/connectors.mjs';
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
+import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -830,6 +831,52 @@ function connectorCheckCommand(ctx, args) {
   return 0;
 }
 
+/**
+ * 0.5.21: `accounts connectors [--json] [--backfill]` (each account's captured connector set, the waivers and the diff against the loaded account)
+ * and `accounts connector-waive <name|url> [--account <a>] [--reason <text>] | --remove <name|url> [--account <a>] | --list`. Names and display URLs only.
+ */
+function connectorsCommand(ctx, args) {
+  const r = connectorsReport(ctx, { backfill: args.includes('--backfill') });
+  emit({ ok: true, command: 'connectors', ...r }, formatConnectors(r));
+  return 0;
+}
+
+function connectorWaiveCommand(ctx, args) {
+  const valueFlags = new Set(['--account', '--reason', '--remove']);
+  const eq = (f) => { const a = args.find((x) => x.startsWith(`${f}=`)); return a === undefined ? null : a.slice(f.length + 1); };
+  const val = (f) => { const i = args.indexOf(f); return i >= 0 && args[i + 1] !== undefined && !args[i + 1].startsWith('--') ? args[i + 1] : null; };
+  const get = (f) => eq(f) ?? val(f);
+  const positional = args.filter((a, i) => !a.startsWith('--') && !valueFlags.has(args[i - 1]));
+  const usage = 'Usage: accounts connector-waive <connector name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list  [--json]';
+  const shortW = (w) => ({ account: w.account === '*' ? '*' : w.account.slice(0, 8), name: w.name ?? w.key, key: w.key, since: w.since, reason: w.reason });
+  try {
+    if (args.includes('--list')) {
+      const ws = readWaivers(ctx).map(shortW);
+      emit({ ok: true, command: 'connector-waive', action: 'list', waivers: ws }, ws.length ? ws.map((w) => `${w.name} for ${w.account === '*' ? 'any account' : w.account}, since ${w.since ?? 'unknown'}${w.reason ? `: ${w.reason}` : ''}`) : ['No connector waivers.']);
+      return 0;
+    }
+    const acctArg = get('--account');
+    if ((args.includes('--account') || eq('--account') !== null) && !acctArg) throw new Error('--account needs an account id (or the start of one)');
+    const account = acctArg === null ? undefined : resolveWaiverAccount(ctx, acctArg);
+    if (args.includes('--remove') || eq('--remove') !== null) {
+      const target = get('--remove');
+      if (!target || !waiverKeyOf(target)) { console.error(usage); return 2; }
+      const r = removeWaiver(ctx, target, { account });
+      emit({ ok: true, command: 'connector-waive', action: 'remove', removed: r.removed }, [r.removed ? `Removed ${r.removed} waiver(s) for ${target}.` : `No waiver found for ${target}.`]);
+      return 0;
+    }
+    const target = positional[0];
+    if (!target || !waiverKeyOf(target)) { console.error(usage); return 2; }
+    const r = addWaiver(ctx, target, { account: account ?? '*', reason: get('--reason') ?? '' });
+    emit({ ok: true, command: 'connector-waive', action: 'add', added: r.added, waiver: shortW(r.waiver) },
+      [`${r.added ? 'Waived' : 'Updated the waiver for'} ${r.waiver.name ?? r.waiver.key} for ${r.waiver.account === '*' ? 'any account' : r.waiver.account.slice(0, 8)}. Undo: accounts connector-waive --remove ${JSON.stringify(target)}`]);
+    return 0;
+  } catch (e) {
+    emit({ ok: false, command: 'connector-waive', error: String(e?.message ?? e) }, [`accounts connector-waive: ${e?.message ?? e}`]);
+    return 2;
+  }
+}
+
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
   const ctx = makeCtx();
@@ -1017,6 +1064,10 @@ async function accountsCommand(sub, args) {
   // 0.5.14: scheduled tasks whose connector is not connected on the account the app switched to (accounts connector-check [--since <iso>] [--json] [--dry-run])
   if (sub === 'connector-check') return connectorCheckCommand(ctx, args);
 
+  // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
+  if (sub === 'connectors') return connectorsCommand(ctx, args);
+  if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
+
   // 0.5.10: the helper the Stop hook starts (rc-turn-end): waits about 2 s, stops that session's CLI, clears its stale link, deletes the request.
   if (sub === 'rc-turn-end-run') {
     const r = await runTurnEnd(ctx, { cliSessionId: args[0], platform: platform(), log });
@@ -1073,7 +1124,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background]');
+  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
   return 2;
 }
 
