@@ -126,7 +126,7 @@ In practice this matters less than it sounds — transcripts and session records
 
 The desktop app keeps Code-tab conversations per account and organization, in `claude-code-sessions/<account>/<org>/`. Sign into a second claude.ai account and the sidebar shows only that account's conversations; the others are still on disk, out of sight. session-sync can link the accounts on one machine so every conversation, local scheduled task and per-account setting shows in all of them.
 
-**What is shared:** Code-tab conversations (continue any of them from either account), local scheduled tasks (run history stays in step, so nothing runs twice), per-account settings (backlog, presets, UI and permission preferences, tool toggles, Remote Control folder preferences) and Cowork memory.
+**What is shared:** Code-tab conversations (continue any of them from either account), local scheduled tasks (run history stays in step, so nothing runs twice, including in the folder the app has loaded, where only the newer run times are written, from a fresh re-read and by atomic rename, and `accounts status` lists runs skipped at a usage limit and whether the app will make them up), per-account settings (backlog, presets, UI and permission preferences, tool toggles, Remote Control folder preferences) and Cowork memory.
 
 **What stays with each account:** the app's sign-in, and everything claude.ai keeps server-side: cloud sessions, cloud routines, projects, chats, artifacts and connectors. `/session-sync:accounts` walks the checklist for those (connectors to add, artifacts to share or republish, chat memory to copy by hand).
 

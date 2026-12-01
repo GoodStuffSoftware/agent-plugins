@@ -31,6 +31,7 @@ Read it back to the user in plain words:
 - **Owed / Waiter** - work waiting for the app to stop, and whether a background waiter is armed for it.
 - **Account switch / conversations** - once linked, a switch between accounts needs nothing from the user. `Account switch` says who is signed in and, for a few seconds after a switch, which folder is being left alone. A line `Conversation <id> was continued from an older copy` is a case the plugin already resolved (the newest version is kept everywhere, the older one is in `rectify-backups`); report it, do not ask the user to do anything. A line `Conversation <id> is still running in <account>` means a direct switch with a conversation open: it keeps working in the account it started in and shows as an idle copy in the other; suggest finishing it before switching straight between accounts, nothing more.
 - **Tasks due a catch-up** - local scheduled tasks that will run once when the app next loads. Warn the user before the first link: linking can make tasks the other account had missed run once.
+- **Skipped at the usage limit** - tasks the app skipped because an account hit its limit and that have not run since. "Made up once when the app next loads" needs nothing (the app's own missed-run scan fires the latest slot once, however many runs were skipped; a one-shot is kept). "Will not be made up" means the run state is already past the skipped slot: tell the user, who can run that task by hand. Detection only; session-sync never rewinds run times.
 - **Connectors, artifacts, plugins missing** - the claude.ai-only list for step 6.
 
 ## 2. Explain what is shared and what is not
@@ -39,7 +40,7 @@ Say this before asking for a yes:
 
 **Shared across the linked accounts** (each account keeps working from its own folder; the plugin keeps the folders in step):
 - every Code-tab conversation, so any of them can be continued from either account;
-- local scheduled tasks, with run history kept in step so nothing runs twice;
+- local scheduled tasks, with run history kept in step so nothing runs twice (the loaded account's file gets only the newer run times, by a re-read, atomic write that leaves it untouched when nothing changes; its task definitions wait for the full pass);
 - per-account settings: the task backlog, presets, UI and permission preferences, tool toggles, Remote Control folder preferences;
 - Cowork memory.
 

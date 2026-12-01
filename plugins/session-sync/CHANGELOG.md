@@ -6,6 +6,11 @@
 
 * **session-sync:** `accounts ready` no longer gives an instant NO-GO when the old waiter holds `accounts.lock` mid-pass. It waits for the lock to clear and retries the takeover for up to 45 s; `waiter.takeover` reports `attempts` and `waitedMs`. Still busy at the bound: NO-GO, with a reason that says to rerun.
 * **session-sync:** `agent-companion/state/**` and `agent-companion/ci-budget/**` (under `~/.claude`) are left out of the sync. They are working files that change mid-copy and caused most sync.log errors.
+* **session-sync:** the live pass now brings the loaded account's `scheduled-tasks.json` up to date in its run state (`lastRunAt`, `lastScheduledFor`, `missedRunScanFloor`), so a catch-up another folder already recorded is not run twice after a switch. Only those fields are raised; no task is added, dropped or reordered and no definition changes (an added or edited task still waits for the full pass). The file is re-read just before the write, read once more before the rename (an app save in between starts over, three tries), backed up first, written by tmp + rename, and left untouched when nothing changes.
+
+### Added
+
+* **session-sync:** `accounts status` lists tasks skipped at the usage limit (`recordedSkips`, reason `global_limit`) with no run after the skip: "made up once when the app next loads" (the app's own missed-run scan still sees the slot; a skip leaves the run state as it was and the merge only raises it to runs that happened, so a recurring task gets one make-up however many runs were skipped and a one-shot is kept) and "will not be made up" (run state already past the skip with no run recorded). Detection only: no run state is rewound, because the newest-wins merge would undo it.
 
 ## 0.5.18 - 2026-11-29
 
