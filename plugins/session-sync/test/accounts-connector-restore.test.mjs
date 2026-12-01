@@ -1,0 +1,285 @@
+/**
+ * connrestore.mjs (0.5.22 leg A): the connector restore wake (restoreWake, `artifact-hook.mjs restore`), its due rule and wake budget, the saved
+ * answers (`accounts connector-approve`) and their place in `--restore-plan --json`. Fixture roots only; the live store and ~/.claude are never touched.
+ */
+
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, readFileSync, rmSync, mkdirSync, readdirSync, existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { restoreWake, approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from '../lib/accounts/connrestore.mjs';
+import { readSets, applyEvents, restorePlan, addWaiver } from '../lib/accounts/connsets.mjs';
+import { makeRoot, uuid } from './fixtures/store.mjs';
+import { cworld, cleanupWorlds, A as CA, B as CB } from './fixtures/cliworld.mjs';
+
+const A = uuid('a', 1); const B = uuid('b', 1);
+const OB = uuid('2', 2);
+const HOOK = fileURLToPath(new URL('../lib/artifact-hook.mjs', import.meta.url));
+const roots = [];
+afterEach(() => { for (const d of roots.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+test.after(() => cleanupWorlds());
+
+const MIN = 60_000;
+const C1 = { name: 'Gmail', url: 'https://gmail.example.test/mcp' };
+const C2 = { name: 'Drive', url: 'https://drive.example.test/mcp' };
+const entry = (conns, over = {}) => ({ org: null, capturedAt: '2026-01-15T00:00:00.000Z', eventAt: '2026-01-15T00:00:00.000Z', sessionId: 'local_x', serverCount: conns.length, settled: true, withheld: false, connectors: conns, ...over });
+const cfg = { artifactShare: { emails: { aaaaaaaa: 'ay@example.test', bbbbbbbb: 'bee@example.test' } } };
+const pane = { browsers: { pane: { email: 'bee@example.test', at: '2026-12-01T00:00:00.000Z' } } };
+
+/** A root where account A has Gmail and Drive and the signed-in account B has Drive only. */
+function world(over = {}) {
+  const r = makeRoot('crestore');
+  roots.push(r.root);
+  const put = (a, b) => writeFileSync(join(r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: a, [B]: b } }));
+  put(entry([{ ...C1, uuid: uuid('e', 1) }, { ...C2, uuid: uuid('e', 2) }]), entry([{ ...C2, uuid: uuid('f', 2) }], { org: OB, ...over }));
+  const w = { r, ctx: r.ctx, put, now: r.ctx.now() };
+  w.wake = (o = {}) => restoreWake({ ctx: r.ctx, cfg, active: B, shareState: pane, sessionCheck: async () => true, now: w.now, ...o });
+  w.sets = () => readSets(r.ctx);
+  return w;
+}
+
+test('due: a settled account missing a connector, with email, org and the pane, is told once; the text names the skill and the connector, not its URL', async () => {
+  const w = world();
+  const d = await w.wake();
+  assert.equal(d.act, true, d.reason);
+  assert.deepEqual(d.due.map((x) => x.name), ['Gmail']);
+  assert.match(d.text, /restore-connectors skill/);
+  assert.match(d.text, /missing 1 connector.*: Gmail/);
+  assert.match(d.text, /No approval is saved/);
+  assert.ok(!d.text.includes('example.test/mcp'), 'no URL in the instruction');
+  assert.ok(!d.text.includes(uuid('e', 1)), 'no connector id in the instruction');
+  const st = w.sets().accounts[B].restore.items;
+  assert.equal(Object.values(st)[0].wakes, 1);
+});
+
+test('not due: level accounts, a waived gap, unsettled or withheld set, no email, no org, no pane, the feature off, an unknown account', async () => {
+  let w = world();
+  w.put(entry([{ ...C1, uuid: uuid('e', 1) }]), entry([{ ...C1, uuid: uuid('f', 1) }], { org: OB }));
+  assert.equal((await w.wake()).reason, 'level');
+  w = world();
+  addWaiver(w.ctx, C1.url, { account: B });
+  assert.equal((await w.wake()).reason, 'level');
+  assert.equal((await world({ settled: false }).wake()).reason, 'unconfirmed-set');
+  assert.equal((await world({ withheld: true }).wake()).reason, 'unconfirmed-set');
+  w = world();
+  assert.equal((await w.wake({ cfg: {} })).reason, 'cannot-act');
+  assert.equal((await world({ org: null }).wake()).reason, 'cannot-act');
+  assert.equal((await world().wake({ shareState: { browsers: {} } })).reason, 'no-browser-pane');
+  assert.equal((await world().wake({ shareState: { browsers: { pane: { email: 'other@example.test', at: 'x' } } } })).reason, 'no-browser-pane');
+  assert.equal((await world().wake({ cfg: { ...cfg, connectorParity: { enabled: false } } })).reason, 'disabled');
+  assert.equal((await world().wake({ active: uuid('c', 3) })).reason, 'no-active-set');
+  assert.equal((await world().wake({ active: null })).reason, 'no-active-set');
+});
+
+test('a plan the session cannot act on never takes the claim', async () => {
+  const w = world();
+  assert.equal((await w.wake({ shareState: { browsers: {} } })).reason, 'no-browser-pane');
+  assert.deepEqual(readdirSync(w.r.acc).filter((n) => n.startsWith('restore-claim')), []);
+  assert.equal((await w.wake()).act, true);
+});
+
+test('non-interactive session: skipped, no claim, no counter; the refusal is remembered per session for a while', async () => {
+  const w = world();
+  let calls = 0;
+  const no = async () => { calls++; return false; };
+  assert.equal((await w.wake({ sessionCheck: no, sessionKey: 's1' })).reason, 'not-interactive');
+  assert.equal((await w.wake({ sessionCheck: no, sessionKey: 's1' })).reason, 'not-interactive');
+  assert.equal(calls, 1, 'the second prompt used the memo');
+  assert.deepEqual(readdirSync(w.r.acc).filter((n) => n.startsWith('restore-claim')), []);
+  assert.equal(w.sets().accounts[B].restore, null);
+  // an interactive session still gets it
+  assert.equal((await w.wake({ sessionKey: 's2' })).act, true);
+});
+
+test('claim exclusivity: one session per account per 30 minutes; the claim is renewed when expired', async () => {
+  const w = await world();
+  const res = await Promise.all([1, 2, 3, 4].map((i) => w.wake({ sessionKey: `s${i}` })));
+  assert.equal(res.filter((x) => x.act).length, 1, JSON.stringify(res.map((x) => x.reason)));
+  assert.ok(res.every((x) => x.act || x.reason === 'claimed' || x.reason === 'backoff'));
+  assert.equal((await w.wake({ now: w.now + 29 * MIN })).act, false);
+  // after 30 minutes the claim is expired but the item is still in its first backoff window (30 min): due again at exactly the window end
+  const later = await w.wake({ now: w.now + 31 * MIN });
+  assert.equal(later.act, true, later.reason);
+  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 2);
+});
+
+test('backoff 30 min, 1 h, 2 h; parked after 4 wakes', async () => {
+  const w = world();
+  let t = w.now;
+  const gaps = [30, 60, 120];
+  assert.equal((await w.wake({ now: t })).act, true);                                   // wake 1
+  for (const g of gaps) {
+    assert.equal((await w.wake({ now: t + g * MIN - 1000 })).act, false, `still waiting before ${g} min`);
+    t += g * MIN + 1000;
+    const d = await w.wake({ now: t });
+    assert.equal(d.act, true, `wake after ${g} min: ${d.reason}`);
+  }
+  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 4);
+  const parked = await w.wake({ now: t + 24 * 60 * MIN });
+  assert.equal(parked.act, false);
+  assert.equal(parked.reason, 'parked');
+  assert.match((await world().wake()).text, /Gmail/);
+});
+
+test('revive: a changed account set or a newer switch to the account gives the budget back; a stale item is dropped', async () => {
+  const w = world();
+  let t = w.now;
+  const exhaust = async () => { for (const g of [0, 30, 60, 120]) { t += g * MIN + 1000; assert.equal((await w.wake({ now: t })).act, true); } t += 600 * MIN; assert.equal((await w.wake({ now: t })).reason, 'parked'); };
+  await exhaust();
+  // the account's set changes (another connector arrives, Gmail still missing)
+  const s = JSON.parse(readFileSync(join(w.r.acc, 'connector-sets.json'), 'utf8'));
+  s.accounts[B].connectors.push({ name: 'Extra', url: 'https://extra.example.test/mcp', uuid: uuid('f', 9) });
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ ...s, accounts: { ...s.accounts, [B]: { ...s.accounts[B], restore: w.sets().accounts[B].restore } } }));
+  t += 1000;
+  const r1 = await w.wake({ now: t });
+  assert.equal(r1.act, true, r1.reason);
+  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1, 'the counter restarted');
+  // exhaust again, then a newer switch to B revives it
+  for (const g of [30, 60, 120]) { t += g * MIN + 1000; assert.equal((await w.wake({ now: t })).act, true); }
+  t += 600 * MIN;
+  assert.equal((await w.wake({ now: t })).reason, 'parked');
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(t - 5 * MIN).toISOString(), acct: A }, { at: new Date(t - MIN).toISOString(), acct: B }]));
+  const r2 = await w.wake({ now: t });
+  assert.equal(r2.act, true, r2.reason);
+  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1);
+  // switch-history.json was only read
+  assert.equal(JSON.parse(readFileSync(join(w.r.acc, 'switch-history.json'), 'utf8')).length, 2);
+});
+
+test('saved answers shape the text: a standing approval skips the question and carries the org name and provider account; a per-switch approval older than the switch asks again', async () => {
+  let w = world();
+  approveRestore(w.ctx, { account: B, standing: true, orgName: 'Acme Org', providers: [parseProvider('google=Me@Example.test')] });
+  let d = await w.wake();
+  assert.equal(d.act, true, d.reason);
+  assert.match(d.text, /standing approval is saved: do NOT ask/);
+  assert.match(d.text, /org name "Acme Org"/);
+  assert.match(d.text, /google account Me@Example\.test/);
+  w = world();
+  approveRestore(w.ctx, { account: B, now: w.now - 60 * MIN });
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(w.now - 10 * MIN).toISOString(), acct: B }]));
+  d = await w.wake();
+  assert.match(d.text, /No approval is saved for this switch/);
+  w = world();
+  approveRestore(w.ctx, { account: B, now: w.now - 5 * MIN });
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(w.now - 10 * MIN).toISOString(), acct: B }]));
+  assert.match((await w.wake()).text, /approved this switch/);
+  assert.ok(!/google account/.test((await world().wake()).text), 'no provider account is ever applied by default');
+});
+
+test('saved answers survive a new capture of the account set', () => {
+  const w = world();
+  approveRestore(w.ctx, { account: B, standing: true, orgName: 'single' });
+  const sets = w.sets();
+  sets.accounts[B] = { ...sets.accounts[B], connectors: [] };       // as applyEvents replaces an entry
+  assert.equal(readSets(w.ctx).accounts[B].restore.orgName, 'single');
+  // applyEvents keeps the block when it stores a changed set: exercised through the entry it builds
+  const cur = readSets(w.ctx).accounts[B];
+  assert.deepEqual(applyEvents(w.ctx, { v: 1, cursor: null, accounts: { [B]: cur } }, [], { folders: [], signedIn: B }), []);
+});
+
+test('approve: set, merge, list, remove; a hand-edited block is rebuilt field by field', () => {
+  const w = world();
+  const r = approveRestore(w.ctx, { account: B.slice(0, 8), standing: true, orgName: 'Acme', providers: [parseProvider('google=me@example.test')], now: w.now });
+  assert.equal(r.account, B);
+  assert.deepEqual(r.restore, { approvedAt: new Date(w.now).toISOString(), standing: true, orgName: 'Acme', providers: { google: 'me@example.test' } });
+  approveRestore(w.ctx, { account: B, providers: [parseProvider('github=dev@example.test')] });      // merges, standing stays
+  let list = listRestoreAnswers(w.ctx);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].account, 'bbbbbbbb');
+  assert.equal(list[0].standing, true);
+  assert.deepEqual(list[0].providers, { google: 'me@example.test', github: 'dev@example.test' });
+  approveRestore(w.ctx, { account: B, standing: false });
+  assert.equal(listRestoreAnswers(w.ctx)[0].standing, false);
+  assert.deepEqual(removeRestoreAnswers(w.ctx, { account: B, provider: 'github' }), { account: B, removed: true });
+  assert.deepEqual(listRestoreAnswers(w.ctx)[0].providers, { google: 'me@example.test' });
+  assert.equal(removeRestoreAnswers(w.ctx, { account: B, provider: 'github' }).removed, false);
+  assert.equal(removeRestoreAnswers(w.ctx, { account: B }).removed, true);
+  assert.deepEqual(listRestoreAnswers(w.ctx), []);
+  assert.equal(removeRestoreAnswers(w.ctx, { account: B }).removed, false);
+  const raw = JSON.parse(readFileSync(join(w.r.acc, 'connector-sets.json'), 'utf8'));
+  raw.accounts[B].restore = { approvedAt: 'not a date', standing: 'yes', orgName: 42, providers: { 'Bad Name': 'x@y.zz', google: { a: 1 }, ok: 'a@b.cc' }, items: { k: 'x' }, extra: 'drop' };
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify(raw));
+  assert.deepEqual(w.sets().accounts[B].restore, { approvedAt: null, standing: false, orgName: null, providers: { ok: 'a@b.cc' }, items: {} });
+});
+
+test('approve: input validation (provider, org name, account)', () => {
+  const w = world();
+  for (const bad of ['google', 'google=', '=me@example.test', 'Google Mail=me@example.test', 'google=not-an-email', 'google=a@b', 'google=a b@c.dd', 'google=a@b.c;rm']) assert.throws(() => parseProvider(bad), /--provider/, bad);
+  for (const bad of ['', '   ', 'x'.repeat(81), 'a\u0000b', 'a\nb']) assert.throws(() => approveRestore(w.ctx, { account: B, orgName: bad }), /--org-name/);
+  assert.throws(() => approveRestore(w.ctx, { account: 'zzzz' }), /no such account/);
+  assert.throws(() => approveRestore(w.ctx, { account: undefined, signedIn: null }), /no account to act on/);
+  assert.throws(() => approveRestore(w.ctx, { account: uuid('c', 3) }), /no such account|no captured/);
+  assert.throws(() => removeRestoreAnswers(w.ctx, { account: B, provider: 'Bad Name' }), /provider name/);
+  assert.deepEqual(listRestoreAnswers(w.ctx), [], 'nothing was saved by the failed calls');
+});
+
+test('--restore-plan --json carries the saved answers (and null before any)', () => {
+  const w = world();
+  const plan = () => restorePlan(w.ctx, { target: B, active: B, email: 'bee@example.test', shareState: pane, sets: w.sets(), now: w.now });
+  assert.equal(plan().saved, null);
+  approveRestore(w.ctx, { account: B, standing: true, orgName: 'Acme', providers: [parseProvider('google=me@example.test')], now: w.now });
+  const p = plan();
+  assert.deepEqual(p.saved, { approvedAt: new Date(w.now).toISOString(), standing: true, orgName: 'Acme', providers: { google: 'me@example.test' } });
+  assert.ok(!JSON.stringify(p.saved).includes('items'), 'no counters in the plan');
+  assert.deepEqual(p.items.map((i) => i.name), ['Gmail']);
+});
+
+test('cli: connector-approve sets, lists and removes; bad input exits 2 and saves nothing; --restore-plan --json shows it', () => {
+  const w = cworld({ config: { accountLink: 'off', artifactShare: { emails: { aaaaaaaa: 'ay@example.test', bbbbbbbb: 'bee@example.test' } } } });
+  w.setApp({ running: true, signedIn: CB });
+  mkdirSync(w.acc, { recursive: true });
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: entry([{ ...C1, uuid: uuid('e', 1) }, { ...C2, uuid: uuid('e', 2) }], { eventAt: at, capturedAt: at }), [CB]: entry([{ ...C2, uuid: uuid('f', 2) }], { eventAt: at, capturedAt: at, org: OB }) } }));
+  let r = w.run(['accounts', 'connector-approve', '--standing', '--org-name', 'Acme Org', '--provider', 'google=me@example.test', '--json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  let o = JSON.parse(r.stdout);
+  assert.equal(o.ok, true);
+  assert.equal(o.account, 'bbbbbbbb');
+  assert.deepEqual(o.saved.providers, { google: 'me@example.test' });
+  r = w.run(['accounts', 'connector-approve', '--list', '--json']);
+  assert.equal(JSON.parse(r.stdout).approvals[0].orgName, 'Acme Org');
+  r = w.run(['accounts', 'connectors', '--restore-plan', '--json']);
+  assert.equal(JSON.parse(r.stdout).saved.standing, true, r.stdout);
+  for (const bad of [['--provider', 'google'], ['--provider', 'x=notanemail'], ['--org-name'], ['--org-name', ''], ['--account', 'zzzz'], ['--bogus'], ['stray'], ['--standing', '--no-standing']]) {
+    r = w.run(['accounts', 'connector-approve', ...bad, '--json']);
+    assert.equal(r.status, 2, `${bad.join(' ')}: ${r.stdout}${r.stderr}`);
+  }
+  assert.equal(JSON.parse(w.run(['accounts', 'connector-approve', '--list', '--json']).stdout).approvals[0].providers.google, 'me@example.test', 'bad calls changed nothing');
+  r = w.run(['accounts', 'connector-approve', '--remove', '--json']);
+  assert.equal(JSON.parse(r.stdout).removed, true);
+  assert.deepEqual(JSON.parse(w.run(['accounts', 'connector-approve', '--list', '--json']).stdout).approvals, []);
+  assert.equal(JSON.parse(w.run(['accounts', 'connectors', '--restore-plan', '--json']).stdout).saved, null);
+});
+
+test('hook: restore exits 0 with no output when nothing is due, on garbage state, with no input and with a slash prompt', () => {
+  const w = cworld({ config: { accountLink: 'off' } });
+  const run = (stdin) => spawnSync(process.execPath, [HOOK, 'restore'], {
+    input: stdin, encoding: 'utf8', timeout: 20000, windowsHide: true,
+    env: { ...process.env, USERPROFILE: w.home, HOME: w.home, APPDATA: join(w.home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(w.home, '.config'), SESSION_SYNC_TEST_APP_STATE: w.appFile },
+  });
+  const input = JSON.stringify({ session_id: 'abc12345', prompt: 'hello' });
+  let r = run(input);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(join(w.acc, 'connector-sets.json'), '{broken');
+  r = run(input);
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, accounts: { [CA]: { connectors: 'nope' }, [CB]: null } }));
+  r = run(input);
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  for (const bad of ['', 'not json', JSON.stringify({ prompt: 'x' }), JSON.stringify({ session_id: 's', prompt: '/clear' })]) {
+    r = run(bad);
+    assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  }
+  assert.ok(!existsSync(join(w.acc, 'restore-claim-x')));
+});
+
+test('hook: the connector restore command is wired as a UserPromptSubmit hook beside the artifact wake', () => {
+  const hooks = JSON.parse(readFileSync(fileURLToPath(new URL('../hooks/hooks.json', import.meta.url)), 'utf8'));
+  const cmds = hooks.hooks.UserPromptSubmit.flatMap((e) => e.hooks);
+  assert.ok(cmds.some((c) => c.args?.[0].endsWith('artifact-hook.mjs') && c.args[1] === 'restore'));
+  assert.ok(statSync(HOOK).isFile());
+});

@@ -91,6 +91,7 @@ export function removeRestoreAnswers(ctx, o = {}) {
   const sets = readSets(ctx);
   const acct = targetOf(ctx, o.account, sets, o.signedIn);
   const cur = sets.accounts[acct].restore;
+  if (o.provider !== undefined && !PROVIDER_RE.test(String(o.provider).trim().toLowerCase())) throw new Error(`--provider "${String(o.provider).slice(0, 40)}" is not a provider name`);
   if (!cur) return { account: acct, removed: false };
   let next; let removed;
   if (o.provider !== undefined) {
