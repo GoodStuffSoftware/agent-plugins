@@ -145,3 +145,13 @@ test('cli: config connectorParity.* saves into a nested block that keeps the oth
   assert.equal(w.run(['config', 'connectorParity.enabled', 'true']).status, 0);
   assert.equal(read().connectorParity.enabled, true);
 });
+
+test('cli: config connectorParity.enabled needs a value (leaving it out must not turn the check off); config.json is untouched', () => {
+  const w = cworld({ config: { remote: 'nas:backup/live' } });
+  const file = join(w.stateDir, 'config.json');
+  const before = readFileSync(file, 'utf8');
+  assert.equal(w.run(['config', 'connectorParity.enabled']).status, 2, 'no value');
+  assert.equal(w.run(['config', 'connectorParity.enabled', 'maybe']).status, 2, 'not a boolean word');
+  assert.equal(readFileSync(file, 'utf8'), before, 'a refused call changes nothing');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).connectorParity, undefined);
+});

@@ -337,3 +337,29 @@ test('cli hook: auto-pull --from-hook adds the connector line once per switch; u
   assert.equal(r.status, 0, r.stderr);
   for (const f of everyFile(w.acc)) assert.ok(!readFileSync(f, 'utf8').includes(SECRET), `${f} holds no secret`);
 });
+
+/* ------------------------------------------------------------------ 0.5.21 fix round: the hook reads only the marker (F10), claim files are pruned with it (F11) */
+
+test('takeStaleReport: the hook never scans the session store: records added after the waiter\'s scan change nothing, and a large store costs nothing', () => {
+  const w = stalePlace();
+  const recent = new Date(w.now - DAY).toISOString();
+  for (let i = 100; i < 2100; i++) putRecord(w.fA.path, i, { title: `bulk ${i}`, lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('9', i))] });
+  const t0 = performance.now();
+  const t = takeStaleReport(w.ctx);
+  const ms = performance.now() - t0;
+  assert.match(t, /1 session\(s\) still hold old connector ids/, 'only what the waiter stored, not the 2000 new stale records');
+  assert.ok(ms < 500, `the hook read took ${Math.round(ms)} ms`);
+});
+
+test('takeStaleReport: an expired marker is removed together with the told-claim files older than 30 days; recent claims stay', () => {
+  const w = stalePlace();
+  const oldClaim = join(w.r.acc, `connector-stale-told-${w.now - 31 * DAY}`);
+  const newClaim = join(w.r.acc, `connector-stale-told-${w.now - 5 * DAY}`);
+  writeFileSync(oldClaim, '');
+  writeFileSync(newClaim, '');
+  writeStaleMarker(w.ctx, { at: w.now - STALE_MARKER_TTL_MS - 1000, to: A });
+  assert.equal(takeStaleReport(w.ctx), null);
+  assert.equal(existsSync(staleMarkerFile(w.ctx)), false, 'the marker is gone');
+  assert.equal(existsSync(oldClaim), false, 'the old claim is pruned with it');
+  assert.equal(existsSync(newClaim), true, 'a recent claim stays');
+});

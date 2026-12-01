@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync, appendFileSync, renameSync, readFileSync, exi
 import { join } from 'node:path';
 import {
   parseReplaceLine, localLogTime, captureFromLog, readSets, readWaivers, addWaiver, removeWaiver, diffSets, connectorsReport, formatConnectors,
-  resolveWaiverAccount, setsFile, waiversFile, SETTLE_MS,
+  resolveWaiverAccount, setsFile, waiversFile, SETTLE_MS, ensureSets, BACKFILL_RETRY_MS,
 } from '../lib/accounts/connsets.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { makeRoot, addFolder, putRecord, recordId, uuid, setMtime } from './fixtures/store.mjs';
@@ -384,4 +384,43 @@ test('cli: accounts connector-waive adds, lists, scopes by --account and removes
   assert.equal(w.run(['accounts', 'connector-waive'], env).status, 2);
   assert.equal(w.run(['accounts', 'connector-waive', 'x', '--account', 'zzzz', '--json'], env).status, 2);
   assert.equal(w.run(['accounts', 'connector-waive', '--remove'], env).status, 2);
+});
+
+/* ------------------------------------------------------------------ 0.5.21 fix round: gap attribution (F4) and the backfill throttle (F8) */
+
+test('capture: refresh events in the 3 minutes before a recorded switch are not credited to the old account; one from well before still is', () => {
+  const w = world();   // A from 09:00, B from 12:00
+  putRecord(w.fA.path, 1, { remoteMcpServersConfig: conns(7) });
+  putRecord(w.fA.path, 2, { remoteMcpServersConfig: conns(9) });
+  putRecord(w.fA.path, 3, { remoteMcpServersConfig: conns(8) });
+  w.log(header('a') + evLine('2026-01-15 10:30:00', 1, 7));
+  w.cap({ signedIn: A });
+  assert.equal(w.sets().accounts[A].connectors.length, 7);
+  w.log(evLine('2026-01-15 11:58:00', 2, 9));   // two minutes before B's sign-in: B's refresh, logged before the waiter noticed the switch
+  w.cap({ signedIn: A });
+  assert.equal(w.sets().accounts[A].connectors.length, 7, 'the gap event does not overwrite the old account\'s set');
+  assert.equal(w.sets().accounts[A].sessionId, recordId(1));
+  assert.equal(w.sets().accounts[B], undefined, 'and is not credited to the new account either');
+  w.log(evLine('2026-01-15 11:50:00', 3, 8));   // ten minutes before the switch: still the old account's
+  w.cap({ signedIn: A });
+  assert.equal(w.sets().accounts[A].connectors.length, 8);
+  assert.equal(w.sets().accounts[A].sessionId, recordId(3));
+});
+
+test('ensureSets: a full re-read of the log for an account that has no set is repeated at most once an hour', () => {
+  const w = world();
+  putRecord(w.fB.path, 1, { remoteMcpServersConfig: conns(3) });
+  w.log(header('a') + evLine('2026-01-15 12:30:00', 1, 3));
+  const T = Date.parse('2026-02-01T00:00:00Z');
+  const ask = (now) => ensureSets(w.ctx, { signedIn: B, zone: ZONE, need: [A, B], now });
+  let r = ask(T);
+  assert.equal(r.capture.mode, 'backfill', 'no cursor: the first call reads everything');
+  assert.equal(r.sets.accounts[A], undefined, 'account A has no set in the log');
+  assert.equal(r.sets.accounts[B].connectors.length, 3);
+  r = ask(T + 10 * 60_000);
+  assert.equal(r.capture.mode, 'incremental', 'the account is still lacking, but the full read was just done');
+  r = ask(T + BACKFILL_RETRY_MS + 1000);
+  assert.equal(r.capture.mode, 'backfill', 'an hour later it may be repeated');
+  r = ask(T + BACKFILL_RETRY_MS + 2000);
+  assert.equal(r.capture.mode, 'incremental');
 });
