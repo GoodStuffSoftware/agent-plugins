@@ -34,7 +34,7 @@ import { PLUGIN_VERSION, codeHash, compareVersions } from './version.mjs';
 import { verifyProcess, WAITER_MARKER } from './procid.mjs';
 import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
-import { recentSwitch } from './rclinks.mjs';
+import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
 import { queueBouncedRepairs } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
@@ -46,8 +46,13 @@ const LAUNCH_LOOK_MS = 10 * 60 * 1000;
 const SWEEP_BACKOFF_MS = [3000, 10000, 30000, 60000, 60000];
 /** No per-pass cap for the switch sweep (rcRestore.liveMax stays the cap of the periodic pass). */
 const SWEEP_MAX = 1000;
-/** A watcher that starts this soon after a switch sweeps at once. */
-const SWEEP_RECENT_MS = 15 * 60 * 1000;
+/**
+ * A sign-in whose switch is younger than this and has no finished sweep on record is swept (0.5.20: level-triggered, not the one-time edge of
+ * the waiter's own pass; an older switch is left to the quit-time relink and the wake hook).
+ */
+const SWEEP_RECENT_MS = 24 * 60 * 60 * 1000;
+/** 0.5.20: the second sweep of a sign-in, this long after the first finished: it catches the CLIs that reconnected (and minted a random-named link) meanwhile. */
+export const SWEEP_SECOND_MS = 4 * 60 * 1000;
 /** 0.5.12: after a switch the sweep runs again every SWEEP_RETRY_MS until nothing is left to clear, for at most SWEEP_WINDOW_MS in all (RC reconnects about 3.5 minutes after a switch). */
 export const SWEEP_RETRY_MS = 15 * 1000;
 export const SWEEP_WINDOW_MS = 3 * 60 * 1000;
@@ -431,31 +436,37 @@ export async function runWaiter(ctx, o = {}) {
    * The switch sweep, in the background (its back-off takes minutes; the watcher goes on serving the folders). One at a time, and one per
    * sign-in: a second trigger for the same switch (the switch event and a new waiter's start-up look) does nothing. `w.sweep` is the promise.
    */
-  const switchSweep = () => {
+  const sweepLook = () => {
     const c = rcCfg();
     if (!c || c.liveRelink !== 'idle-only') return;
-    let at = null; try { at = recentSwitch(ctx, readSignedIn(ctx.userData), ctx.now(), Infinity, { rcLog: o.rcOpts?.rcLog }); } catch { /* no history: sweep anyway */ }
-    if (at !== null && w.sweptSwitch === at) return;
-    w.sweptSwitch = at;
-    if (w.sweeping) { w.sweepAgain = true; return; }
-    w.sweeping = true;
+    let acct = null; let at = null;
+    try {
+      acct = readSignedIn(ctx.userData);
+      at = recentSwitch(ctx, acct, ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog });
+    } catch (e) { o.log?.(`waiter: sweep look failed: ${e?.message ?? e}`); return; }
+    if (at === null) return;
+    if (w.sweeping) { if (at !== w.sweepAt) w.sweepAgain = true; return; }
+    const done = readSweepDone(ctx);
+    const same = !!done && done.acct === String(acct).toLowerCase() && done.at === at;
+    let kind = null;
+    if (!sweepRanFor(done, acct, at)) kind = 'first';
+    else if (same && done.secondDoneAt === null && ctx.now() - done.firstDoneAt >= (o.sweepSecondMs ?? SWEEP_SECOND_MS)) kind = 'second';
+    if (kind) startSweep(acct, at, kind, same ? done : null);
+  };
+  const startSweep = (acct, at, kind, prev) => {
+    w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
+    const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
+    if (kind === 'first') writeSweepDone(ctx, rec);   // claimed before the work: a replaced watcher does not start it again
+    o.log?.(`waiter: switch sweep (${kind}) for the sign-in that began ${new Date(at).toISOString()}`);
     w.sweep = (async () => {
       try {
-        do {
-          w.sweepAgain = false;
-          await sweepWithRetry(() => liveStep(true), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
-        } while (w.sweepAgain);
-      }
+        await sweepWithRetry(() => liveStep(true), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
+        writeSweepDone(ctx, kind === 'first' ? { ...rec, firstDoneAt: ctx.now() } : { ...rec, secondDoneAt: ctx.now() });
+      } catch (e) { o.log?.(`waiter: switch sweep failed: ${e?.message ?? e}`); }
       finally { w.sweeping = false; }
     })();
   };
-  /** A watcher that starts within SWEEP_RECENT_MS of a switch (the old one was replaced, or the app was just started) sweeps at once, not after liveEveryMs. */
-  const startupSweep = () => {
-    if (!rcCfg()) return;
-    try {
-      if (recentSwitch(ctx, readSignedIn(ctx.userData), ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog }) !== null) switchSweep();
-    } catch (e) { o.log?.(`waiter: start-up sweep look failed: ${e?.message ?? e}`); }
-  };
+  const switchSweep = sweepLook;   // the switch seen by this watcher's own pass is a hint: the record on disk decides
   /**
    * Sessions started from claude.ai under another account (rcspawn.mjs). While the app runs: detect and report only ("pending, fixed at the
    * next quit or switch"), once per change of the flagged set. At a stop with rcRestore off (rcQuitStep does it otherwise): repair.
@@ -492,7 +503,7 @@ export async function runWaiter(ctx, o = {}) {
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
-    sweep: null, sweeping: false, sweepAgain: false, sweptSwitch: null, startupLooked: false };
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
   /** The accounts are not linked and nothing asks for a link: this watcher only does the Remote Control restore. */
@@ -563,7 +574,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running && !w.startupLooked) { w.startupLooked = true; startupSweep(); }
+      if (app.running) sweepLook();   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 

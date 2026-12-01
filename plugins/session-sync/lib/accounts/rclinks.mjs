@@ -133,6 +133,28 @@ export function recordSwitch(ctx, acct, atMs, o = {}) {
   } catch { return false; }
 }
 
+/* ------------------------------------------------------------------ the switch sweep record (0.5.20) */
+
+/** Which sign-in the switch sweep has run for: {acct, at (the switch, ms), startedAt, firstDoneAt, secondDoneAt} (ms). Its own file: never part of the state or the history. */
+export const sweepDoneFile = (ctx) => accPath(ctx, 'rc-sweep-done.json');
+
+/** The sweep record, or null when none is saved or it is unreadable. */
+export function readSweepDone(ctx) {
+  const j = readJson(sweepDoneFile(ctx), null);
+  if (!j || typeof j !== 'object' || !Number.isFinite(j.at)) return null;
+  return { acct: lower(j.acct), at: j.at, startedAt: Number.isFinite(j.startedAt) ? j.startedAt : null, firstDoneAt: Number.isFinite(j.firstDoneAt) ? j.firstDoneAt : null, secondDoneAt: Number.isFinite(j.secondDoneAt) ? j.secondDoneAt : null };
+}
+
+/** Save the sweep record (atomic). Never throws. */
+export function writeSweepDone(ctx, rec) {
+  try { writeJsonAtomic(sweepDoneFile(ctx), { v: 1, ...rec, acct: lower(rec.acct) }); return true; } catch { return false; }
+}
+
+/** Has the sweep of the sign-in that began at `at` for `acct` finished its first pass? (what the waiter and the report both ask) */
+export function sweepRanFor(done, acct, at) {
+  return !!done && done.acct === lower(acct) && done.at === at && done.firstDoneAt !== null;
+}
+
 export function readLedger(ctx) {
   const j = readJson(ledgerFile(ctx), null);
   return j && typeof j === 'object' && j.links && typeof j.links === 'object' ? j : { v: 1, links: {} };
