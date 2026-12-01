@@ -87,6 +87,7 @@ export function busFailures(ctx, o = {}) {
       const useLine = line.includes('"tool_use"') && line.includes('mcp__');
       const resLine = line.includes('"tool_result"');
       if (!useLine && !resLine) return false;
+      if (!useLine) { let hit = false; for (const id of calls) if (line.includes(id)) { hit = true; break; } if (!hit) return false; }   // a result line is parsed only when it names a bus call
       let o2; try { o2 = JSON.parse(line); } catch { return false; }
       const content = o2?.message?.content;
       if (!Array.isArray(content)) return false;

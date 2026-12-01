@@ -1270,6 +1270,7 @@ if (cmd === 'config') {
     process.exit(0);
   }
   if (key === 'connectorParity.enabled') {
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.enabled <true|false>   (a value is required: leaving it out would turn the check off)'); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
     saveConfig({ connectorParity: { enabled: on } });
     log(`config: ${key} -> ${on}`);

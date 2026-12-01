@@ -20,7 +20,7 @@ import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { listFolders, accountsOf, UUID } from './folders.mjs';
 import { switchHistory, acctAt } from './rclinks.mjs';
 import { signedInNow } from './appstate.mjs';
-import { normUrl, displayUrl, clean } from './lists.mjs';
+import { normUrl, displayUrl, isRedactedUrl, clean } from './lists.mjs';
 
 /** An event is settled once its sign-in has run this long (the first refreshes after a switch can be partial: 4, then 8, then 9). */
 export const SETTLE_MS = 10 * 60 * 1000;
@@ -29,7 +29,15 @@ export const STALE_CAPTURE_MS = 14 * 24 * 3600 * 1000;
 /** One incremental pass reads at most this much of the log, and looks at the newest this many sessions' last events. */
 export const MAX_PASS_BYTES = 2 * 1024 * 1024;
 export const MAX_PASS_EVENTS = 50;
+/**
+ * The switch history stamps the waiter's DETECTION of a sign-in (it polls every 30 s), later than the sign-in itself. An event this close before a
+ * recorded switch may already belong to the new account, so it is skipped, not credited to the old one; and an event this close to now never
+ * replaces a settled stored set (the switch may not be recorded yet).
+ */
+export const GAP_MS = 3 * 60 * 1000;
 /** The cursor is saved when this much log has been read with no event in it (so an idle log is not re-read forever, nor the file rewritten on every pass). */
+/** An account that has no stored set (the target of a switch is never seen while the other account is signed in) is looked for in a full read at most this often. */
+export const BACKFILL_RETRY_MS = 60 * 60 * 1000;
 const CURSOR_SAVE_BYTES = 256 * 1024;
 const HEAD_BYTES = 200;
 const LOG_FILES = ['main4.log', 'main3.log', 'main2.log', 'main1.log', 'main.log'];   // oldest first
@@ -167,13 +175,13 @@ export function readSets(ctx) {
         org: typeof e.org === 'string' ? e.org : null, capturedAt: e.capturedAt ?? null, eventAt: e.eventAt ?? null, sessionId: e.sessionId ?? null,
         serverCount: Number.isFinite(e.serverCount) ? e.serverCount : e.connectors.length, settled: !!e.settled, withheld: !!e.withheld,
         intervalStart: e.intervalStart ?? null,
-        connectors: e.connectors.filter(isObj).map((c) => ({ name: clean(c.name, 80), url: typeof c.url === 'string' ? c.url : null, uuid: typeof c.uuid === 'string' ? c.uuid : null })),
+        connectors: e.connectors.filter(isObj).map((c) => ({ name: clean(c.name, 80), url: typeof c.url === 'string' ? displayUrl(c.url) : null, uuid: typeof c.uuid === 'string' ? c.uuid : null })),   // re-redacted on read: a set stored by an older version never prints a secret
       };
     }
   }
   const c = raw?.cursor;
   const cursor = isObj(c) && typeof c.file === 'string' && Number.isFinite(c.offset) && typeof c.firstLine === 'string'
-    ? { file: c.file, size: Number.isFinite(c.size) ? c.size : c.offset, offset: c.offset, firstLine: c.firstLine } : null;
+    ? { file: c.file, size: Number.isFinite(c.size) ? c.size : c.offset, offset: c.offset, firstLine: c.firstLine, ...(Number.isFinite(c.backfilledAt) ? { backfilledAt: c.backfilledAt } : {}) } : null;
   return { v: 1, cursor, accounts };
 }
 
@@ -213,7 +221,7 @@ function recordCopies(folders, sessionId) {
     const p = join(f.path, `${sessionId}.json`);
     let st; try { st = statSync(p); } catch { continue; }
     const key = st.ino ? `${st.dev}:${st.ino}` : null;
-    if (key && seen.has(key)) { out.push({ ...out.find((c) => c.key === key), folder: f }); continue; }
+    if (key && seen.has(key)) { const first = out.find((c) => c.key === key); if (first) out.push({ ...first, folder: f }); continue; }
     let rec; try { rec = JSON.parse(readFileSync(p, 'utf8')); } catch { continue; }
     const list = entriesOf(rec);
     if (!list) continue;
@@ -242,7 +250,8 @@ export function pickRecordSet(folders, sessionId, eventAt, acct) {
       if (!use.length || new Set(use.map((c) => sigOf(c.list))).size > 1) return null;
     }
   }
-  const pick = use.find((c) => c.folder.acct === acct) ?? use[0];
+  const pick = use.find((c) => c.folder.acct === acct);   // never another account's copy: its list may be the other account's connectors
+  if (!pick) return null;
   const mine = folders.filter((f) => f.acct === acct);
   const holding = copies.filter((c) => c.folder.acct === acct).map((c) => c.folder.org);
   const orgs = new Set(holding);
@@ -267,6 +276,10 @@ export function applyEvents(ctx, sets, events, o = {}) {
   const now = o.now ?? ctx.now();
   const last = new Map();
   for (const e of events) { const p = last.get(e.sessionId); if (!p || e.seq >= p.seq) last.set(e.sessionId, e); }
+  // an event in the gap before a recorded switch (not the first history entry) is dropped; its session is not matched to an older event
+  const inGap = (t) => history.some((h, i) => i > 0 && h.at > t && h.at - t <= GAP_MS);
+  for (const [id, e] of last) if (inGap(e.at)) last.delete(id);
+  events = events.filter((e) => last.has(e.sessionId));
 
   // the first event of each sign-in interval in this batch: the settle clock of an interval with no recorded start (history entry at 0)
   const firstOf = new Map();
@@ -306,6 +319,7 @@ export function applyEvents(ctx, sets, events, o = {}) {
     const cur = sets.accounts[acct];
     const curStart = cur?.intervalStart ? Date.parse(cur.intervalStart) : -1;
     let take = false;
+    if (cur?.settled && best.intervalStart === curStart && best.eventAt > now - GAP_MS) continue;   // too fresh to replace a settled set: the sign-in behind it may not be recorded yet
     if (!cur) take = true;
     else if (best.intervalStart > curStart) take = true;
     else if (best.intervalStart === curStart) {
@@ -397,6 +411,7 @@ export function captureFromLog(ctx, o = {}) {
     const changed = acc.events.length ? applyEvents(ctx, sets, acc.events, { signedIn, now: o.now ?? ctx.now(), folders: o.folders, maxEvents: mode === 'incremental' ? (o.maxEvents ?? MAX_PASS_EVENTS) : o.maxEvents }) : [];
     const persist = mode !== 'incremental' || changed.length > 0 || acc.events.length > 0 || readBytes >= CURSOR_SAVE_BYTES;
     if (persist) {
+      if (next) next.backfilledAt = mode === 'backfill' ? (o.now ?? ctx.now()) : cur?.backfilledAt;   // when the last full read was: ensureSets does not repeat it within BACKFILL_RETRY_MS
       sets.cursor = next && next.firstLine ? next : null;   // a log too short to recognise again is read in full next time
       writeSets(ctx, sets);
     }
@@ -413,14 +428,22 @@ export const backfill = (ctx, o = {}) => captureFromLog(ctx, { ...o, backfill: t
 export function ensureSets(ctx, o = {}) {
   const have = readSets(ctx);
   const lacking = (o.need ?? []).filter(Boolean).some((a) => !have.accounts[lower(a)]);
-  const capture = captureFromLog(ctx, { ...o, backfill: !!(o.backfill || !have.cursor || lacking) });
+  const recent = Number.isFinite(have.cursor?.backfilledAt) && (o.now ?? ctx.now()) - have.cursor.backfilledAt < BACKFILL_RETRY_MS;
+  const capture = captureFromLog(ctx, { ...o, backfill: !!(o.backfill || !have.cursor || (lacking && !recent)) });
   return { sets: readSets(ctx), capture };
 }
 
 /* ------------------------------------------------------------------ the diff */
 
-/** What a connector is compared by: its normalized URL, else its lower-cased name. uuids differ between accounts and are never compared. */
+/**
+ * What a connector is compared by: its normalized URL, else its lower-cased name. uuids differ between accounts and are never compared.
+ * A URL that was redacted for display (a secret in it) is no identity: such a connector is keyed by its name plus the host that is still shown.
+ */
 export function connectorKey(c) {
+  if (isRedactedUrl(c?.url)) {
+    const host = /^[a-z][a-z0-9+.-]*:\/\/([^/]*)/i.exec(c.url)?.[1] ?? '';
+    return `name:${lower(c?.name ?? '')}|${lower(host)}`;
+  }
   const u = c?.url ? normUrl(c.url) : null;
   return u ?? `name:${lower(c?.name ?? '')}`;
 }
@@ -533,7 +556,7 @@ export function connectorsReport(ctx, o = {}) {
   };
 }
 
-const cn = (c) => `${c.name}${c.url ? ` (${c.url})` : ''}`;
+const cn = (c) => `${c.name}${c.url ? (isRedactedUrl(c.url) ? ' (URL hidden: it holds a secret)' : ` (${c.url})`) : ''}`;
 
 export function formatConnectors(r) {
   const out = [];
@@ -622,6 +645,9 @@ export function formatStale(r) {
 
 /* ------------------------------------------------------------------ restore data for `accounts ready` (0.5.21 leg B) */
 
+/** Said wherever a connector's URL is not shown because it holds a secret: the real URL is never typed from here. */
+const URL_HIDDEN_HOW = "its URL is not shown because it holds a secret; the user gets it from the loaded account (claude.ai Settings > Connectors, that connector's entry) or from the service's own setup page";
+
 /**
  * What it takes to add each connector the target lacks, from data only: the name and URL of the connector (the loaded account has it), the
  * target's configured email and org (its last capture), and whether the app's browser pane is registered as signed in to that email. No
@@ -642,7 +668,14 @@ export function restoreInfo({ target, email, org, missing, shareState }) {
         : sameEmail ? "the app's browser pane was reported unavailable at its last use" : `the app's browser pane is signed in as another account, not ${email}`;
   return {
     target: id8(target), email: email ?? null, org: id8(org), possible: !need.length, browser, reason,
-    items: missing.map((c) => ({ name: c.name, url: c.url ?? null, byName: `claude.ai Settings > Connectors: search the directory for "${c.name}" and Connect`, byUrl: c.url ? `or Add custom connector with name "${c.name}" and URL ${c.url}` : null })),
+    items: missing.map((c) => {
+      const hidden = isRedactedUrl(c.url);
+      const url = c.url && !hidden ? c.url : null;
+      return {
+        name: c.name, url, urlHidden: hidden, byName: `claude.ai Settings > Connectors: search the directory for "${c.name}" and Connect`,
+        byUrl: url ? `or Add custom connector with name "${c.name}" and URL ${url}` : null, ...(hidden ? { getUrl: URL_HIDDEN_HOW } : {}),
+      };
+    }),
   };
 }
 
@@ -716,7 +749,11 @@ export function restorePlan(ctx, o = {}) {
       : `Open claude.ai in the Claude app or a browser and check the account menu shows ${who}.`);
     steps.push(info.org ? `Pick org ${info.org} in the org switcher.` : "Pick the account's own org in the org switcher.");
     steps.push('Open Settings > Connectors.');
-    for (const it of info.items) steps.push(`Add ${it.name}: Browse connectors, search "${it.name}", Connect and allow access for ${who}${it.url ? `; if it is not listed, Add custom connector with name "${it.name}" and URL ${it.url}, then Connect` : ''}.`);
+    for (const it of info.items) {
+      const custom = it.url ? `; if it is not listed, Add custom connector with name "${it.name}" and URL ${it.url}, then Connect`
+        : it.urlHidden ? `; if it is not listed, do not add a custom connector: hand "${it.name}" to the user (${URL_HIDDEN_HOW})` : '';
+      steps.push(`Add ${it.name}: Browse connectors, search "${it.name}", Connect and allow access for ${who}${custom}.`);
+    }
     steps.push('Back here: run `accounts connectors --restore-plan` (or `accounts ready`) again; the list is empty once the app has refreshed a session on this account.');
   }
   return {
@@ -740,7 +777,11 @@ export function formatRestorePlan(p) {
 
 /* ------------------------------------------------------------------ the stale marker and its SessionStart line (0.5.21 leg B2) */
 
-/** `accounts/connector-stale.json`: {v, switchAt, to, createdAt}. Written by the live pass on a switch; read by the SessionStart hook; own file, state.json is untouched. */
+/**
+ * `accounts/connector-stale.json`: {v, switchAt, to, createdAt, stale?}. Written by the live pass on a switch; `stale` ({at, days, known, count, sessions:[{id, title}]})
+ * is added by the waiter's pass once the set has settled (`precomputeStale`, the only place the session store is scanned for it); read by the SessionStart
+ * hook, which reads nothing else of the store. Own file, state.json is untouched.
+ */
 export const staleMarkerFile = (ctx) => accPath(ctx, 'connector-stale.json');
 /** A marker older than this is dropped unread. */
 export const STALE_MARKER_TTL_MS = 3 * 24 * 3600 * 1000;
@@ -759,6 +800,40 @@ export function readStaleMarker(ctx) {
   return isObj(m) && Number.isFinite(Date.parse(m.switchAt)) && UUID.test(String(m.to ?? '')) ? m : null;
 }
 
+/** Told-claim files older than this are removed when their marker expires. */
+const TOLD_KEEP_MS = 30 * 24 * 3600 * 1000;
+function pruneTold(ctx, now) {
+  try {
+    const dir = dirname(accPath(ctx, 'x'));
+    for (const n of readdirSync(dir)) {
+      const m = /^connector-stale-told-(\d+)$/.exec(n);
+      if (m && now - Number(m[1]) > TOLD_KEEP_MS) { try { unlinkSync(join(dir, n)); } catch { /* gone */ } }
+    }
+  } catch { /* nothing to prune */ }
+}
+
+/**
+ * The waiter's pass calls this: once the marker's account has a settled set from after the switch, scan the account's session records ONCE
+ * (staleSessions) and store the small result in the marker. The SessionStart hook reads only that. Never throws; true when it wrote.
+ * o: { now, days, sets (injected) }
+ */
+export function precomputeStale(ctx, o = {}) {
+  try {
+    const m = readStaleMarker(ctx);
+    if (!m || m.stale) return false;
+    const now = o.now ?? ctx.now();
+    const sw = Date.parse(m.switchAt);
+    if (now - sw > STALE_MARKER_TTL_MS || existsSync(accPath(ctx, `connector-stale-told-${sw}`))) return false;
+    const sets = o.sets ?? readSets(ctx);
+    const mine = sets.accounts[lower(m.to)];
+    if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return false;
+    const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets });
+    const stale = { at: iso(now), days: st.days, known: st.known, count: st.sessions.length, sessions: st.sessions.slice(0, STALE_LINE_MAX).map((x) => ({ id: x.id, title: x.title })) };
+    writeJsonAtomic(staleMarkerFile(ctx), { v: 1, switchAt: m.switchAt, to: m.to, createdAt: m.createdAt, stale });
+    return true;
+  } catch { return false; }
+}
+
 /** Take the once-per-switch claim; false when it was taken before (or on any error: never tell twice). */
 function claimStale(ctx, sw) {
   const file = accPath(ctx, `connector-stale-told-${sw}`);
@@ -766,10 +841,11 @@ function claimStale(ctx, sw) {
 }
 
 /**
- * The SessionStart line for the switch in the stale marker, or null. Fast and read only apart from its claim: the stored sets and one
- * account's folders, never the app's log, no process. Waits (null, no claim) until the account's set has an event after the switch and is
- * settled; says nothing (claim taken) when the account is level with the others and no session holds old ids. Once per switch.
- * o: { now, days, sets (injected) }. Never throws.
+ * The SessionStart line for the switch in the stale marker, or null. Fast and read only apart from its claim: the marker (with the stale sessions
+ * the waiter precomputed) and the stored sets; never the session store, the app's log or a process. Waits (null, no claim) until the account's set
+ * has an event after the switch and is settled and the waiter has stored its stale-session result; says nothing (claim taken) when the account is
+ * level with the others and no session holds old ids. Once per switch; a process that dies after the claim loses the line (fail quiet).
+ * o: { now, sets (injected) }. Never throws.
  */
 export function takeStaleReport(ctx, o = {}) {
   try {
@@ -777,11 +853,13 @@ export function takeStaleReport(ctx, o = {}) {
     if (!m) return null;
     const now = o.now ?? ctx.now();
     const sw = Date.parse(m.switchAt);
-    if (now - sw > STALE_MARKER_TTL_MS) { try { unlinkSync(staleMarkerFile(ctx)); } catch { /* gone */ } return null; }
+    if (now - sw > STALE_MARKER_TTL_MS) { try { unlinkSync(staleMarkerFile(ctx)); } catch { /* gone */ } pruneTold(ctx, now); return null; }
     if (existsSync(accPath(ctx, `connector-stale-told-${sw}`))) return null;
     const sets = o.sets ?? readSets(ctx);
     const mine = sets.accounts[lower(m.to)];
     if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return null;
+    const stale = isObj(m.stale) && Array.isArray(m.stale.sessions) ? m.stale : null;
+    if (!stale) return null;   // the waiter has not scanned the store yet; the hook never does
     const waivers = readWaivers(ctx);
     const miss = new Map();
     let total = mine.connectors.length;
@@ -790,15 +868,18 @@ export function takeStaleReport(ctx, o = {}) {
       for (const c of diffSets(e, mine, waivers, m.to).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), c);
     }
     total += miss.size;
-    const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets });
+    const st = {
+      sessions: stale.sessions.filter((x) => isObj(x) && /^local_[0-9a-f-]{36}$/i.test(String(x.id))).map((x) => ({ id: x.id, title: clean(x.title, 60) })),
+      count: Number.isFinite(stale.count) ? stale.count : stale.sessions.length,
+    };
     if (!claimStale(ctx, sw)) return null;
-    if (!miss.size && !st.sessions.length) return null;
+    if (!miss.size && !st.count) return null;
     const parts = [`session-sync: connectors after the account switch at ${m.switchAt}: account ${id8(m.to)} has ${mine.connectors.length} of ${total}`];
     if (miss.size) parts[0] += ` (missing: ${[...miss.values()].map((c) => c.name).join(', ')})`;
     let text = `${parts[0]}.`;
-    if (st.sessions.length) {
+    if (st.count) {
       const shown = st.sessions.slice(0, STALE_LINE_MAX).map((s) => `[${(s.title || 'untitled').replace(/[[\]()]/g, ' ').replace(/\s+/g, ' ').trim()}](#${s.id})`);
-      text += ` ${st.sessions.length} session(s) still hold old connector ids: ${shown.join(', ')}${st.sessions.length > STALE_LINE_MAX ? `, and ${st.sessions.length - STALE_LINE_MAX} more` : ''}. Open each once in the app sidebar (nothing is lost, no restart).`;
+      text += ` ${st.count} session(s) still hold old connector ids: ${shown.join(', ')}${st.count > STALE_LINE_MAX ? `, and ${st.count - STALE_LINE_MAX} more` : ''}. Open each once in the app sidebar (nothing is lost, no restart).`;
     }
     return text;
   } catch { return null; }

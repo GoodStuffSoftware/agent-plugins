@@ -180,14 +180,12 @@ test('capture: only the last event of a session can be matched to its record (a 
   assert.equal(w.sets().accounts[B].eventAt, new Date(t('2026-01-15 12:30:00')).toISOString());
 });
 
-test('capture: a copied record (it exists only in the other account\'s folder) still gives the set, for the account signed in at the event', () => {
+test('capture: a copied record (it exists only in the other account\'s folder) gives no set (its list may be the other account\'s connectors)', () => {
   const w = world();
   putRecord(w.fA.path, 1, { remoteMcpServersConfig: conns(4) });   // the copy lives in A's folder; B was signed in
   w.log(header('a') + evLine('2026-01-15 12:30:00', 1, 4));
   w.cap();
-  const e = w.sets().accounts[B];
-  assert.equal(e.connectors.length, 4);
-  assert.equal(e.org, OB, 'the org is B\'s own folder, not the folder the copy was found in');
+  assert.equal(w.sets().accounts[B], undefined, 'a set is never taken from another account\'s folder copy (0.5.21 fix round F4)');
   assert.equal(w.sets().accounts[A], undefined);
 });
 
@@ -262,7 +260,7 @@ test('only name, url and uuid are kept: a record with headers, tokens and a toke
   const e = JSON.parse(stored).accounts[B];
   for (const c of e.connectors) assert.deepEqual(Object.keys(c).sort(), ['name', 'url', 'uuid']);
   for (const bad of [SECRET, 'Bearer', 'authorization', 'Authorization', 'headers', 'token', 'api_key', 'user:pw', 'instructions', 'tools']) assert.ok(!stored.includes(bad), `stored file holds ${bad}`);
-  assert.equal(e.connectors[0].url, 'https://c1.example.test/mcp');
+  assert.equal(e.connectors[0].url, 'https://c1.example.test/<redacted>', 'a query or userinfo hides the whole path');
   assert.ok(e.connectors[1].url.includes('<redacted>'));
   const report = connectorsReport(w.ctx, { signedIn: B, zone: ZONE, logDir: w.logDir });
   const out = JSON.stringify(report) + formatConnectors(report).join('\n');

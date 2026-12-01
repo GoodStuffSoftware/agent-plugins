@@ -25,7 +25,8 @@ import {
 import { listFolders, groupOf, answerPairs, homeOf } from './folders.mjs';
 import { recordSwitch } from './rclinks.mjs';
 import { writeConnectorMarker } from './connectors.mjs';
-import { captureFromLog, writeStaleMarker } from './connsets.mjs';
+import { captureFromLog, writeStaleMarker, precomputeStale } from './connsets.mjs';
+import { loadConfig, connectorParitySettings } from '../config.mjs';
 import { spawnFixCore } from './rcspawn.mjs';
 import { appState, makeS1Guard, noteSignedIn, AppRunningError, noteSwitch, folderRoles, snapshotFolder } from './appstate.mjs';
 import { rectify, inventory } from './rectify.mjs';
@@ -195,6 +196,8 @@ export async function livePass(ctx, o = {}) {
       }
       // 0.5.21: the connector set of the signed-in account, from the app's own refresh log (bounded; never fails the pass)
       try { const cap = captureFromLog(ctx, { signedIn: app.signedIn, now }); if (cap.ran && cap.changed?.length) rep.connectorSets = cap.changed.map((x) => x.slice(0, 8)); } catch { /* the pass goes on */ }
+      // 0.5.21: the one scan of the signed-in account's session store for the SessionStart connector line, kept out of the hook; once per switch, when the set has settled
+      try { const cp = connectorParitySettings(loadConfig()); if (cp.enabled !== false) precomputeStale(ctx, { now, days: cp.staleDays }); } catch { /* the pass goes on */ }
       const roles = folderRoles(app, group, state, now, group.filter((f) => !(state.group ?? []).includes(f.key)).map((f) => f.key));
       // what the app most likely loaded when it opened the signed-in account's folders: a switch, or a new app run
       retakeSnapshot(state, app, group, sw);

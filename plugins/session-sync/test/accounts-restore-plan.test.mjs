@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, readdirSync, rmSync, statSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  restorePlan, formatRestorePlan, RESTORE_HARD_STOPS, writeStaleMarker, readStaleMarker, staleMarkerFile, takeStaleReport, STALE_MARKER_TTL_MS, addWaiver,
+  restorePlan, formatRestorePlan, RESTORE_HARD_STOPS, writeStaleMarker, readStaleMarker, staleMarkerFile, takeStaleReport, precomputeStale, STALE_MARKER_TTL_MS, addWaiver,
 } from '../lib/accounts/connsets.mjs';
 import { link, livePass } from '../lib/accounts/pass.mjs';
 import { emptyState, saveState, resetMutations } from '../lib/accounts/state.mjs';
@@ -216,7 +216,7 @@ test('livePass: a switch writes the stale marker for the account switched to; a 
 
 /* ------------------------------------------------------------------ the SessionStart line */
 
-function stalePlace({ settled = true, eventAfter = true, switchAgo = 3600_000, acctSet = CUR, otherSet = [...CUR, { ...C3, uuid: uuid('e', 3) }] } = {}) {
+function stalePlace({ scan = true, settled = true, eventAfter = true, switchAgo = 3600_000, acctSet = CUR, otherSet = [...CUR, { ...C3, uuid: uuid('e', 3) }] } = {}) {
   const w = world();
   const sw = w.now - switchAgo;
   const recent = new Date(w.now - DAY).toISOString();
@@ -226,6 +226,7 @@ function stalePlace({ settled = true, eventAfter = true, switchAgo = 3600_000, a
   const s = { v: 1, cursor: null, accounts: { [A]: entry(acctSet, { eventAt: ev, settled }), [B]: entry(otherSet) } };
   writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify(s));
   writeStaleMarker(w.ctx, { at: sw, to: A });
+  if (scan) precomputeStale(w.ctx, { now: w.now });   // the waiter's pass does this; the hook only reads what it stored
   return { ...w, sw, s };
 }
 
@@ -239,6 +240,8 @@ test('takeStaleReport: one line once per switch with the missing connectors and 
   assert.ok(!t.includes(SECRET) && !/Authorization|Bearer|headers/.test(t));
   assert.equal(takeStaleReport(w.ctx), null, 'told once for this switch');
   writeStaleMarker(w.ctx, { at: w.sw + 60_000, to: A });
+  assert.equal(takeStaleReport(w.ctx), null, 'a newer switch waits for the waiter to scan');
+  precomputeStale(w.ctx, { now: w.now });
   assert.ok(takeStaleReport(w.ctx), 'a newer switch is a new claim');
   for (const f of everyFile(w.r.acc)) assert.ok(!readFileSync(f, 'utf8').includes(SECRET), `${f} holds no secret`);
 });
@@ -247,6 +250,8 @@ test('takeStaleReport: waits, without taking its claim, until the set is settled
   let w = stalePlace({ settled: false });
   assert.equal(takeStaleReport(w.ctx), null, 'unsettled');
   writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ ...w.s, accounts: { ...w.s.accounts, [A]: { ...w.s.accounts[A], settled: true } } }));
+  assert.equal(takeStaleReport(w.ctx), null, 'settled but the waiter has not scanned: the hook does not');
+  assert.equal(precomputeStale(w.ctx, { now: w.now }), true);
   assert.ok(takeStaleReport(w.ctx), 'the claim was not used up while it waited');
   w = stalePlace({ eventAfter: false });
   assert.equal(takeStaleReport(w.ctx), null, 'the set is from before the switch');
@@ -256,16 +261,18 @@ test('takeStaleReport: waits, without taking its claim, until the set is settled
 });
 
 test('takeStaleReport: level account with no stale session says nothing but is not asked about again; an old marker is dropped; a long list is cut', () => {
-  let w = stalePlace({ otherSet: CUR });
+  let w = stalePlace({ otherSet: CUR, scan: false });
   rmSync(join(w.fA.path, readdirSync(w.fA.path).find((n) => n.endsWith('.json') && readFileSync(join(w.fA.path, n), 'utf8').includes('Old [one]'))));
+  precomputeStale(w.ctx, { now: w.now });
   assert.equal(takeStaleReport(w.ctx), null);
   assert.ok(existsSync(join(w.r.acc, `connector-stale-told-${w.sw}`)), 'parity is a told switch too');
   w = stalePlace();
   writeStaleMarker(w.ctx, { at: w.now - STALE_MARKER_TTL_MS - 1000, to: A });
   assert.equal(takeStaleReport(w.ctx), null);
   assert.equal(existsSync(staleMarkerFile(w.ctx)), false, 'the expired marker is removed');
-  w = stalePlace();
+  w = stalePlace({ scan: false });
   for (let i = 10; i < 20; i++) putRecord(w.fA.path, i, { title: `many ${i}`, lastActivityAt: new Date(w.now - DAY).toISOString(), remoteMcpServersConfig: [snap(C1, uuid('9', i))] });
+  precomputeStale(w.ctx, { now: w.now });
   const t = takeStaleReport(w.ctx);
   assert.match(t, /11 session\(s\) still hold old connector ids/);
   assert.match(t, /and 3 more\./);
@@ -307,7 +314,12 @@ test('cli hook: auto-pull --from-hook adds the connector line once per switch; u
   r = w.run(['auto-pull', '--from-hook']);
   assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
   writeFileSync(cfgFile, JSON.stringify(cfg));
-  // settled and enabled: the line, once
+  // settled but the waiter has not stored its scan: the hook says nothing and does not scan
+  r = w.run(['auto-pull', '--from-hook']);
+  assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
+  const staleId = readdirSync(w.fA.path).find((n) => n.endsWith('.json') && readFileSync(join(w.fA.path, n), 'utf8').includes('hook stale')).replace(/.json$/, '');
+  writeFileSync(join(w.acc, 'connector-stale.json'), JSON.stringify({ v: 1, switchAt: new Date(sw).toISOString(), to: CA, createdAt: new Date(sw).toISOString(), stale: { at: new Date(sw).toISOString(), days: 7, known: true, count: 1, sessions: [{ id: staleId, title: 'hook stale' }] } }));
+  // settled, scanned and enabled: the line, once
   r = w.run(['auto-pull', '--from-hook']);
   assert.equal(r.status, 0, r.stderr);
   const line = ctxText(r);
