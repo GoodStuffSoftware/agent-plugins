@@ -275,7 +275,7 @@ test('R12 accounts ready --json (runReady) carries the Remote Control counts and
   const home = join(w.root, 'home');
   mkdirSync(home, { recursive: true });
   const deps = { app: () => ({ running: true, signedIn: ME, startedAtMs: 0 }), sleep: async () => {}, waitMs: 0 };
-  const r = await runReady(w.ctx, { home, self: { path: join(w.root, 'self'), version: '0.5.20' }, rc: w.opts, deps });
+  const r = await runReady(w.ctx, { to: OLD, home, self: { path: join(w.root, 'self'), version: '0.5.20' }, rc: w.opts, deps });
   const j = JSON.parse(JSON.stringify(r));
   assert.equal(j.rc.randomNamedCount, 2);
   assert.equal(j.rc.queuedCount, 1);
@@ -286,11 +286,11 @@ test('R12 accounts ready --json (runReady) carries the Remote Control counts and
   assert.ok(formatReady(r).some((l) => /^Remote Control names: 2 session\(s\) with a random name now/.test(l)));
   // once the sweep ran the flag clears (the verdict has other reasons here: no waiter)
   writeSweepDone(w.ctx, { acct: ME, at: SWITCH, startedAt: SWITCH + 5000, firstDoneAt: SWITCH + 60_000, secondDoneAt: null });
-  const r2 = await runReady(w.ctx, { home, self: { path: join(w.root, 'self'), version: '0.5.20' }, rc: w.opts, deps });
+  const r2 = await runReady(w.ctx, { to: OLD, home, self: { path: join(w.root, 'self'), version: '0.5.20' }, rc: w.opts, deps });
   assert.equal(r2.rc.attention, false);
   assert.equal(r2.reasons.some((x) => x.code === 'rc-sweep-missing'), false);
   // a failing report never fails ready
-  const r3 = await runReady(w.ctx, { home, self: { path: join(w.root, 'self'), version: '0.5.20' }, deps: { ...deps, rcNames: async () => { throw new Error('boom'); } } });
+  const r3 = await runReady(w.ctx, { to: OLD, home, self: { path: join(w.root, 'self'), version: '0.5.20' }, deps: { ...deps, rcNames: async () => { throw new Error('boom'); } } });
   assert.equal(r3.rc.checked, false);
 });
 
