@@ -6,6 +6,9 @@
  *   node artifact-hook.mjs capture   PostToolUse, matcher "Artifact": queue a newly published artifact. Prints nothing.
  *   node artifact-hook.mjs wake      UserPromptSubmit: tell ONE session to share when a browser reachable from its account can send or accept
  *                                    an entry (entries 2+ minutes old, once per 30 minutes per account). Prints nothing otherwise.
+ *   node artifact-hook.mjs restore   UserPromptSubmit (0.5.22, accounts/connrestore.mjs): tell ONE interactive session to run the restore-connectors skill when
+ *                                    the app's account lacks connectors the other account has and the session can act on it (once per 30 minutes per
+ *                                    account, a wake budget per connector). One small read when every account is level. Prints nothing otherwise.
  *
  * Any error: exit 0 with no output, so a prompt or a tool call is never broken by this.
  */
@@ -54,6 +57,19 @@ try {
           const r = enqueue(QUEUE_DIR, entry);
           if (r.added) log(`artifact-share: queued ${entry.id} (owner ${entry.ownerAccount ? entry.ownerAccount.slice(0, 8) : 'unknown'})`);
         }
+      }
+    }
+  } else if (mode === 'restore') {
+    // 0.5.22: the connector restore wake. Its own modules load only here; with every account level it is one small read.
+    const prompt = String(input.prompt ?? '').trim();
+    const sid = typeof input.session_id === 'string' ? input.session_id : '';
+    if (prompt && sid && !prompt.startsWith('/')) {
+      const { restoreWake } = await import('./accounts/connrestore.mjs');
+      const { makeCtx } = await import('./accounts/state.mjs');
+      const d = await restoreWake({ ctx: makeCtx(), cfg: loadConfig(), sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) });
+      if (d.act) {
+        log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
+        try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: d.text } })}\n`); } catch { /* no stdout */ }
       }
     }
   } else if (mode === 'wake') {

@@ -48,6 +48,7 @@ import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnec
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
 import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
+import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -924,6 +925,50 @@ function connectorWaiveCommand(ctx, args) {
   }
 }
 
+/**
+ * 0.5.22: `accounts connector-approve [--account <id>] [--standing] [--org-name <name>] [--provider <name>=<email>]... | --list | --remove [--provider <name>]`.
+ * Saves the answers the restore-connectors skill asks for once (accounts.<acct>.restore in connector-sets.json). A standing approval only skips the
+ * question: the provider's own consent page and every hard stop stay. No default provider account is ever applied: only what is typed here is saved.
+ */
+function connectorApproveCommand(ctx, args) {
+  const valueFlags = new Set(['--account', '--org-name', '--provider']);
+  const known = new Set(['--account', '--org-name', '--provider', '--standing', '--list', '--remove', '--json', '--no-standing']);
+  const usage = 'Usage: accounts connector-approve [--account <acct>] [--standing | --no-standing] [--org-name <name|single>] [--provider <name>=<email>]... | --list | --remove [--provider <name>]  [--json]';
+  const values = (f) => { const out = []; args.forEach((a, i) => { if (a === f) out.push(args[i + 1]); else if (a.startsWith(`${f}=`)) out.push(a.slice(f.length + 1)); }); return out; };
+  const fail = (msg) => { emit({ ok: false, command: 'connector-approve', error: msg }, [`accounts connector-approve: ${msg}`]); return 2; };
+  try {
+    const stray = args.filter((a, i) => !(a.startsWith('--') ? known.has(a.split('=')[0]) : valueFlags.has(args[i - 1])));
+    if (stray.length) { console.error(usage); return 2; }
+    for (const f of valueFlags) { const bare = args.map((a, i) => [a, i]).filter(([a]) => a === f); for (const [, i] of bare) if (args[i + 1] === undefined || args[i + 1].startsWith('--')) return fail(`${f} needs a value`); }
+    const accountArg = values('--account')[0];
+    const signedIn = accountArg === undefined ? signedInNow(ctx) : null;
+    if (args.includes('--list')) {
+      const list = listRestoreAnswers(ctx);
+      emit({ ok: true, command: 'connector-approve', action: 'list', approvals: list }, list.length ? list.map((r) => `${r.account}: ${r.standing ? 'standing' : 'approved ' + (r.approvedAt ?? 'never')}${r.orgName ? `, org ${r.orgName}` : ''}${Object.entries(r.providers).map(([k, v]) => `, ${k} ${v}`).join('')}`) : ['No saved restore approvals.']);
+      return 0;
+    }
+    if (args.includes('--remove')) {
+      const p = values('--provider')[0];
+      const r = removeRestoreAnswers(ctx, { account: accountArg, signedIn, provider: p });
+      emit({ ok: true, command: 'connector-approve', action: 'remove', account: r.account.slice(0, 8), removed: r.removed }, [r.removed ? `Removed the saved ${p ? `${p} account` : 'restore answers'} for ${r.account.slice(0, 8)}.` : `Nothing saved to remove for ${r.account.slice(0, 8)}.`]);
+      return 0;
+    }
+    if (args.includes('--standing') && args.includes('--no-standing')) return fail('--standing and --no-standing together');
+    const orgs = values('--org-name');
+    if (orgs.length > 1) return fail('--org-name given more than once');
+    const r = approveRestore(ctx, {
+      account: accountArg, signedIn, standing: args.includes('--standing') ? true : args.includes('--no-standing') ? false : undefined,
+      orgName: orgs[0], providers: values('--provider').map(parseProvider),
+    });
+    const v = r.restore;
+    emit({ ok: true, command: 'connector-approve', action: 'approve', account: r.account.slice(0, 8), saved: v },
+      [`Saved for ${r.account.slice(0, 8)}: ${v.standing ? 'standing approval' : 'approved for this switch'}${v.orgName ? `, org ${v.orgName}` : ''}${Object.entries(v.providers).map(([k, e]) => `, ${k} ${e}`).join('')}. Undo: accounts connector-approve --remove`]);
+    return 0;
+  } catch (e) {
+    return fail(String(e?.message ?? e));
+  }
+}
+
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
   const ctx = makeCtx();
@@ -1114,6 +1159,7 @@ async function accountsCommand(sub, args) {
   // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
   if (sub === 'connectors') return connectorsCommand(ctx, args);
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
+  if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
   if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
 
@@ -1173,7 +1219,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
+  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
