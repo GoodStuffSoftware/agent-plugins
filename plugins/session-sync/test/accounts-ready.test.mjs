@@ -63,7 +63,7 @@ function world({ waiterVersion = '0.5.16', rpmVersion = '0.5.11', linked = true 
     replaceOld: () => { calls.replace++; setWaiter(null); return { replaced: true }; },
     launch: (args, o) => { calls.launch.push({ args, cli: o.cli }); setWaiter('0.5.17'); return { ok: true, pid: 1 }; },
     child: (cli) => { calls.child.push(cli); setWaiter('0.5.17'); return { ok: true, status: 0 }; },
-    sleep: async () => {}, waitMs: 0,
+    sleep: async () => {}, waitMs: 0, config: () => ({ enabled: true }), share: () => ({ browsers: {} }), emails: () => ({}),
   };
   return { r, ctx: r.ctx, home, clock, fA, fB, cache, rpm, calls, deps, setWaiter, state,
     run: (o = {}) => runReady(r.ctx, { home, self: { path: cache, version: '0.5.17' }, ...o, deps: { ...deps, ...(o.deps ?? {}) } }) };
@@ -478,4 +478,43 @@ test('ready connectors: a waiver turns the NO-GO into a GO with a WARN naming it
   r = await w.run({ to: 'bbbb' });
   assert.deepEqual(codes(r), ['connectors-missing']);
   assert.deepEqual(warns(r), []);
+});
+
+/* ------------------------------------------------------------------ 0.5.21: connector parity (leg B1): restore key and the enabled gate */
+
+test('ready connectors: the restore key is null with nothing missing, and names the pane route only when the pane is signed in as the target email', async () => {
+  const w = world();
+  putSets(w.ctx, entry(3), entry(3, { uuidSeed: 'f' }));
+  let r = await w.run({ to: 'bbbb' });
+  assert.equal(r.restore, null);
+  assert.ok(!formatReady(r).some((l) => l.startsWith('restore:')));
+  putSets(w.ctx, entry(4), entry(2, { uuidSeed: 'f', fields: { org: OB } }));
+  r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }) } });
+  assert.equal(r.restore.possible, true);
+  assert.equal(r.restore.browser, null);
+  assert.match(r.restore.reason, /no browser pane is registered/);
+  assert.deepEqual(r.restore.items.map((i) => i.name), ['Calendar', 'Notes']);
+  assert.ok(formatReady(r).some((l) => /^restore: steps for a person/.test(l)));
+  r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }), share: () => ({ browsers: { pane: { email: 'Second@Example.test' } } }) } });
+  assert.equal(r.restore.browser, 'pane');
+  assert.ok(formatReady(r).some((l) => /^restore: the app browser pane can add them/.test(l)));
+  r = await w.run({ to: 'bbbb', deps: { emails: () => ({ [B]: 'second@example.test' }), share: () => ({ browsers: { pane: { email: 'other@example.test' } } }) } });
+  assert.equal(r.restore.browser, null);
+  assert.match(r.restore.reason, /signed in as another account/);
+  r = await w.run({ to: 'bbbb' });   // no email configured
+  assert.equal(r.restore.possible, false);
+  assert.match(r.restore.reason, /no email configured/);
+  assert.ok(!(JSON.stringify(r.restore)).includes(uuid('e', 1)), 'no connector uuid in the restore data');
+});
+
+test('ready connectors: connectorParity.enabled false skips the comparison with one WARN and no restore data; a failing config read keeps it on', async () => {
+  const w = world();
+  putSets(w.ctx, entry(4), entry(2, { uuidSeed: 'f' }));
+  let r = await w.run({ to: 'bbbb', deps: { config: () => ({ enabled: false }) } });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.deepEqual(warns(r), ['connectors-off']);
+  assert.equal(r.connectors, null);
+  assert.equal(r.restore, null);
+  r = await w.run({ to: 'bbbb', deps: { config: () => { throw new Error('unreadable'); } } });
+  assert.deepEqual(codes(r), ['connectors-missing']);
 });
