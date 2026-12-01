@@ -16,10 +16,10 @@ import { toMs } from './merge3.mjs';
 import { RUNTIME } from './tasks.mjs';
 
 const CTRL = /[\u0000-\u001f\u007f-\u009f]/g;
-const clean = (s, max) => String(s ?? '').replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+export const clean = (s, max) => String(s ?? '').replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 
 /** Normalized form of a connector URL for comparing: lowercased host, origin + path, no trailing slash. */
-function normUrl(raw) {
+export function normUrl(raw) {
   try {
     const u = new URL(String(raw));
     const path = u.pathname.replace(/\/+$/, '');

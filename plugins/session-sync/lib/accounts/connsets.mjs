@@ -1,0 +1,556 @@
+/**
+ * connsets.mjs - 0.5.21 connector parity: which connectors does each claude.ai account have (plan connector-parity-0.5.21-plan.md, section 1).
+ *
+ * Source: the desktop app's own refresh events in its main log (`LocalSessions.replaceRemoteMcpServers: sessionId=..., serverCount=N`), joined to the
+ * session record the event wrote, attributed to the account that was signed in at the event time (switch-history.json), and captured into
+ * `accounts/connector-sets.json`. Neither the copied records alone (a record's folder says nothing about whose snapshot it holds) nor LevelDB.
+ *
+ * What is read from a record: `remoteMcpServersConfig[].name`, `.url` (display form: no query, no userinfo, token-like segments redacted) and
+ * `.uuid`, and the presence of `withheldConnectorHosts`. Nothing else of the record is read; no other field of an entry is ever copied, logged,
+ * stored or printed (an entry can carry headers or credentials). state.json and switch-history.json are not changed.
+ *
+ * Read only apart from connector-sets.json and connector-waivers.json.
+ */
+
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { listFolders, accountsOf, UUID } from './folders.mjs';
+import { switchHistory, acctAt } from './rclinks.mjs';
+import { signedInNow } from './appstate.mjs';
+import { normUrl, displayUrl, clean } from './lists.mjs';
+
+/** An event is settled once its sign-in has run this long (the first refreshes after a switch can be partial: 4, then 8, then 9). */
+export const SETTLE_MS = 10 * 60 * 1000;
+/** A capture whose event is older than this is flagged by `ready`. */
+export const STALE_CAPTURE_MS = 14 * 24 * 3600 * 1000;
+/** One incremental pass reads at most this much of the log, and looks at the newest this many sessions' last events. */
+export const MAX_PASS_BYTES = 2 * 1024 * 1024;
+export const MAX_PASS_EVENTS = 50;
+/** The cursor is saved when this much log has been read with no event in it (so an idle log is not re-read forever, nor the file rewritten on every pass). */
+const CURSOR_SAVE_BYTES = 256 * 1024;
+const HEAD_BYTES = 200;
+const LOG_FILES = ['main4.log', 'main3.log', 'main2.log', 'main1.log', 'main.log'];   // oldest first
+const NEEDLE = 'replaceRemoteMcpServers';
+
+export const setsFile = (ctx) => accPath(ctx, 'connector-sets.json');
+export const waiversFile = (ctx) => accPath(ctx, 'connector-waivers.json');
+
+const lower = (s) => (typeof s === 'string' ? s.toLowerCase() : '');
+const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+const id8 = (s) => (s ? String(s).slice(0, 8) : null);
+const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+
+/* ------------------------------------------------------------------ the app's log */
+
+/**
+ * The directory of the app's main.log. `ctx.appLogDir` replaces it (null: off); else `SESSION_SYNC_APP_LOG_DIR` (empty: off, the test preload sets
+ * it); else the app's own folder per platform.
+ */
+export function appLogDir(ctx = {}, env = process.env) {
+  if (ctx.appLogDir !== undefined) return ctx.appLogDir || null;
+  if (env.SESSION_SYNC_APP_LOG_DIR !== undefined) return env.SESSION_SYNC_APP_LOG_DIR || null;
+  const platform = ctx.platform ?? process.platform;
+  if (platform === 'win32') return join(env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'Claude', 'logs');
+  if (platform === 'darwin') return join(homedir(), 'Library', 'Logs', 'Claude');
+  return join(env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'Claude', 'logs');
+}
+
+const LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)? \[\w+\] \[CCD\] LocalSessions\.replaceRemoteMcpServers: sessionId=(local_[0-9a-f-]{36}),\s*serverCount=(\d+)\s*$/i;
+
+/** One log line -> {wall: {y,mo,d,h,mi,s}, sessionId, serverCount}, or null for any other line. The wall time is the log's local clock, no zone. */
+export function parseReplaceLine(line) {
+  const m = LINE.exec(String(line));
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number);
+  return { wall: { y, mo, d, h, mi, s }, sessionId: m[7].toLowerCase(), serverCount: Number(m[8]) };
+}
+
+/** Offset (ms, east positive) of a time zone at a UTC instant. `zone`: an IANA name, or undefined for this machine's own zone. */
+function offsetAt(zone, utcMs) {
+  if (!zone) return -new Date(utcMs).getTimezoneOffset() * 60000;
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(new Date(Math.floor(utcMs / 1000) * 1000));
+  const g = (t) => Number(parts.find((p) => p.type === t)?.value);
+  return Date.UTC(g('year'), g('month') - 1, g('day'), g('hour'), g('minute'), g('second')) - Math.floor(utcMs / 1000) * 1000;
+}
+
+/**
+ * A log wall time (local clock, no zone) as epoch ms. null when it cannot be told: the hour that does not exist (spring forward) or the hour that
+ * happens twice (fall back). An event in either hour is skipped, never guessed. `zone` is for tests (default: this machine's zone).
+ */
+export function localLogTime(wall, zone) {
+  const w = typeof wall === 'string' ? parseWall(wall) : wall;
+  if (!w) return null;
+  const asUtc = Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi, w.s);
+  const offs = new Set([offsetAt(zone, asUtc - 86400000), offsetAt(zone, asUtc + 86400000)]);
+  const hits = new Set();
+  for (const off of offs) { const u = asUtc - off; if (offsetAt(zone, u) === off) hits.add(u); }
+  return hits.size === 1 ? [...hits][0] : null;
+}
+function parseWall(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(s));
+  if (!m) return null;
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number);
+  return { y, mo, d, h, mi, s: sec };
+}
+
+/**
+ * Read lines of `file` from byte `from` up to `to`, passing the ones that hold the needle to fn(line). Chunked: never loads the file.
+ * A last line with no newline is passed only when `final` (a finished file); otherwise it is left for the next read.
+ * @returns {number} the byte offset after the last line it consumed
+ */
+function scanLines(file, from, to, fn, final) {
+  let fd;
+  try { fd = openSync(file, 'r'); } catch { return from; }
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    let carry = Buffer.alloc(0); let pos = from; let consumed = from;
+    while (pos < to) {
+      const got = readSync(fd, buf, 0, Math.min(buf.length, to - pos), pos);
+      if (!got) break;
+      pos += got;
+      let chunk = Buffer.concat([carry, buf.subarray(0, got)]);
+      let base = pos - chunk.length;
+      let i;
+      while ((i = chunk.indexOf(10)) >= 0) {
+        const line = chunk.subarray(0, i);
+        if (line.indexOf(NEEDLE) >= 0) fn(line.toString('utf8').replace(/\r$/, ''));
+        chunk = chunk.subarray(i + 1); base += i + 1; consumed = base;
+      }
+      carry = Buffer.from(chunk);
+    }
+    if (final && carry.length) {
+      if (carry.indexOf(NEEDLE) >= 0) fn(carry.toString('utf8').replace(/\r$/, ''));
+      consumed = pos;
+    }
+    return consumed;
+  } finally { try { closeSync(fd); } catch { /* ignore */ } }
+}
+
+const sizeOf = (p) => { try { return statSync(p).size; } catch { return null; } };
+function headHash(file) {
+  let fd;
+  try { fd = openSync(file, 'r'); } catch { return null; }
+  try {
+    const st = fstatSync(fd);
+    if (st.size < HEAD_BYTES) return null;
+    const b = Buffer.alloc(HEAD_BYTES);
+    readSync(fd, b, 0, HEAD_BYTES, 0);
+    return createHash('sha1').update(b).digest('hex');
+  } catch { return null; } finally { try { closeSync(fd); } catch { /* ignore */ } }
+}
+
+/** Parse what `scanLines` passes into events [{at (ms), sessionId, serverCount, seq}]; a line whose time cannot be told is dropped (counted in `skipped`). */
+function collector(out, zone) {
+  return (line) => {
+    const p = parseReplaceLine(line);
+    if (!p) { out.unparsed++; return; }
+    out.parsedLines++;
+    const at = localLogTime(p.wall, zone);
+    if (at === null) { out.skipped++; return; }
+    out.events.push({ at, sessionId: p.sessionId, serverCount: p.serverCount, seq: out.events.length });
+  };
+}
+
+/* ------------------------------------------------------------------ the files */
+
+/** The stored sets: { v:1, cursor, accounts:{ <acct>: {...} } }. Anything unreadable is an empty store. */
+export function readSets(ctx) {
+  const raw = readJson(setsFile(ctx), null);
+  const accounts = {};
+  if (isObj(raw?.accounts)) {
+    for (const [a, e] of Object.entries(raw.accounts)) {
+      if (!isObj(e) || !Array.isArray(e.connectors)) continue;
+      accounts[lower(a)] = {
+        org: typeof e.org === 'string' ? e.org : null, capturedAt: e.capturedAt ?? null, eventAt: e.eventAt ?? null, sessionId: e.sessionId ?? null,
+        serverCount: Number.isFinite(e.serverCount) ? e.serverCount : e.connectors.length, settled: !!e.settled, withheld: !!e.withheld,
+        intervalStart: e.intervalStart ?? null,
+        connectors: e.connectors.filter(isObj).map((c) => ({ name: clean(c.name, 80), url: typeof c.url === 'string' ? c.url : null, uuid: typeof c.uuid === 'string' ? c.uuid : null })),
+      };
+    }
+  }
+  const c = raw?.cursor;
+  const cursor = isObj(c) && typeof c.file === 'string' && Number.isFinite(c.offset) && typeof c.firstLine === 'string'
+    ? { file: c.file, size: Number.isFinite(c.size) ? c.size : c.offset, offset: c.offset, firstLine: c.firstLine } : null;
+  return { v: 1, cursor, accounts };
+}
+
+function writeSets(ctx, sets) {
+  // Only name, url and uuid of a connector are ever stored: rebuilt field by field, never spread from a record.
+  const accounts = {};
+  for (const [a, e] of Object.entries(sets.accounts)) {
+    accounts[a] = { org: e.org ?? null, capturedAt: e.capturedAt, eventAt: e.eventAt, sessionId: e.sessionId, serverCount: e.serverCount, settled: !!e.settled, withheld: !!e.withheld, intervalStart: e.intervalStart ?? null,
+      connectors: e.connectors.map((c) => ({ name: c.name, url: c.url ?? null, uuid: c.uuid ?? null })) };
+  }
+  writeJsonAtomic(setsFile(ctx), { v: 1, cursor: sets.cursor ?? null, accounts });
+}
+
+/* ------------------------------------------------------------------ the record side */
+
+/** `remoteMcpServersConfig` of a parsed record as [{name, url, uuid}] (display url), or null when the record has none. Reads three keys of each entry and nothing else. */
+function entriesOf(rec) {
+  const raw = rec?.remoteMcpServersConfig;
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const c of raw) {
+    if (!isObj(c)) continue;
+    const name = typeof c.name === 'string' ? clean(c.name, 80) : '';
+    const url = typeof c.url === 'string' ? displayUrl(c.url) : null;
+    const uuid = typeof c.uuid === 'string' && UUID.test(c.uuid) ? c.uuid.toLowerCase() : null;
+    if (!name && !url) continue;
+    out.push({ name: name || (url ?? ''), url, uuid });
+  }
+  return out;
+}
+const sigOf = (list) => list.map((c) => `${c.uuid ?? ''}|${c.url ?? ''}|${c.name}`).sort().join('\n');
+
+/** Every readable copy of a record under the store: [{folder, mtimeMs, list, withheld}] (hard-linked copies are read once). */
+function recordCopies(folders, sessionId) {
+  const out = []; const seen = new Set();
+  for (const f of folders) {
+    const p = join(f.path, `${sessionId}.json`);
+    let st; try { st = statSync(p); } catch { continue; }
+    const key = st.ino ? `${st.dev}:${st.ino}` : null;
+    if (key && seen.has(key)) { out.push({ ...out.find((c) => c.key === key), folder: f }); continue; }
+    let rec; try { rec = JSON.parse(readFileSync(p, 'utf8')); } catch { continue; }
+    const list = entriesOf(rec);
+    if (!list) continue;
+    const w = rec.withheldConnectorHosts;
+    const withheld = w !== undefined && w !== null && (!Array.isArray(w) || w.length > 0);
+    if (key) seen.add(key);
+    out.push({ key, folder: f, mtimeMs: st.mtimeMs, list, withheld });
+  }
+  return out;
+}
+
+/**
+ * The connector list that record copy holds for one refresh event, or null. The copies are compared by their uuid/url/name set: when they all agree
+ * it is that set; when they disagree only a copy written at or after the event counts (agree among those, else the account's own folder, else null).
+ * @returns {{list, withheld, org}|null}
+ */
+export function pickRecordSet(folders, sessionId, eventAt, acct) {
+  const copies = recordCopies(folders, sessionId);
+  if (!copies.length) return null;
+  let use = copies;
+  if (new Set(copies.map((c) => sigOf(c.list))).size > 1) {
+    use = copies.filter((c) => c.mtimeMs >= eventAt);
+    if (!use.length) return null;
+    if (new Set(use.map((c) => sigOf(c.list))).size > 1) {
+      use = use.filter((c) => c.folder.acct === acct);
+      if (!use.length || new Set(use.map((c) => sigOf(c.list))).size > 1) return null;
+    }
+  }
+  const pick = use.find((c) => c.folder.acct === acct) ?? use[0];
+  const mine = folders.filter((f) => f.acct === acct);
+  const holding = copies.filter((c) => c.folder.acct === acct).map((c) => c.folder.org);
+  const orgs = new Set(holding);
+  const org = orgs.size === 1 ? [...orgs][0] : (!orgs.size && mine.length === 1 ? mine[0].org : null);
+  return { list: pick.list, withheld: pick.withheld, org };
+}
+
+/* ------------------------------------------------------------------ capture */
+
+/**
+ * Turn events into candidate sets and fold them into `sets` (mutated). Rules (plan 1, capture algorithm):
+ *  - only the LAST event of a session can be matched to its record (a record holds the newest set it was written with);
+ *  - the account is the one signed in at the event (switch history); unknown -> skipped;
+ *  - accepted when the record's list length equals serverCount, or is shorter and the record has withheldConnectorHosts;
+ *  - settled when the event is SETTLE_MS or more into its sign-in; the newest settled event of an interval wins, else the fullest unsettled one;
+ *  - a later interval of an account replaces the stored set even when smaller (connectors can be removed).
+ * @returns {string[]} the accounts whose stored set changed
+ */
+export function applyEvents(ctx, sets, events, o = {}) {
+  const folders = o.folders ?? (ctx.store ? listFolders(ctx.store) : []);
+  const { list: history } = switchHistory(ctx, { acct: o.signedIn });
+  const now = o.now ?? ctx.now();
+  const last = new Map();
+  for (const e of events) { const p = last.get(e.sessionId); if (!p || e.seq >= p.seq) last.set(e.sessionId, e); }
+
+  // the first event of each sign-in interval in this batch: the settle clock of an interval with no recorded start (history entry at 0)
+  const firstOf = new Map();
+  for (const e of events) {
+    const a = acctAt(history, e.at, o.signedIn); if (!a) continue;
+    const start = coverStart(history, e.at);
+    const k = `${a}@${start}`;
+    if (!firstOf.has(k) || e.at < firstOf.get(k)) firstOf.set(k, e.at);
+  }
+
+  const cands = new Map();   // acct -> [candidate]
+  let picked = [...last.values()].sort((x, y) => y.at - x.at);
+  if (o.maxEvents) picked = picked.slice(0, o.maxEvents);
+  for (const e of picked) {
+    const acct = acctAt(history, e.at, o.signedIn);
+    if (!acct) continue;
+    const start = coverStart(history, e.at);
+    const rec = pickRecordSet(folders, e.sessionId, e.at, acct);
+    if (!rec) continue;
+    const n = rec.list.length;
+    if (!(n === e.serverCount || (n < e.serverCount && rec.withheld))) continue;
+    const settleFrom = start > 0 ? start : firstOf.get(`${acct}@${start}`);
+    const cand = {
+      acct, org: rec.org, eventAt: e.at, sessionId: e.sessionId, serverCount: e.serverCount, settled: e.at >= settleFrom + SETTLE_MS, withheld: n < e.serverCount,
+      intervalStart: start, connectors: rec.list,
+    };
+    if (!cands.has(acct)) cands.set(acct, []);
+    cands.get(acct).push(cand);
+  }
+
+  const changed = [];
+  for (const [acct, list] of cands) {
+    const maxStart = Math.max(...list.map((c) => c.intervalStart));
+    const inLatest = list.filter((c) => c.intervalStart === maxStart);
+    const settled = inLatest.filter((c) => c.settled).sort((a, b) => b.eventAt - a.eventAt);
+    const best = settled[0] ?? [...inLatest].sort((a, b) => b.serverCount - a.serverCount || b.eventAt - a.eventAt)[0];
+    const cur = sets.accounts[acct];
+    const curStart = cur?.intervalStart ? Date.parse(cur.intervalStart) : -1;
+    let take = false;
+    if (!cur) take = true;
+    else if (best.intervalStart > curStart) take = true;
+    else if (best.intervalStart === curStart) {
+      const curAt = Date.parse(cur.eventAt) || 0;
+      if (best.settled) take = !cur.settled || best.eventAt >= curAt;
+      else if (!cur.settled) take = best.serverCount > cur.serverCount || (best.serverCount === cur.serverCount && best.eventAt > curAt);
+    }
+    if (!take) continue;
+    const entry = {
+      org: best.org, capturedAt: iso(now), eventAt: iso(best.eventAt), sessionId: best.sessionId, serverCount: best.serverCount, settled: best.settled, withheld: best.withheld,
+      intervalStart: iso(best.intervalStart), connectors: best.connectors,
+    };
+    const same = cur && cur.eventAt === entry.eventAt && cur.sessionId === entry.sessionId && cur.settled === entry.settled && sigOf(cur.connectors) === sigOf(entry.connectors);
+    sets.accounts[acct] = same ? cur : entry;
+    if (!same) changed.push(acct);
+  }
+  return changed;
+}
+
+/** The start of the history entry that covers time t (ms; 0 for a seed entry that has no real start). */
+function coverStart(history, t) {
+  let hit = null;
+  for (const e of history) { if (e.at <= t) hit = e; else break; }
+  return hit ? hit.at : 0;
+}
+
+/**
+ * Read the new log events and store the sets. Incremental from the saved cursor (bounded to MAX_PASS_BYTES and MAX_PASS_EVENTS); a full read of
+ * main4..main (`backfill`) when there is no cursor, when the log was rotated more than once since, or when asked. Never throws.
+ * o: { logDir, signedIn, now, backfill, maxBytes, maxEvents, zone, folders }
+ * @returns {{ran, reason?, mode?, events?, changed?:string[], parsedLines?, unparsed?, skipped?, formatChanged?:boolean}}
+ */
+export function captureFromLog(ctx, o = {}) {
+  try {
+    const dir = o.logDir !== undefined ? o.logDir : appLogDir(ctx);
+    if (!dir) return { ran: false, reason: 'no-log-dir' };
+    const mainPath = join(dir, 'main.log');
+    const size = sizeOf(mainPath);
+    if (size === null) return { ran: false, reason: 'no-log' };
+    const signedIn = o.signedIn !== undefined ? o.signedIn : signedInNow(ctx);
+    const sets = readSets(ctx);
+    const maxBytes = o.maxBytes ?? MAX_PASS_BYTES;
+    const acc = { events: [], skipped: 0, parsedLines: 0, unparsed: 0 };
+    const add = collector(acc, o.zone);
+    const cur = sets.cursor;
+    let mode = 'incremental';
+    let next = null;   // the cursor to save
+    let readBytes = 0;
+
+    const head = headHash(mainPath);
+    const sameFile = cur && cur.file === 'main.log' && head && head === cur.firstLine;
+    if (o.backfill || !cur || cur.file !== 'main.log') mode = 'backfill';
+    else if (sameFile && size >= cur.offset) mode = 'incremental';
+    else {
+      // rotated: main.log became main1.log; the unread tail of the old file is in main1.log
+      const m1 = join(dir, 'main1.log');
+      if (headHash(m1) === cur.firstLine && (sizeOf(m1) ?? 0) >= cur.offset) mode = 'rotated';
+      else mode = 'backfill';
+    }
+
+    if (mode === 'backfill') {
+      for (const f of LOG_FILES) {
+        const p = join(dir, f); const sz = sizeOf(p);
+        if (sz === null) continue;
+        if (f === 'main.log') {
+          const consumed = scanLines(p, 0, size, add, false);
+          readBytes += consumed;
+          next = { file: 'main.log', size, offset: consumed, firstLine: head ?? '' };
+        } else { scanLines(p, 0, sz, add, true); readBytes += sz; }
+      }
+    } else {
+      if (mode === 'rotated') {
+        const m1 = join(dir, 'main1.log'); const sz = sizeOf(m1);
+        scanLines(m1, cur.offset, sz, add, true); readBytes += sz - cur.offset;
+        const to = Math.min(size, maxBytes);
+        const consumed = scanLines(mainPath, 0, to, add, false);
+        readBytes += consumed;
+        next = { file: 'main.log', size, offset: consumed, firstLine: head ?? '' };
+      } else {
+        const to = Math.min(size, cur.offset + maxBytes);
+        const consumed = scanLines(mainPath, cur.offset, to, add, false);
+        readBytes += consumed - cur.offset;
+        next = { file: 'main.log', size, offset: consumed, firstLine: cur.firstLine };
+      }
+    }
+
+    // the log has `[CCD]` refresh lines the parser cannot read: say so, never guess (plan risk 1)
+    const formatChanged = acc.parsedLines === 0 && acc.unparsed > 0;
+    const changed = acc.events.length ? applyEvents(ctx, sets, acc.events, { signedIn, now: o.now ?? ctx.now(), folders: o.folders, maxEvents: mode === 'incremental' ? (o.maxEvents ?? MAX_PASS_EVENTS) : o.maxEvents }) : [];
+    const persist = mode !== 'incremental' || changed.length > 0 || acc.events.length > 0 || readBytes >= CURSOR_SAVE_BYTES;
+    if (persist) {
+      sets.cursor = next && next.firstLine ? next : null;   // a log too short to recognise again is read in full next time
+      writeSets(ctx, sets);
+    }
+    return { ran: true, mode, events: acc.events.length, changed, parsedLines: acc.parsedLines, unparsed: acc.unparsed, skipped: acc.skipped, formatChanged };
+  } catch (e) {
+    return { ran: false, reason: 'error', error: String(e?.message ?? e).slice(0, 200) };
+  }
+}
+
+/** Full read of main4..main. */
+export const backfill = (ctx, o = {}) => captureFromLog(ctx, { ...o, backfill: true });
+
+/** The sets for a command: a backfill first when the cursor is missing or an account in `need` has no entry. Never throws. */
+export function ensureSets(ctx, o = {}) {
+  const have = readSets(ctx);
+  const lacking = (o.need ?? []).filter(Boolean).some((a) => !have.accounts[lower(a)]);
+  const capture = captureFromLog(ctx, { ...o, backfill: !!(o.backfill || !have.cursor || lacking) });
+  return { sets: readSets(ctx), capture };
+}
+
+/* ------------------------------------------------------------------ the diff */
+
+/** What a connector is compared by: its normalized URL, else its lower-cased name. uuids differ between accounts and are never compared. */
+export function connectorKey(c) {
+  const u = c?.url ? normUrl(c.url) : null;
+  return u ?? `name:${lower(c?.name ?? '')}`;
+}
+
+const waiverMatches = (w, c, acct) => (w.account === '*' || w.account === lower(acct))
+  && (w.key === connectorKey(c) || (w.key.startsWith('name:') && w.key === `name:${lower(c.name)}`));
+
+/**
+ * source - target (missing on the target), minus the waived ones for that target; target - source (extra, info only).
+ * @returns {{missing:[{name,url}], waived:[{name,url,since,reason}], extra:[{name,url}]}}
+ */
+export function diffSets(source, target, waivers = [], targetAcct = null) {
+  const have = new Set((target?.connectors ?? []).map(connectorKey));
+  const src = new Set((source?.connectors ?? []).map(connectorKey));
+  const missing = []; const waived = [];
+  for (const c of source?.connectors ?? []) {
+    if (have.has(connectorKey(c))) continue;
+    const w = waivers.find((x) => waiverMatches(x, c, targetAcct));
+    if (w) waived.push({ name: c.name, url: c.url ?? null, since: w.since ?? null, reason: w.reason ?? '' });
+    else missing.push({ name: c.name, url: c.url ?? null });
+  }
+  const extra = (target?.connectors ?? []).filter((c) => !src.has(connectorKey(c))).map((c) => ({ name: c.name, url: c.url ?? null }));
+  return { missing, waived, extra };
+}
+
+/* ------------------------------------------------------------------ waivers */
+
+/** The stored waivers: [{account: <acct uuid>|'*', key, name, since, reason}]. */
+export function readWaivers(ctx) {
+  const raw = readJson(waiversFile(ctx), null);
+  const list = Array.isArray(raw?.waivers) ? raw.waivers : [];
+  return list.filter((w) => isObj(w) && typeof w.key === 'string' && w.key).map((w) => ({
+    account: typeof w.account === 'string' && w.account ? lower(w.account) : '*', key: w.key, name: typeof w.name === 'string' ? w.name : null, since: w.since ?? null, reason: typeof w.reason === 'string' ? w.reason : '',
+  }));
+}
+const writeWaivers = (ctx, waivers) => writeJsonAtomic(waiversFile(ctx), { v: 1, waivers });
+
+/** The key a name or URL typed by a person stands for. */
+export function waiverKeyOf(input) {
+  const s = String(input ?? '').trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) { const u = normUrl(s); return u ? { key: u, name: null } : null; }
+  return { key: `name:${lower(clean(s, 80))}`, name: clean(s, 80) };
+}
+
+/** The full account id for `--account` (a full uuid or a unique prefix among the accounts that have a folder or a captured set), or '*'. Throws on no or several matches. */
+export function resolveWaiverAccount(ctx, a, sets = readSets(ctx)) {
+  if (a === undefined || a === null || a === '*') return '*';
+  const q = lower(String(a));
+  const known = [...new Set([...(ctx.store ? accountsOf(listFolders(ctx.store)).map(lower) : []), ...Object.keys(sets.accounts)])];
+  const m = known.filter((k) => k === q).length ? known.filter((k) => k === q) : known.filter((k) => k.startsWith(q));
+  if (m.length === 1) return m[0];
+  throw new Error(m.length ? `--account ${a} matches ${m.length} accounts: ${m.map(id8).join(', ')}` : `--account ${a}: no such account (known: ${known.map(id8).join(', ') || 'none'})`);
+}
+
+/** Add (or update the reason of) a waiver. `input`: a connector name or URL. */
+export function addWaiver(ctx, input, { account = '*', reason = '', now = ctx.now() } = {}) {
+  const k = waiverKeyOf(input);
+  if (!k) throw new Error('give a connector name or URL');
+  const waivers = readWaivers(ctx);
+  const acct = account === '*' ? '*' : lower(account);
+  let name = k.name;
+  if (!name) { const hit = Object.values(readSets(ctx).accounts).flatMap((e) => e.connectors).find((c) => c.url && normUrl(c.url) === k.key); name = hit?.name ?? null; }
+  const i = waivers.findIndex((w) => w.account === acct && w.key === k.key);
+  const entry = { account: acct, key: k.key, name, since: i >= 0 ? (waivers[i].since ?? iso(now)) : iso(now), reason: clean(reason, 200) };
+  if (i >= 0) waivers[i] = entry; else waivers.push(entry);
+  writeWaivers(ctx, waivers);
+  return { added: i < 0, waiver: entry };
+}
+
+/** Remove the waivers for a name or URL (of one account when given, else of every account). Returns how many were removed. */
+export function removeWaiver(ctx, input, { account } = {}) {
+  const k = waiverKeyOf(input);
+  if (!k) throw new Error('give a connector name or URL');
+  const waivers = readWaivers(ctx);
+  const acct = account === undefined || account === null ? null : (account === '*' ? '*' : lower(account));
+  const keep = waivers.filter((w) => !(w.key === k.key && (acct === null || w.account === acct)));
+  const removed = waivers.length - keep.length;
+  if (removed) writeWaivers(ctx, keep);
+  return { removed };
+}
+
+/* ------------------------------------------------------------------ the `accounts connectors` report */
+
+/**
+ * Each account's stored set with the waivers, and the diff of the signed-in (or `source`) account against every other account that has a set.
+ * Names and display URLs only.
+ */
+export function connectorsReport(ctx, o = {}) {
+  const loaded = lower(o.loaded ?? (o.signedIn !== undefined ? o.signedIn : signedInNow(ctx)) ?? '') || null;
+  const folders = ctx.store ? listFolders(ctx.store) : [];
+  const need = [...new Set([...accountsOf(folders).map(lower)])];
+  const { sets, capture } = ensureSets(ctx, { ...o, signedIn: loaded, need, backfill: !!o.backfill });
+  const waivers = readWaivers(ctx);
+  const accounts = Object.entries(sets.accounts).map(([a, e]) => ({
+    account: id8(a), loaded: a === loaded, count: e.connectors.length, serverCount: e.serverCount, eventAt: e.eventAt, capturedAt: e.capturedAt, settled: e.settled, withheld: e.withheld,
+    org: id8(e.org), connectors: e.connectors.map((c) => ({ name: c.name, url: c.url })),
+  }));
+  const noSet = need.filter((a) => !sets.accounts[a]).map(id8);
+  const diffs = [];
+  const src = loaded ? sets.accounts[loaded] : null;
+  if (src) for (const [a, e] of Object.entries(sets.accounts)) {
+    if (a === loaded) continue;
+    diffs.push({ from: id8(loaded), to: id8(a), ...diffSets(src, e, waivers, a) });
+  }
+  return {
+    loaded: id8(loaded), accounts, noSet, diffs,
+    waivers: waivers.map((w) => ({ account: w.account === '*' ? '*' : id8(w.account), name: w.name ?? w.key, key: w.key, since: w.since, reason: w.reason })),
+    capture: capture ? { ran: !!capture.ran, mode: capture.mode ?? null, reason: capture.reason ?? null, events: capture.events ?? 0, formatChanged: !!capture.formatChanged } : null,
+  };
+}
+
+const cn = (c) => `${c.name}${c.url ? ` (${c.url})` : ''}`;
+
+export function formatConnectors(r) {
+  const out = [];
+  if (r.capture && !r.capture.ran) out.push(`log not read: ${r.capture.reason ?? 'unknown'}`);
+  if (r.capture?.formatChanged) out.push('the app log has refresh lines this version cannot read (log format changed): sets are unknown, not guessed');
+  if (!r.accounts.length) out.push('no connector set has been captured yet');
+  for (const a of r.accounts) {
+    out.push(`account ${a.account}${a.loaded ? ' (loaded)' : ''}: ${a.count} connector(s), as of ${a.eventAt ?? 'unknown'}, ${a.settled ? 'settled' : 'not settled (may be short)'}${a.withheld ? `, ${a.serverCount - a.count} withheld by the app` : ''}`);
+    for (const c of a.connectors) out.push(`  ${cn(c)}`);
+  }
+  if (r.noSet.length) out.push(`no captured set: ${r.noSet.join(', ')}`);
+  for (const d of r.diffs) {
+    out.push(`${d.to} vs loaded ${d.from}: missing ${d.missing.length}, waived ${d.waived.length}, extra ${d.extra.length}`);
+    for (const c of d.missing) out.push(`  missing ${cn(c)}`);
+    for (const c of d.waived) out.push(`  waived ${cn(c)}${c.reason ? `: ${c.reason}` : ''}`);
+    for (const c of d.extra) out.push(`  extra ${cn(c)}`);
+  }
+  for (const w of r.waivers) out.push(`waiver ${w.name} for ${w.account === '*' ? 'any account' : w.account}${w.reason ? `: ${w.reason}` : ''}`);
+  return out;
+}
