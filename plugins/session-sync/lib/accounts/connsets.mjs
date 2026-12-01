@@ -12,9 +12,9 @@
  * Read only apart from connector-sets.json and connector-waivers.json.
  */
 
-import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { listFolders, accountsOf, UUID } from './folders.mjs';
@@ -665,4 +665,141 @@ export function viewsFromSets(ctx, views, accts) {
     for (const [, e] of others) for (const c of diffSets(e, mine, waivers, full).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), { name: c.name, ...(c.url ? { url: c.url } : {}) });
     return { ...v, connectorsMissing: [...miss.values()], connectorsSource: 'captured' };
   });
+}
+
+/* ------------------------------------------------------------------ `accounts connectors --restore-plan` (0.5.21 leg B2) */
+
+/** Where the work stops and a person takes over. Printed with every plan; a browser worker never goes past one of these. */
+export const RESTORE_HARD_STOPS = [
+  'a password field (never type a password)',
+  'a two-factor or one-time code prompt',
+  'a CAPTCHA',
+  'an account chooser that lists more than one account, or does not list the target email',
+  'an org that cannot be confirmed in the org switcher',
+  'any error page',
+  'never call claude.ai APIs, never read cookies; follow an OAuth page only when it shows a signed-in session and a plain Allow or Continue for the expected account',
+];
+
+/**
+ * The ordered steps that bring the target account's connector set level with the other accounts' (the target is the signed-in account unless
+ * `o.target` names another). Built from the captured sets only (name, display URL), the target's configured email and org, and the browser
+ * registry (`restoreInfo`). Read only apart from the capture `ensureSets` may run. Nothing is added or clicked here.
+ * o: { target (full id), active, email, shareState, sets, now }
+ * @returns {{target, active, email, org, known, reason, possible, browser, parity, sources:[id8], warnings:[string], items, steps:[string], hardStops:[string]}}
+ */
+export function restorePlan(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const active = lower(o.active ?? signedInNow(ctx) ?? '') || null;
+  const target = lower(o.target ?? active ?? '') || null;
+  const base = { target: id8(target), active: id8(active), email: o.email ?? null, org: null, known: false, reason: null, possible: false, browser: null, parity: null, sources: [], warnings: [], items: [], steps: [], hardStops: RESTORE_HARD_STOPS };
+  if (!target) return { ...base, reason: 'no signed-in account is known; name the account with --to <acct>' };
+  const folders = ctx.store ? listFolders(ctx.store) : [];
+  const need = [...new Set(accountsOf(folders).map(lower))];
+  const sets = o.sets ?? ensureSets(ctx, { signedIn: active, now, need }).sets;
+  const mine = sets.accounts[target];
+  if (!mine) return { ...base, reason: `no captured connector set for account ${id8(target)} (it is only visible while that account is signed in)` };
+  const others = Object.entries(sets.accounts).filter(([a]) => a !== target);
+  if (!others.length) return { ...base, org: id8(mine.org), reason: 'no other account has a captured connector set to level with' };
+  const waivers = readWaivers(ctx);
+  const miss = new Map();
+  for (const [, e] of others) for (const c of diffSets(e, mine, waivers, target).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), { name: c.name, url: c.url ?? null });
+  const missing = [...miss.values()];
+  const info = restoreInfo({ target, email: o.email ?? null, org: mine.org, missing, shareState: o.shareState });
+  const warnings = [];
+  if (!mine.settled) warnings.push(`account ${id8(target)}'s set was captured soon after a sign-in and may be short; some items may already be there`);
+  if (others.some(([, e]) => !e.settled)) warnings.push('another account\'s set is not settled; the list may be too long');
+  const who = info.email ?? `the ${id8(target)} account's email`;
+  const steps = [];
+  if (missing.length) {
+    steps.push(info.browser === 'pane'
+      ? `Open claude.ai in the Claude app's browser pane (registered as signed in as ${who}); check the account menu shows ${who}.`
+      : `Open claude.ai in the Claude app or a browser and check the account menu shows ${who}.`);
+    steps.push(info.org ? `Pick org ${info.org} in the org switcher.` : "Pick the account's own org in the org switcher.");
+    steps.push('Open Settings > Connectors.');
+    for (const it of info.items) steps.push(`Add ${it.name}: Browse connectors, search "${it.name}", Connect and allow access for ${who}${it.url ? `; if it is not listed, Add custom connector with name "${it.name}" and URL ${it.url}, then Connect` : ''}.`);
+    steps.push('Back here: run `accounts connectors --restore-plan` (or `accounts ready`) again; the list is empty once the app has refreshed a session on this account.');
+  }
+  return {
+    ...base, email: info.email, org: info.org, known: true, reason: info.reason, possible: info.possible, browser: info.browser,
+    parity: !missing.length, sources: others.map(([a]) => id8(a)), warnings, items: info.items, steps, hardStops: RESTORE_HARD_STOPS,
+  };
+}
+
+export function formatRestorePlan(p) {
+  if (!p.known) return [`restore plan: ${p.reason ?? 'unknown'}; nothing planned`];
+  const out = [];
+  if (p.parity) { out.push(`account ${p.target}: level with ${p.sources.join(', ')}; nothing to restore`); return out; }
+  out.push(`account ${p.target}: ${p.items.length} connector(s) to add to match ${p.sources.join(', ')}${p.email ? ` (${p.email}${p.org ? `, org ${p.org}` : ''})` : ''}`);
+  out.push(`browser: ${p.browser ?? 'none'} (${p.reason})`);
+  for (const w of p.warnings) out.push(`WARN ${w}`);
+  p.steps.forEach((s, i) => out.push(`${i + 1}. ${s}`));
+  out.push('Stop and hand over at:');
+  for (const h of p.hardStops) out.push(`  - ${h}`);
+  return out;
+}
+
+/* ------------------------------------------------------------------ the stale marker and its SessionStart line (0.5.21 leg B2) */
+
+/** `accounts/connector-stale.json`: {v, switchAt, to, createdAt}. Written by the live pass on a switch; read by the SessionStart hook; own file, state.json is untouched. */
+export const staleMarkerFile = (ctx) => accPath(ctx, 'connector-stale.json');
+/** A marker older than this is dropped unread. */
+export const STALE_MARKER_TTL_MS = 3 * 24 * 3600 * 1000;
+const STALE_LINE_MAX = 8;
+
+/** The live pass saw a switch to `to` at `at` (ms). Never throws. */
+export function writeStaleMarker(ctx, { at, to }) {
+  try {
+    writeJsonAtomic(staleMarkerFile(ctx), { v: 1, switchAt: iso(at), to: lower(to) || null, createdAt: iso(ctx.now()) });
+    return true;
+  } catch { return false; }
+}
+
+export function readStaleMarker(ctx) {
+  const m = readJson(staleMarkerFile(ctx), null);
+  return isObj(m) && Number.isFinite(Date.parse(m.switchAt)) && UUID.test(String(m.to ?? '')) ? m : null;
+}
+
+/** Take the once-per-switch claim; false when it was taken before (or on any error: never tell twice). */
+function claimStale(ctx, sw) {
+  const file = accPath(ctx, `connector-stale-told-${sw}`);
+  try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'wx')); return true; } catch { return false; }
+}
+
+/**
+ * The SessionStart line for the switch in the stale marker, or null. Fast and read only apart from its claim: the stored sets and one
+ * account's folders, never the app's log, no process. Waits (null, no claim) until the account's set has an event after the switch and is
+ * settled; says nothing (claim taken) when the account is level with the others and no session holds old ids. Once per switch.
+ * o: { now, days, sets (injected) }. Never throws.
+ */
+export function takeStaleReport(ctx, o = {}) {
+  try {
+    const m = readStaleMarker(ctx);
+    if (!m) return null;
+    const now = o.now ?? ctx.now();
+    const sw = Date.parse(m.switchAt);
+    if (now - sw > STALE_MARKER_TTL_MS) { try { unlinkSync(staleMarkerFile(ctx)); } catch { /* gone */ } return null; }
+    if (existsSync(accPath(ctx, `connector-stale-told-${sw}`))) return null;
+    const sets = o.sets ?? readSets(ctx);
+    const mine = sets.accounts[lower(m.to)];
+    if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return null;
+    const waivers = readWaivers(ctx);
+    const miss = new Map();
+    let total = mine.connectors.length;
+    for (const [a, e] of Object.entries(sets.accounts)) {
+      if (a === lower(m.to)) continue;
+      for (const c of diffSets(e, mine, waivers, m.to).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), c);
+    }
+    total += miss.size;
+    const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets });
+    if (!claimStale(ctx, sw)) return null;
+    if (!miss.size && !st.sessions.length) return null;
+    const parts = [`session-sync: connectors after the account switch at ${m.switchAt}: account ${id8(m.to)} has ${mine.connectors.length} of ${total}`];
+    if (miss.size) parts[0] += ` (missing: ${[...miss.values()].map((c) => c.name).join(', ')})`;
+    let text = `${parts[0]}.`;
+    if (st.sessions.length) {
+      const shown = st.sessions.slice(0, STALE_LINE_MAX).map((s) => `[${(s.title || 'untitled').replace(/[[\]()]/g, ' ').replace(/\s+/g, ' ').trim()}](#${s.id})`);
+      text += ` ${st.sessions.length} session(s) still hold old connector ids: ${shown.join(', ')}${st.sessions.length > STALE_LINE_MAX ? `, and ${st.sessions.length - STALE_LINE_MAX} more` : ''}. Open each once in the app sidebar (nothing is lost, no restart).`;
+    }
+    return text;
+  } catch { return null; }
 }

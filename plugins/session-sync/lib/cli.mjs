@@ -34,7 +34,7 @@ import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
 import { makeCtx, loadState, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './accounts/folders.mjs';
-import { appState, lockfilePresent } from './accounts/appstate.mjs';
+import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
@@ -47,7 +47,7 @@ import { launchDetached, launchViaHelper } from './accounts/launcher.mjs';
 import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnectorReport, HOOK_THROTTLE_MS } from './accounts/connectors.mjs';
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
-import { staleSessions, formatStale } from './accounts/connsets.mjs';
+import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -525,6 +525,8 @@ async function accountsHookStep() {
     try { const ctx = makeCtx(); if (ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
     // 0.5.14: after an account switch, scheduled tasks whose connector is not connected on the new account (once per switch and task)
     try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = takeConnectorReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
+    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch)
+    try { if (CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     await accountsHookStepInner(parts);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
@@ -837,9 +839,29 @@ function connectorCheckCommand(ctx, args) {
  * 0.5.21: `accounts connectors [--json] [--backfill]` (each account's captured connector set, the waivers and the diff against the loaded account)
  * and `accounts connector-waive <name|url> [--account <a>] [--reason <text>] | --remove <name|url> [--account <a>] | --list`. Names and display URLs only.
  */
-function connectorsCommand(ctx, args) {
+async function connectorsCommand(ctx, args) {
+  if (args.includes('--restore-plan')) return restorePlanCommand(ctx, args);
   const r = connectorsReport(ctx, { backfill: args.includes('--backfill') });
   emit({ ok: true, command: 'connectors', ...r }, formatConnectors(r));
+  return 0;
+}
+
+/**
+ * `accounts connectors --restore-plan [--to <acct>] [--json]`: the ordered steps that bring the signed-in account's connector set (or the `--to` account's)
+ * level with the other accounts', and where they stop (hard stops). Read only: it adds nothing. Names, display URLs, the configured email and the org id.
+ */
+async function restorePlanCommand(ctx, args) {
+  const i = args.indexOf('--to');
+  let target;
+  try { if (i >= 0) target = resolveWaiverAccount(ctx, args[i + 1]); } catch (e) { console.error(String(e?.message ?? e)); return 2; }
+  const A = await import('./artifacts.mjs');
+  let email = null; let shareState = null;
+  const cfg = loadConfig();
+  const active = target ?? signedInNow(ctx);
+  try { email = active ? A.emailOf(cfg.artifactShare?.emails ?? {}, active) : null; } catch { email = null; }
+  try { shareState = A.readShareState(A.QUEUE_DIR); } catch { shareState = null; }
+  const r = restorePlan(ctx, { target, email, shareState });
+  emit({ ok: true, command: 'connectors-restore-plan', ...r }, formatRestorePlan(r));
   return 0;
 }
 
@@ -1151,7 +1173,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
+  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
   return 2;
 }
 
