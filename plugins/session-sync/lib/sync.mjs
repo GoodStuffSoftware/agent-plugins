@@ -84,6 +84,8 @@ export function notifyRoutine(mode, title, body, opts = {}, { markerFile = FIRST
 export const SCAN_EXCLUDES = Object.freeze({
   excludeDirs: ['cache', 'shell-snapshots', 'statsig', 'node_modules'],
   excludeRootDirs: ['session-sync'],
+  // agent-companion working files change mid-copy and cause most sync.log errors (mirrors the rclone excludes in paths.mjs)
+  excludeRootPaths: ['agent-companion/state', 'agent-companion/ci-budget'],
   excludeFiles: ['.credentials.json', '.claude.json', 'mcp.json',
                  '.deckhand-bus-token', '.deckhand-machine-oauth.json'],
 });

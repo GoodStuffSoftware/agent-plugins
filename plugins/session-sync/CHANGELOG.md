@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.19 - 2026-11-30
+
+### Fixed
+
+* **session-sync:** `accounts ready` no longer gives an instant NO-GO when the old waiter holds `accounts.lock` mid-pass. It waits for the lock to clear and retries the takeover for up to 45 s; `waiter.takeover` reports `attempts` and `waitedMs`. Still busy at the bound: NO-GO, with a reason that says to rerun.
+* **session-sync:** `agent-companion/state/**` and `agent-companion/ci-budget/**` (under `~/.claude`) are left out of the sync. They are working files that change mid-copy and caused most sync.log errors.
+
 ## 0.5.18 - 2026-11-29
 
 ### Fixed

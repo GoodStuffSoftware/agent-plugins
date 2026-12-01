@@ -37,13 +37,14 @@ import { join, relative, sep, dirname } from 'node:path';
  * the tree — a marketplace checkout, a user's own skill or project folder — is
  * REAL USER DATA and must be backed up. Anchored 2026-09-07.
  */
-export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], fileFilter = null } = {}) {
+export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], excludeRootPaths = [], fileFilter = null } = {}) {
   const out = {};
   if (!existsSync(root)) return out;
 
   const skipDir = new Set(excludeDirs);
   const skipRootDir = new Set(excludeRootDirs);
   const skipFile = new Set(excludeFiles);
+  const skipPath = new Set(excludeRootPaths);   // root-relative directories, '/'-separated, e.g. 'agent-companion/state'
 
   const walk = (dir, atRoot) => {
     let entries;
@@ -53,6 +54,7 @@ export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRoo
       if (e.isDirectory()) {
         if (skipDir.has(e.name)) continue;
         if (atRoot && skipRootDir.has(e.name)) continue;
+        if (skipPath.size && skipPath.has(relative(root, full).split(sep).join('/'))) continue;
         walk(full, false);
       } else if (e.isFile()) {
         if (skipFile.has(e.name)) continue;
@@ -111,14 +113,14 @@ export function saveManifest(file, data) {
  *           that deletes on your behalf is not a backup; a stale remote file
  *           costs storage, a wrongly-deleted one costs the data.
  */
-export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs } = {}) {
+export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths } = {}) {
   const all = loadManifest(manifestFile);
   const prevForRemote = all[remote] || {};
   const plan = [];
   const nextForRemote = {};
 
   for (const m of map) {
-    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, fileFilter: m.fileFilter ?? null });
+    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, fileFilter: m.fileFilter ?? null });
     nextForRemote[m.label] = curr;
 
     const prev = prevForRemote[m.label];

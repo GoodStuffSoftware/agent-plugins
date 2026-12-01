@@ -140,6 +140,9 @@ export function resolveAll() {
       '.deckhand-machine-oauth.json',
       'statsig/**',
       'shell-snapshots/**',
+      // agent-companion working files change mid-copy and cause most sync.log errors
+      'agent-companion/state/**',
+      'agent-companion/ci-budget/**',
     ],
   };
 }

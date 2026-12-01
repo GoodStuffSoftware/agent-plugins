@@ -247,6 +247,32 @@ test('ready: a mirror that fails (source folder unreadable) is reported failed, 
   }
 });
 
+test('ready: a waiter that is busy (holds the lock) is retried until the lock clears, then replaced', async () => {
+  const w = world();
+  let n = 0; const naps = [];
+  const r = await w.run({ deps: {
+    replaceOld: () => { n++; if (n < 4) return { replaced: false, reason: 'busy' }; w.setWaiter(null); return { replaced: true }; },
+    sleep: async (ms) => { naps.push(ms); },
+  } });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.equal(r.waiter.takeover.attempts, 4);
+  assert.equal(r.waiter.takeover.waitedMs, 6000);
+  assert.equal(r.waiter.takeover.replaced, true);
+});
+
+test('ready: a waiter busy throughout is a NO-GO after the bound, and the reason says to rerun', async () => {
+  const w = world();
+  let n = 0;
+  const r = await w.run({ deps: { replaceOld: () => { n++; return { replaced: false, reason: 'busy' }; }, sleep: async () => {} } });
+  assert.equal(r.verdict, 'NO-GO');
+  assert.equal(r.waiter.takeover.ok, false);
+  assert.equal(r.waiter.takeover.waitedMs, 45000);
+  assert.equal(r.waiter.takeover.attempts, n);
+  assert.ok(n > 2 && n <= 30);
+  assert.match(r.waiter.takeover.reason, /rerun/);
+  assert.ok(r.reasons.some((x) => x.code === 'waiter-old' && /rerun/.test(x.text)), JSON.stringify(r.reasons));
+});
+
 test('ready: the waiter takeover child gets a capped time, and the app-stopped NO-GO tells how to proceed', async () => {
   const w = world();
   const seen = [];

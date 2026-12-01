@@ -166,6 +166,7 @@ Run one command: `node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts ready [--to 
 
 * **GO** (exit 0): the target account's session copies are current, no conversation in the account being parked looks still running (a turn running in the loaded account is not seen by this check), the waiter runs the newest version, and no app copy of the target account is older than the cache. Switch.
 * **NO-GO** (exit 1): the reasons say what is missing: copies in the target account that are behind (a pass or the waiter repairs them; run `accounts rectify`, then ask again), a conversation in the parked account that still looks running (finish or stop it), a waiter that is not running or not the newest version, or an app copy that could not be updated. Fix the reason and run it again.
+* A waiter that is mid-pass holds `accounts.lock`, so the takeover can find it busy. `ready` waits for the lock to clear and retries for up to 45 s (`waiter.takeover` in the JSON reports `attempts` and `waitedMs`). If it is still busy after that, the NO-GO says to rerun `accounts ready`.
 * Exit 2 is an error (an unknown `--to`, or the loaded account is not known: pass `--to`). The source account's behind copies are repaired by the next normal quit; they are counted as information and never block.
 
 ## Switching accounts once linked

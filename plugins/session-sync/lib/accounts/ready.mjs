@@ -213,6 +213,8 @@ const waiterCurrent = (w, newestVersion) => w.alive && !!w.version && (compareVe
  * stops by 100 s after the start; what follows (reading the records) is local. */
 const CHILD_CAP_MS = 60 * 1000;
 const BUDGET_MS = 100 * 1000;
+const BUSY_WAIT_MS = 45 * 1000;   // how long to wait for a busy waiter's lock before the NO-GO
+const BUSY_POLL_MS = 2 * 1000;
 
 const defaultSleep =(ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -227,15 +229,26 @@ async function takeover(ctx, newest, self, state, deps, deadline) {
   const cli = join(newest.path, 'lib', 'cli.mjs');
   try {
     if ((compareVersions(self.version, newest.version) ?? -1) >= 0) {
-      const r = deps.replaceOld(ctx);
-      if (!r.replaced && r.reason !== 'no-waiter') return { mode: 'in-process', ok: false, reason: r.reason };
+      // 0.5.19: a waiter that holds accounts.lock mid-pass is `busy`; wait for the lock to clear and retry, inside a bound
+      let r = deps.replaceOld(ctx);
+      let attempts = 1; let waitedMs = 0;
+      const busyMax = deps.busyWaitMs ?? BUSY_WAIT_MS; const poll = deps.busyPollMs ?? BUSY_POLL_MS;
+      while (r.reason === 'busy' && !r.replaced && waitedMs < busyMax && Date.now() < deadline - 10000) {
+        const nap = Math.min(poll, busyMax - waitedMs);
+        await deps.sleep(nap);
+        waitedMs += nap; attempts++;
+        r = deps.replaceOld(ctx);
+      }
+      if (!r.replaced && r.reason !== 'no-waiter') {
+        return { mode: 'in-process', ok: false, reason: r.reason === 'busy' ? `busy (the old waiter held the lock for ${Math.round(waitedMs / 1000)} s; rerun accounts ready)` : r.reason, attempts, waitedMs };
+      }
       const reason = state.fullPassOwed ? 'owed' : 'watch';
       const e = deps.ensure(ctx, reason, (rsn) => {
         const l = deps.launch(['accounts', 'wait', '--reason', rsn], { ctx, cli });
         if (!l.ok) throw new Error(l.error ?? 'could not start the waiter');
         return l.pid;
       });
-      return { mode: 'in-process', ok: e.action !== 'failed', replaced: !!r.replaced, ensure: e.action, ...(e.error ? { reason: e.error } : {}) };
+      return { mode: 'in-process', ok: e.action !== 'failed', replaced: !!r.replaced, attempts, waitedMs, ensure: e.action, ...(e.error ? { reason: e.error } : {}) };
     }
     const c = deps.child(cli, Math.max(5000, Math.min(CHILD_CAP_MS, deadline - Date.now() - 10000)));
     return { mode: 'child', ok: c.ok, ...(c.error ? { reason: c.error } : {}) };

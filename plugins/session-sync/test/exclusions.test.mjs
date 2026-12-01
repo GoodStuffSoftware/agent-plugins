@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import { scanTree, planIncremental } from '../lib/manifest.mjs';
 import { push, SCAN_EXCLUDES } from '../lib/sync.mjs';
 import { findRclone } from '../lib/rclone.mjs';
+import { resolveAll } from '../lib/paths.mjs';
 
 const haveRclone = !!findRclone();
 const skipReason = haveRclone ? false : 'rclone is not installed on this machine';
@@ -131,4 +132,24 @@ test('end-to-end: a file under plugins/marketplaces/.../session-sync/ actually r
     cleanup(remoteDir);
     try { rmSync(manifestFile, { force: true }); } catch { /* best effort */ }
   }
+});
+
+test('0.5.19: agent-companion state and ci-budget are excluded from the scan and the rclone list; projects and the desktop store stay in', () => {
+  const { root, write } = fakeClaudeHome();
+  try {
+    write('agent-companion/state/run.json', '{}');
+    write('agent-companion/ci-budget/b.json', '{}');
+    write('agent-companion/other/keep.md', 'k');
+    write('projects/p/s.jsonl', '{}');
+    write('local-agent-mode-sessions/x/local_1.json', '{}');
+    const tree = scanTree(root, SCAN_EXCLUDES);
+    assert.equal(tree['agent-companion/state/run.json'], undefined);
+    assert.equal(tree['agent-companion/ci-budget/b.json'], undefined);
+    assert.ok(tree['agent-companion/other/keep.md'], 'the rest of agent-companion stays');
+    assert.ok(tree['projects/p/s.jsonl']);
+    assert.ok(tree['local-agent-mode-sessions/x/local_1.json']);
+    const ex = resolveAll().excludes;
+    assert.ok(ex.includes('agent-companion/state/**') && ex.includes('agent-companion/ci-budget/**'));
+    assert.ok(!ex.some((e) => /^(projects|local-agent-mode-sessions)/.test(e)));
+  } finally { cleanup(root); }
 });
