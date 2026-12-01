@@ -19,8 +19,9 @@ import { copyFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason } from './rcrestore.mjs';
-import { makeForeign } from './rclinks.mjs';
+import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass } from './rcrestore.mjs';
+import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
+import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
 
@@ -250,4 +251,64 @@ export function queueBouncedRepairs(ctx, bounced, o = {}) {
     } catch (e) { try { o.log?.(`rc-bounce: queue failed ${e?.message ?? e}`); } catch { /* never throws */ } }
   }
   return queued;
+}
+
+/* ------------------------------------------------------------------ the report after a switch (0.5.20) */
+
+const shortId = (id) => String(id ?? '').replace(/^local_/, '').slice(0, 8);
+
+/**
+ * Read-only: where the Remote Control names stand for the signed-in account, for `accounts ready` and `accounts status`. It runs the live relink
+ * as a dry run over every record (nothing is cleared, nothing is stopped, no ledger is written) and reads the sweep record and the spawn records.
+ *   randomNamed   sessions that have a random name now: the CLI is live and holds a gone-bounce link minted after the switch; `queued` says whether
+ *                 the repair for the end of that session's turn is on file (rc-turn-end/<cli id>.json)
+ *   staleLeft     sessions with a stale or foreign link and no live CLI: they would come back with a random name on the next resume (the sweep clears them)
+ *   spawnPending  sessions started from claude.ai under another account, waiting for the spawn fix
+ *   sweep         the switch sweep of the current sign-in: ran (first pass finished), when, and the second pass
+ *   attention     the sign-in began more than SWEEP_ATTENTION_MS ago (within the sweep window), Claude runs, and no sweep has finished for it
+ * o: { acct, now, appRunning (default true), sweepExpected (default true; false when rcRestore or its live relink is off: the waiter then never sweeps), projects, rcLog, liveCliIds (test seam), cimTimeoutMs }. Never throws: { checked:false, error } on failure.
+ */
+export async function rcNameStatus(ctx, o = {}) {
+  const now = o.now ?? ctx.now();
+  const out = { checked: false, acct: null, switchAt: null, randomNamed: [], randomNamedCount: 0, queuedCount: 0, staleLeft: 0, liveUnknown: false,
+    spawnPending: 0, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
+  try {
+    const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
+    out.acct = acct ? String(acct).slice(0, 8) : null;
+    if (!acct || !ctx.store || !ctx.userData) return out;
+    const sw = recentSwitch(ctx, acct, now, Infinity, { rcLog: o.rcLog });
+    out.switchAt = sw === null ? null : new Date(sw).toISOString();
+    const done = readSweepDone(ctx);
+    const ran = sw !== null && sweepRanFor(done, acct, sw);
+    const mine = sw !== null && !!done && done.at === sw && done.acct === String(acct).toLowerCase();
+    out.sweep = { ran, startedAt: mine && done.startedAt ? new Date(done.startedAt).toISOString() : null,
+      firstDoneAt: mine && done.firstDoneAt ? new Date(done.firstDoneAt).toISOString() : null, secondDoneAt: mine && done.secondDoneAt ? new Date(done.secondDoneAt).toISOString() : null };
+    try { out.spawnPending = spawnStatus(ctx, { acct }).pending.length; } catch { /* a status line never fails the report */ }
+    const res = await liveRelinkPass(ctx, { dryRun: true, all: true, acct, now, projects: o.projects, rcLog: o.rcLog, cimTimeoutMs: o.cimTimeoutMs ?? 10000,
+      ...('liveCliIds' in o ? { liveCliIds: o.liveCliIds } : {}) });
+    if (res.ran) {
+      out.checked = true;
+      out.randomNamed = res.bounced.map((b) => ({ id: shortId(b.id), cliSessionId: String(b.cliSessionId).slice(0, 8), title: b.title ?? '', queued: existsSync(turnEndFile(ctx, b.cliSessionId)) }));
+      out.randomNamedCount = out.randomNamed.length;
+      out.queuedCount = out.randomNamed.filter((b) => b.queued).length;
+      out.liveUnknown = res.unknown > 0;
+      out.staleLeft = res.unknown > 0 ? res.candidates : Math.max(0, res.candidates - res.skippedLive);
+    }
+    const age = sw === null ? null : now - sw;
+    if (sw !== null && !ran && o.appRunning !== false && o.sweepExpected !== false && age >= (o.attentionMs ?? SWEEP_ATTENTION_MS) && age <= SWEEP_RECENT_MS) {
+      out.attention = true;
+      out.attentionWhy = mine && done.startedAt ? 'the switch sweep started but has not finished' : 'no switch sweep has run for the current sign-in';
+    }
+  } catch (e) { out.error = String(e?.message ?? e).slice(0, 200); }
+  return out;
+}
+
+/** Plain lines for the report: ids and counts only. */
+export function formatRcNames(rc) {
+  if (!rc) return [];
+  if (!rc.checked) return [`Remote Control names: not checked${rc.error ? ` (${rc.error})` : ''}.`];
+  const sweep = rc.switchAt === null ? 'no switch recorded' : rc.sweep.ran ? `switch sweep ran ${rc.sweep.firstDoneAt}${rc.sweep.secondDoneAt ? `, second pass ${rc.sweep.secondDoneAt}` : ', second pass pending'}` : rc.sweep.startedAt ? 'switch sweep started, not finished' : 'switch sweep has NOT run for this sign-in';
+  const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}.`];
+  if (rc.attention) out.push(`  needs attention: ${rc.attentionWhy}. Run: accounts rc-sweep (the accounts skill, \`Random Remote Control name on a running session\`).`);
+  return out;
 }

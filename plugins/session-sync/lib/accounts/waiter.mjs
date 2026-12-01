@@ -34,7 +34,7 @@ import { PLUGIN_VERSION, codeHash, compareVersions } from './version.mjs';
 import { verifyProcess, WAITER_MARKER } from './procid.mjs';
 import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
-import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor } from './rclinks.mjs';
+import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
 import { queueBouncedRepairs } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
@@ -46,13 +46,10 @@ const LAUNCH_LOOK_MS = 10 * 60 * 1000;
 const SWEEP_BACKOFF_MS = [3000, 10000, 30000, 60000, 60000];
 /** No per-pass cap for the switch sweep (rcRestore.liveMax stays the cap of the periodic pass). */
 const SWEEP_MAX = 1000;
-/**
- * A sign-in whose switch is younger than this and has no finished sweep on record is swept (0.5.20: level-triggered, not the one-time edge of
- * the waiter's own pass; an older switch is left to the quit-time relink and the wake hook).
- */
-const SWEEP_RECENT_MS = 24 * 60 * 60 * 1000;
-/** 0.5.20: the second sweep of a sign-in, this long after the first finished: it catches the CLIs that reconnected (and minted a random-named link) meanwhile. */
-export const SWEEP_SECOND_MS = 4 * 60 * 1000;
+/** 0.5.20: the sweep windows (SWEEP_RECENT_MS, SWEEP_SECOND_MS) live in rclinks.mjs: the report asks the same questions. */
+export { SWEEP_SECOND_MS };
+/** 0.5.20: a failed sweep is not started again for this long (no hot loop on a broken pass). */
+const SWEEP_FAIL_WAIT_MS = 60 * 1000;
 /** 0.5.12: after a switch the sweep runs again every SWEEP_RETRY_MS until nothing is left to clear, for at most SWEEP_WINDOW_MS in all (RC reconnects about 3.5 minutes after a switch). */
 export const SWEEP_RETRY_MS = 15 * 1000;
 export const SWEEP_WINDOW_MS = 3 * 60 * 1000;
@@ -446,6 +443,7 @@ export async function runWaiter(ctx, o = {}) {
     } catch (e) { o.log?.(`waiter: sweep look failed: ${e?.message ?? e}`); return; }
     if (at === null) return;
     if (w.sweeping) { if (at !== w.sweepAt) w.sweepAgain = true; return; }
+    if (clock() < w.sweepFailUntil) return;
     const done = readSweepDone(ctx);
     const same = !!done && done.acct === String(acct).toLowerCase() && done.at === at;
     let kind = null;
@@ -456,13 +454,13 @@ export async function runWaiter(ctx, o = {}) {
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
-    if (kind === 'first') writeSweepDone(ctx, rec);   // claimed before the work: a replaced watcher does not start it again
+    if (kind === 'first') writeSweepDone(ctx, rec);   // claimed before the work; a record without firstDoneAt is an unfinished sweep, run again by the next look (this watcher's or a replaced one's)
     o.log?.(`waiter: switch sweep (${kind}) for the sign-in that began ${new Date(at).toISOString()}`);
     w.sweep = (async () => {
       try {
         await sweepWithRetry(() => liveStep(true), { retryMs: o.sweepRetryMs, windowMs: o.sweepWindowMs, sleep: o.sweepSleep, now: o.sweepNow, stop: () => w.sweepAgain });
         writeSweepDone(ctx, kind === 'first' ? { ...rec, firstDoneAt: ctx.now() } : { ...rec, secondDoneAt: ctx.now() });
-      } catch (e) { o.log?.(`waiter: switch sweep failed: ${e?.message ?? e}`); }
+      } catch (e) { w.sweepFailUntil = clock() + SWEEP_FAIL_WAIT_MS; o.log?.(`waiter: switch sweep failed: ${e?.message ?? e}`); }
       finally { w.sweeping = false; }
     })();
   };
@@ -503,7 +501,7 @@ export async function runWaiter(ctx, o = {}) {
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
-    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null };
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0 };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
   /** The accounts are not linked and nothing asks for a link: this watcher only does the Remote Control restore. */

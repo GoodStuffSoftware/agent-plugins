@@ -135,6 +135,16 @@ export function recordSwitch(ctx, acct, atMs, o = {}) {
 
 /* ------------------------------------------------------------------ the switch sweep record (0.5.20) */
 
+/**
+ * A sign-in whose switch is younger than this and has no finished sweep on record is swept (level-triggered: the record decides, not the edge of
+ * one process's own pass). An older switch is left to the quit-time relink and the wake hook.
+ */
+export const SWEEP_RECENT_MS = 24 * 60 * 60 * 1000;
+/** The second sweep of a sign-in, this long after the first finished: it catches the CLIs that reconnected (and minted a random-named link) meanwhile. */
+export const SWEEP_SECOND_MS = 4 * 60 * 1000;
+/** The report flags the sign-in when no sweep has finished this long after the switch. */
+export const SWEEP_ATTENTION_MS = 5 * 60 * 1000;
+
 /** Which sign-in the switch sweep has run for: {acct, at (the switch, ms), startedAt, firstDoneAt, secondDoneAt} (ms). Its own file: never part of the state or the history. */
 export const sweepDoneFile = (ctx) => accPath(ctx, 'rc-sweep-done.json');
 

@@ -19,6 +19,7 @@ import { waiterStatus } from './waiter.mjs';
 import { accountLists, tasksDueCatchUp, tasksSkippedAtLimit } from './lists.mjs';
 import { unknownAccountKeys, CFG as DESKTOP_CONFIG } from './settings.mjs';
 import { spawnStatus } from './rcspawn.mjs';
+import { formatRcNames } from './rcrepair.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 
@@ -240,6 +241,7 @@ export function formatStatus(st, { all = false } = {}) {
   if (st.app.staleLock) out.push('A Claude lock marker is left behind with no Claude process running (a crash or power loss). Start Claude once and quit it from the tray icon; the marker is then removed and the link can run.');
   out.push(`Waiter: ${st.waiter.alive ? `armed (pid ${st.waiter.pid}; ${st.waiter.reasons.join(', ') || 'no reason'})` : 'none'}.`);
   if (st.linked && st.switchState) out.push(`Account switch: signed in ${st.switchState.signedIn}${st.switchState.previous ? `, previous ${st.switchState.previous}` : ''}${st.switchState.cooling.length ? `; just switched away from ${st.switchState.cooling.join(', ')} (kept as it is for a few seconds)` : ''}.`);
+  if (st.rcNames) out.push(...formatRcNames(st.rcNames));   // 0.5.20: random Remote Control names, stale links, spawn fix, the switch sweep (attached by the status command)
   for (const c of st.conflicts ?? []) out.push(`Conversation ${c.id} was continued from an older copy in ${c.winner}; the other version (from ${c.loser}) is kept in the session-sync backups${c.cliChanged ? ' (it pointed at a different transcript)' : ''}.`);
   for (const h of st.held ?? []) out.push(`Conversation ${h.id} is still running in ${h.runningIn}${h.idleCopyIn ? `; an idle copy shows in ${h.idleCopyIn}` : ''}. Finish or stop it before switching straight between two signed-in accounts.`);
   if (st.rollbackActive) out.push('A rollback is running or was interrupted: no pass runs until it finishes (run: accounts rollback again).');
