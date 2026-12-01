@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.20 - 2026-12-01
+
+### Fixed
+
+* **session-sync:** after an account switch the plugin itself puts every Code session back under its own Remote Control name. The switch sweep is level-triggered: a persisted record (`accounts/rc-sweep-done.json`, its own file; `state.json` and `switch-history.json` keep their shape) says which sign-in was swept, so a switch another process recorded first is still swept once, a restarted waiter does not sweep it twice, a second pass runs 4 minutes after the first (it catches CLIs that reconnected and minted a random-named link meanwhile), and a switch up to 24 h old is swept. The sweep clears links older than `rcRestore.days`. A failing sweep backs off instead of looping.
+* **session-sync:** the turn-end repair helper retries a busy accounts lock with backoff and jitter for up to about 90 s before it keeps the request (three helpers ending at once used to leave two sessions on a random name). The waiter also serves kept requests of idle sessions itself (at most 5 tries, mid-turn looks do not count), so they no longer wait for a next turn that an idle session never has.
+* **session-sync:** the waiter's per-poll look at the switch history no longer re-reads up to 16 MB of the app's `remote-control.log` when the history lags; the parse is cached by the log's size and mtime.
+
+### Added
+
+* **session-sync:** `accounts ready` (text and `--json`, key `rc`) and `accounts status` report the Remote Control names: sessions with a random name now and whether their repair is queued, stale links left, spawn fix pending, and whether the switch sweep has run for the current sign-in. No sweep within about 5 minutes of the switch is flagged "needs attention" (and is a NO-GO reason `rc-sweep-missing` in `ready`). Read only.
+
 ## 0.5.19 - 2026-11-30
 
 ### Fixed
