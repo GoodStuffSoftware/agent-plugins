@@ -405,7 +405,7 @@ const GUARD_MS = 30 * 1000;
  * crashed holder) is removed after GUARD_MS, losing that one prompt. The claim is never cleared early: the rate limit is the whole
  * point, and it also covers entries of both accounts staying pending while the app goes A, B, A, B.
  */
-function takeClaim(claim, now) {
+export function takeClaim(claim, now) {
   const stamp = () => { try { utimesSync(claim, now / 1000, now / 1000); return true; } catch { return false; } };
   try {
     closeSync(openSync(claim, 'wx'));

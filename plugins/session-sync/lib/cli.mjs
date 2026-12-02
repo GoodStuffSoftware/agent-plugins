@@ -48,6 +48,9 @@ import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnec
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
 import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
+import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntriesStatus, rememberClaude, readRecord as readLocalRecord } from './accounts/localentries.mjs';
+import { localEntryProblem } from './config.mjs';
+import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -527,6 +530,8 @@ async function accountsHookStep() {
     try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = takeConnectorReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
     // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch)
     try { if (CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    // 0.5.22 leg B: once per machine and entry, what a plugin-added local connector needs (sign-in, permissions); a claim file, no spawn
+    try { if (CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
     await accountsHookStepInner(parts);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
@@ -875,6 +880,57 @@ function connectorStaleCommand(ctx, args) {
   return 0;
 }
 
+/** 0.5.22 leg B: `accounts local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off` [--json]: plugin-managed user-scope MCP entries (accounts/localentries.mjs). */
+async function localEntryCommand(ctx, args) {
+  rememberClaude(ctx);   // the user's PATH is here: record where `claude` is for the waiter (it starts without a PATH)
+  const usage = 'Usage: accounts local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off  [--json]';
+  const [op, ...rest] = args.filter((a) => a !== '--json' && a !== '--dry-run');
+  const dryRun = args.includes('--dry-run');
+  const cur = loadConfig().connectorParity.localEntries ?? [];
+  const fail = (msg) => { emit({ ok: false, command: 'local-entry', error: msg }, [`accounts local-entry: ${msg}`]); return 2; };
+  const put = (list) => saveConfig({ connectorParity: { localEntries: list } });
+  const undoLines = (u) => [...u.removedEntries.map((n) => `removed the entry ${n} (its sign-in went with it)`), ...u.keptAdopted.map((n) => `kept ${n} (it was there before session-sync managed it)`), ...u.releasedDenies.map((n) => `released the hold on ${n}`), ...u.errors];
+  if (op === 'add') {
+    const [name, url] = rest;
+    if (!name || !url) return fail(usage);
+    const bad = localEntryProblem(name, url);
+    if (bad) return fail(bad);
+    const ex = cur.find((e) => e.name === name);
+    if (ex && ex.url !== url) return fail(`"${name}" is already configured with another URL; remove it first`);
+    if (!ex) put([...cur, { name, url }]);
+    emit({ ok: true, command: 'local-entry', action: 'add', name, url }, [`${ex ? 'Already configured' : 'Configured'}: ${name} ${url}. Next: accounts local-entry apply (it also runs after each account switch).`]);
+    return 0;
+  }
+  if (op === 'remove') {
+    const [name] = rest;
+    if (!name) return fail(usage);
+    const had = cur.some((e) => e.name === name);
+    put(cur.filter((e) => e.name !== name));
+    const u = await undoLocalEntries(ctx, { names: [name] });
+    emit({ ok: true, command: 'local-entry', action: 'remove', name, wasConfigured: had, ...u }, [had ? `Removed ${name} from the configuration.` : `${name} was not configured.`, ...undoLines(u)]);
+    return u.errors.length ? 3 : 0;
+  }
+  if (op === 'off') {
+    const u = await undoLocalEntries(ctx, {});
+    put([]);
+    emit({ ok: !u.errors.length, command: 'local-entry', action: 'off', ...u }, ['Local entries are off: the configuration list is empty.', ...undoLines(u)]);
+    return u.errors.length ? 3 : 0;
+  }
+  if (op === 'list') {
+    const rec = readLocalRecord(ctx);
+    const rows = cur.map((e) => ({ ...e, origin: rec.entries[e.name]?.origin ?? null, held: !!rec.entries[e.name]?.held, auth: rec.entries[e.name]?.auth ?? null }));
+    emit({ ok: true, command: 'local-entry', action: 'list', entries: rows }, rows.length ? rows.map((r) => `${r.name} ${r.url} (${r.origin ?? 'not applied yet'}${r.held ? ', held off' : ''}${r.auth === 'needs-auth' ? ', needs sign-in' : ''})`) : ['No local entries configured.']);
+    return 0;
+  }
+  if (op === 'apply') {
+    const r = await applyLocalEntries(ctx, { signedIn: signedInNow(ctx), force: true, dryRun });
+    emit({ command: 'local-entry', action: 'apply', dryRun, ...r }, [dryRun ? 'Dry run, nothing was changed.' : 'Applied.', ...r.entries.map((e) => `${e.name}: ${e.action}, ${e.state}${e.auth === 'needs-auth' ? ', needs sign-in (type /mcp in a new Code-tab session)' : ''}${e.note ? ` (${e.note})` : ''}`), ...r.notes, ...(r.error ? [`problem: ${r.error}`] : [])]);
+    return r.ok ? 0 : 3;
+  }
+  console.error(usage);
+  return 2;
+}
+
 /** `accounts bus-failures [--since <iso>] [--json]`: sessions with failed Deckhand bus calls since the last switch (or --since). Counts and status numbers only. */
 function busFailuresCommand(ctx, args) {
   const i = args.indexOf('--since');
@@ -924,6 +980,50 @@ function connectorWaiveCommand(ctx, args) {
   }
 }
 
+/**
+ * 0.5.22: `accounts connector-approve [--account <id>] [--standing] [--org-name <name>] [--provider <name>=<email>]... | --list | --remove [--provider <name>]`.
+ * Saves the answers the restore-connectors skill asks for once (accounts.<acct>.restore in connector-sets.json). A standing approval only skips the
+ * question: the provider's own consent page and every hard stop stay. No default provider account is ever applied: only what is typed here is saved.
+ */
+function connectorApproveCommand(ctx, args) {
+  const valueFlags = new Set(['--account', '--org-name', '--provider']);
+  const known = new Set(['--account', '--org-name', '--provider', '--standing', '--list', '--remove', '--json', '--no-standing']);
+  const usage = 'Usage: accounts connector-approve [--account <acct>] [--standing | --no-standing] [--org-name <name|single>] [--provider <name>=<email>]... | --list | --remove [--provider <name>]  [--json]';
+  const values = (f) => { const out = []; args.forEach((a, i) => { if (a === f) out.push(args[i + 1]); else if (a.startsWith(`${f}=`)) out.push(a.slice(f.length + 1)); }); return out; };
+  const fail = (msg) => { emit({ ok: false, command: 'connector-approve', error: msg }, [`accounts connector-approve: ${msg}`]); return 2; };
+  try {
+    const stray = args.filter((a, i) => !(a.startsWith('--') ? known.has(a.split('=')[0]) : valueFlags.has(args[i - 1])));
+    if (stray.length) { console.error(usage); return 2; }
+    for (const f of valueFlags) { const bare = args.map((a, i) => [a, i]).filter(([a]) => a === f); for (const [, i] of bare) if (args[i + 1] === undefined || args[i + 1].startsWith('--')) return fail(`${f} needs a value`); }
+    const accountArg = values('--account')[0];
+    const signedIn = accountArg === undefined ? signedInNow(ctx) : null;
+    if (args.includes('--list')) {
+      const list = listRestoreAnswers(ctx);
+      emit({ ok: true, command: 'connector-approve', action: 'list', approvals: list }, list.length ? list.map((r) => `${r.account}: ${r.standing ? 'standing' : 'approved ' + (r.approvedAt ?? 'never')}${r.orgName ? `, org ${r.orgName}` : ''}${Object.entries(r.providers).map(([k, v]) => `, ${k} ${v}`).join('')}`) : ['No saved restore approvals.']);
+      return 0;
+    }
+    if (args.includes('--remove')) {
+      const p = values('--provider')[0];
+      const r = removeRestoreAnswers(ctx, { account: accountArg, signedIn, provider: p });
+      emit({ ok: true, command: 'connector-approve', action: 'remove', account: r.account.slice(0, 8), removed: r.removed }, [r.removed ? `Removed the saved ${p ? `${p} account` : 'restore answers'} for ${r.account.slice(0, 8)}.` : `Nothing saved to remove for ${r.account.slice(0, 8)}.`]);
+      return 0;
+    }
+    if (args.includes('--standing') && args.includes('--no-standing')) return fail('--standing and --no-standing together');
+    const orgs = values('--org-name');
+    if (orgs.length > 1) return fail('--org-name given more than once');
+    const r = approveRestore(ctx, {
+      account: accountArg, signedIn, standing: args.includes('--standing') ? true : args.includes('--no-standing') ? false : undefined,
+      orgName: orgs[0], providers: values('--provider').map(parseProvider),
+    });
+    const v = r.restore;
+    emit({ ok: true, command: 'connector-approve', action: 'approve', account: r.account.slice(0, 8), saved: v },
+      [`Saved for ${r.account.slice(0, 8)}: ${v.standing ? 'standing approval' : 'approved for this switch'}${v.orgName ? `, org ${v.orgName}` : ''}${Object.entries(v.providers).map(([k, e]) => `, ${k} ${e}`).join('')}. Undo: accounts connector-approve --remove`]);
+    return 0;
+  } catch (e) {
+    return fail(String(e?.message ?? e));
+  }
+}
+
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
   const ctx = makeCtx();
@@ -950,7 +1050,7 @@ async function accountsCommand(sub, args) {
       else if (ti >= 0) to = args[ti + 1] ?? '';
       if (to !== null && (!to || to.startsWith('--'))) throw new ReadyError('--to needs an account id (or the start of one)');
       const rcs = rcRestoreNow();
-      const r = await runReady(ctx, { to, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
+      const r = await runReady(ctx, { to, live: has('--live'), rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
       emit(r, formatReady(r));
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -965,6 +1065,7 @@ async function accountsCommand(sub, args) {
     const st = collectStatus(ctx, { probe: true });
     const rcs = rcRestoreNow();
     st.rcNames = await rcNameStatus(ctx, { appRunning: st.app.running, sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' });   // 0.5.20: read only
+    try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
     const lines = formatStatus(st, { all: has('--all') });
     if (remote) lines.push(remote.checked ? `Remote check: ${remote.ids} record(s), ${remote.duplicates} duplicate(s)${remote.neverPushed ? ' (nothing has been pushed yet)' : ''}.` : `Remote check not run: ${remote.reason}.`);
     emit({ command: 'status', ...st, ...(remote ? { remoteCheck: remote } : {}) }, lines);
@@ -1114,8 +1215,10 @@ async function accountsCommand(sub, args) {
   // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
   if (sub === 'connectors') return connectorsCommand(ctx, args);
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
+  if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
   if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
+  if (sub === 'local-entry') return await localEntryCommand(ctx, args);
 
   // 0.5.10: the helper the Stop hook starts (rc-turn-end): waits about 2 s, stops that session's CLI, clears its stale link, deletes the request.
   if (sub === 'rc-turn-end-run') {
@@ -1173,7 +1276,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 

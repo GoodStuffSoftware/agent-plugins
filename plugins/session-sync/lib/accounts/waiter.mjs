@@ -38,6 +38,7 @@ import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
 import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
+import { applyLocalEntries } from './localentries.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
 /** How long the watcher looks for the app's own launch-restore lines after a start (they come within a minute or two). */
@@ -451,6 +452,16 @@ export async function runWaiter(ctx, o = {}) {
     else if (same && done.secondDoneAt === null && ctx.now() - done.firstDoneAt >= (o.sweepSecondMs ?? SWEEP_SECOND_MS)) kind = 'second';
     if (kind) startSweep(acct, at, kind, same ? done : null);
   };
+  /**
+   * 0.5.22: the local connector entries follow the signed-in account. Started in the background (`claude mcp list` can take its 45 s timeout: the tick
+   * must not wait for it); one at a time. The 30 minute retry gate lives in applyLocalEntries (per entry, success or not).
+   */
+  const entriesLook = (signedIn, force) => {
+    if (w.entriesBusy) { if (force) w.entriesForce = true; return; }
+    w.entriesBusy = true;
+    const go = (f) => applyLocalEntries(ctx, { signedIn, force: f }).catch((e) => { o.log?.(`waiter: local entries failed: ${e?.message ?? e}`); }).then(() => { if (w.entriesForce) { w.entriesForce = false; return go(true); } w.entriesBusy = false; });
+    try { go(!!force).catch(() => { w.entriesBusy = false; }); } catch (e) { w.entriesBusy = false; o.log?.(`waiter: local entries failed: ${e?.message ?? e}`); }
+  };
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
@@ -624,6 +635,8 @@ export async function runWaiter(ctx, o = {}) {
               switchSweep();          // the sessions of the account just signed in: clear every stale link while their CLIs are not running yet (background, with a back-off)
               spawnLook();            // and name the ones started from claude.ai under the account just left (detached at the next stop)
             }
+            // 0.5.22: the local connector entries (bus, grocery-run) follow the signed-in account; here only, never from a hook
+            if (app.signedIn) entriesLook(app.signedIn, !!res?.switched);
             await toastConflicts(ctx, o.notify);
             const end = coolingEndsAt(loadState(ctx), ctx.now());
             w.coolUntil = end;

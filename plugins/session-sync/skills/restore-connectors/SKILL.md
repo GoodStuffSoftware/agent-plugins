@@ -12,7 +12,7 @@ Connectors (Gmail, Drive, the Deckhand bus and so on) live on the claude.ai acco
 - **No windows, and never launch Chrome.** Use only the Claude desktop app's built-in pane (tools named `mcp__Claude_Browser__*`). Do not start Chrome or open a window. Reuse one pane tab and close it when done. Do not use `claude-in-chrome` or `computer-use` tools at all, for any reason.
 - **Claude in Chrome never touches claude.ai Settings, Customize or Plugins pages.** Not for this job, not as a fallback. If the pane cannot be used, go to the manual fallback at the end.
 - **Never enter a password or a one-time code.** Never solve a CAPTCHA.
-- **Only Connect or Add.** Never press Disconnect, Remove, Delete, or edit a connector's tool permissions or any other setting. Never touch payment, plan, upgrade, invite or admin screens.
+- **Only Connect or Add.** The one other button you may press is **Continue**, inside the Add custom connector dialog. Never press Disconnect, Remove, Delete, or edit a connector's tool permissions or any other setting. Never touch payment, plan, upgrade, invite or admin screens.
 - **Print only the connector name and url.** No uuids, headers, tokens or cookies, in output, logs or notes. A url that contains `<redacted>` (or is null) is never typed anywhere; it is not a real address.
 - **Who runs what.** The main session runs steps 1, 2 and 4: it reads the plan, asks the user once, hands the work to ONE background browser subagent (`agent-companion:ac-browser` when it exists; otherwise any subagent that has the `mcp__Claude_Browser__*` tools) and verifies. The subagent does step 3 only. Do not start a second subagent. The subagent does not see this file: paste the whole Rules section above and the hard stops from step 3 into its brief, word for word, together with the data in step 3.
 
@@ -28,14 +28,24 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts <command>
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connectors --restore-plan --json
 ```
 
-Add `--to <account>` to plan for an account that is not signed in yet (for example before a switch). Read only. Fields: `target`, `email`, `org` (an 8 character id prefix, not a name), `known`, `reason`, `possible`, `browser` (`pane` or null), `parity`, `items` (`name`, `url`, `urlHidden`, `getUrl`), `steps` (ordered text) and `hardStops`.
+Add `--to <account>` to plan for an account that is not signed in yet (for example before a switch). Read only. Fields: `target`, `email`, `org` (an 8 character id prefix, not a name), `known`, `reason`, `possible`, `browser` (`pane` or null), `parity`, `saved` (the answers saved for this account, or null: `approvedAt`, `standing`, `orgName`, `providers`), `items` (`name`, `url`, `urlHidden`, `getUrl`), `steps` (ordered text) and `hardStops`.
 
 - `known` false: say the `reason` in one line and stop (no captured set to compare yet).
 - `parity` true: nothing to restore; say so and stop.
 - Waived connectors are already left out of `items`. To accept a gap for good, run `accounts connector-waive <name>` instead (undo with `--remove`).
-- An item with `urlHidden` true or a null `url` has no address you may type (its URL held a secret). It can be added only if it is in the Browse connectors directory; if it is not, hand it to the user with its `getUrl` text. Never add it as a custom connector.
+- An item with `urlHidden` true or a null `url` has no address you may type (its URL held a secret). It can be added only if it is in the connector directory (search it from Settings > Connectors); if it is not, hand it to the user with its `getUrl` text. Never add it as a custom connector.
 
 ## 2. Ask once per switch (main session)
+
+**Standing approval skips the question.** When `saved.standing` is true, or `saved.approvedAt` is later than the last switch to this account, do not ask: run step 3 with the saved answers (`saved.orgName` is the org name, or "single" for single org only; `saved.providers` maps a provider to the account allowed at its consent screen, for example `google: <email>`). A provider with no saved account is "none: stop at every provider consent screen". The hard stops in step 3 still apply in full. A session-sync wake notice that says the user approved this switch means the same thing.
+
+**First run (nothing saved, or the approval is older than the last switch):** ask once, as below. After the answer, save it so the next switch does not ask again:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-approve [--standing] [--org-name <name|single>] [--provider google=<email>]
+```
+
+Add `--standing` only when the user says "always" (or equivalent). Without it the approval covers this switch only. `connector-approve --list` shows what is saved; `connector-approve --remove` (with `--provider <name>` for one provider account) undoes it. Never save a provider account the user did not name.
 
 Ask the user in chat, one question: "Add these N connectors (name list) to <email> (org <org>) in the app's browser pane? I stop at any password, code, payment, upgrade, admin prompt or account chooser and hand that step to you. Two answers I need with the yes: (a) if this account has more than one org, the org NAME to use; (b) the account to allow at a provider consent screen (for example the Google account for Gmail or Drive), which need not be <email>. With no provider account named, I stop at every provider consent screen."
 
@@ -48,8 +58,8 @@ Use the pane only when `browser` is `pane` and the email the pane is signed in a
 Give the subagent: the full Rules section and the hard stops below (verbatim), `email`, the `org` id prefix plus the org NAME the user gave (or "single org only"), the provider account the user named (or "none: stop at every provider consent screen"), and `items` (name and url only; mark each item whose url is hidden or null). It works in the pane only.
 
 1. Open `https://claude.ai` in one pane tab. Read the account menu (bottom-left): the email shown must equal `email`. Open the org switcher: it shows org names, not ids. With one org listed, use it. With more than one, use the org name the user gave; if none was given, or no listed name matches it, that is a hard stop. Never guess an org.
-2. Open Settings > Connectors. Note what is already connected; skip an item that is already there (by name or url).
-3. For each item: use **Browse connectors**, search the name, and **Connect** (directory route). If the name is not listed and the item has a usable url (not hidden, not null), use **Add custom connector** with the item's name and url, then **Add** and **Connect**. If the name is not listed and the url is hidden or null, do not add a custom connector: report the item as handed to the user. Button labels can differ by app version; match by meaning, and tell the main session the labels you actually saw. Press only Connect, Add or Allow; never Disconnect, Remove, Delete or any settings control.
+2. Open Settings > Connectors. It opens the Plugins page (there is no Browse connectors button). Note what is already connected; skip an item that is already there (by name or url).
+3. For each item: search the connector directory for the name and press **Add** (directory route). If the name is not listed and the item has a usable url (not hidden, not null), open the **Add** dropdown and choose **Add custom connector**: enter Name (the item's name) and MCP server URL (the item's url), press **Continue**, then **Add**. If the name is not listed and the url is hidden or null, do not add a custom connector: report the item as handed to the user. Button labels can differ by app version; match by meaning, and tell the main session the labels you actually saw. Press only Connect, Add, Continue or Allow; never Disconnect, Remove, Delete or any settings control.
 4. If a provider page (Google or another) opens for consent, continue only when all of these hold: it shows an already signed-in session, it shows exactly the provider account the user named (no account chooser), and it shows a plain Allow or Continue that you can read as being for exactly this connector. If no provider account was named, or you cannot confirm it from what the page shows, it is a hard stop.
 5. Close the tab you opened.
 
@@ -86,6 +96,10 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-stale --json
 
 Each listed session needs one click in the app sidebar to pick up the new set (nothing is lost, no restart; an agent cannot open other sessions). Report in one block: connectors added, items handed to the user, stale sessions to click. Never ask the user to restart Claude.
 
+## Local entries (0.5.22: nothing for you to do)
+
+Some servers hold their own sign-in (for example `bus` and `grocery-run`). On a machine where they are configured (`accounts local-entry list`), session-sync adds them to Claude Code's user config by itself and keeps them from loading twice: while the signed-in account's connector set has the same URL, the local entry is held off (a `deniedMcpServers` mark in `~/.claude/settings.json`); when the account lacks it, the entry loads. The restore plan above still lists the account connector, because the account is where it belongs: once the account has it, the local entry is held off. Never add, remove or edit these entries by hand or with `claude mcp` from this skill, and never touch `permissions`. A local entry that needs its one-time sign-in is a WARN line in `accounts ready` and `accounts status`: tell the user to type `/mcp` in a new Code-tab session.
+
 ## Manual fallback (copy this to the user)
 
 Built from the plan's `steps`; print them as a numbered list, with this frame:
@@ -93,7 +107,7 @@ Built from the plan's `steps`; print them as a numbered list, with this frame:
 1. In the Claude app (or a browser), open claude.ai and check the account menu shows `<email>`.
 2. Pick org `<org>` in the org switcher (it shows names; use the one that belongs to this account).
 3. Settings > Connectors.
-4. For each connector in the plan: Browse connectors, search the name, Connect and allow access with the provider account you choose; if it is not listed and the plan shows a url, Add custom connector, enter the name and the url, Add, Connect. A connector whose url is hidden: copy the url from the other account's Settings > Connectors entry or from the service's own setup page.
+4. For each connector in the plan: search the connector directory for the name, press Add, and allow access with the provider account you choose; if it is not listed and the plan shows a url, open the Add dropdown, Add custom connector, enter the Name and the MCP server URL, Continue, then Add. A connector whose url is hidden: copy the url from the other account's Settings > Connectors entry or from the service's own setup page.
 5. Back in the session: run `accounts connectors --restore-plan` again (parity true means done), then click each session listed by `accounts connector-stale` once in the sidebar.
 
 Stop at any password, code or account chooser: those are yours to enter.

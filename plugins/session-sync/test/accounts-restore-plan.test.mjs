@@ -68,7 +68,7 @@ test('restorePlan: ordered steps for what the other account has and the target l
   assert.match(p.steps[0], /browser pane.*bee@example\.test/);
   assert.match(p.steps[1], /Pick org 22222222/);
   assert.match(p.steps[2], /Settings > Connectors/);
-  assert.match(p.steps[3], /^Add Gmail:.*Add custom connector with name "Gmail" and URL https:\/\/gmail\.example\.test\/mcp/);
+  assert.match(p.steps[3], /^Add Gmail: search the directory for "Gmail", press Add.*open the Add dropdown, Add custom connector, enter name "Gmail" and URL https:\/\/gmail\.example\.test\/mcp, Continue, then Add\./);
   assert.match(p.steps.at(-1), /^Back here: run/);
   assert.equal(p.steps.length, 5);
   assert.deepEqual(p.hardStops, RESTORE_HARD_STOPS);

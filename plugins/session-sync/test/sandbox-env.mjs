@@ -67,6 +67,9 @@ process.env.SESSION_SYNC_RC_LOG = '';
 // The connector-set capture (connsets.mjs) reads the app's main.log; tests never read the real one (a test points SESSION_SYNC_APP_LOG_DIR or ctx.appLogDir at a fixture).
 process.env.SESSION_SYNC_APP_LOG_DIR = '';
 
+// The local connector entries (localentries.mjs) run the user's `claude` command; an empty value means none, so a test never reaches the real one (a test passes a fake).
+process.env.SESSION_SYNC_CLAUDE = '';
+
 // A stray CLAUDE_SESSION_SYNC_REMOTE in the developer's own shell would point
 // real pushes at a real remote. Tests set their own per-case.
 delete process.env.CLAUDE_SESSION_SYNC_REMOTE;

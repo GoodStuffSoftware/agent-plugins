@@ -32,6 +32,7 @@ import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
 import { ensureSets, readWaivers, diffSets, restoreInfo, STALE_CAPTURE_MS } from './connsets.mjs';
 import { isRedactedUrl } from './lists.mjs';
 import { loadConfig, connectorParitySettings } from '../config.mjs';
+import { localEntriesStatus } from './localentries.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
@@ -279,7 +280,7 @@ export async function runReady(ctx, o = {}) {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
-    config: () => connectorParitySettings(loadConfig()), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
+    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -372,8 +373,17 @@ export async function runReady(ctx, o = {}) {
     } catch (e) { warn('connectors-unknown', `connector check failed: ${String(e?.message ?? e).slice(0, 120)}`); }
   }
 
+  // 7 (0.5.22): the plugin-managed local connector entries; WARN only, never a NO-GO (a dry run: nothing is written, nothing is added)
+  let localEntries = null;
+  {   // not gated on connectorParity.enabled: the waiter applies local entries whatever that says
+    try {
+      const le = await deps.localEntries(ctx, { signedIn: loaded, now, live: !!o.live });
+      if (le) { for (const w of le.warnings) warn(w.code, w.text); localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines }; }
+    } catch (e) { warn('local-entry-unknown', `local connectors not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
+  }
+
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
@@ -421,7 +431,7 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   const missing = shownMissing.map((c) => ({ ...c, waived: false, add: addWhere }));
   let restore = null;
   if (missing.length && tgtSolid) {   // a restore plan only for a confirmed gap: it would send the person to add what is already there
-    try { restore = restoreInfo({ target, email, org: tgt.org, missing: d.missing, shareState: deps.share() }); } catch { restore = null; }
+    try { restore = restoreInfo({ target, email, org: tgt.org, missing: d.missing, shareState: deps.share(), ctx }); } catch { restore = null; }
   }
   return {
     compared: true, confirmed: tgtSolid, source: sideOf(loaded, src), target: sideOf(target, tgt), missing,
@@ -450,6 +460,7 @@ export function formatReady(r) {
   }
   if (r.restore) out.push(`restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);
   out.push(...formatRcNames(r.rc));
+  for (const l of r.localEntries?.lines ?? []) out.push(l);
   out.push(`${r.elapsedMs} ms`);
   return out;
 }

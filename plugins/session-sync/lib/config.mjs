@@ -69,7 +69,17 @@ export function artifactShareSettings(cfg = {}) {
  * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
  * back `accounts connector-stale` looks for sessions.
  */
-export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7 });
+export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]) });
+
+/** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
+export function localEntryProblem(name, url) {
+  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(name)) return 'the name must be lowercase letters, digits and hyphens, not starting with a hyphen';
+  if (name === 'agent-bus' || name.startsWith('plugin')) return `the name "${name}" is reserved (agent-bus and plugin* belong to the app and plugins)`;
+  let u; try { u = new URL(String(url)); } catch { return 'the URL is not valid'; }
+  if (u.protocol !== 'https:') return 'the URL must be https';
+  if (u.username || u.password || u.search || u.hash) return 'the URL must have no user info, query or fragment';
+  return null;
+}
 
 /** The `connectorParity` settings from a loaded config, validated: a partial block keeps the other defaults, a bad value falls back. */
 export function connectorParitySettings(cfg = {}) {
@@ -80,6 +90,7 @@ export function connectorParitySettings(cfg = {}) {
     enabled: raw.enabled === undefined ? CONNECTOR_PARITY_DEFAULTS.enabled : raw.enabled !== false,
     busUrls: urls.length ? urls : [...CONNECTOR_PARITY_DEFAULTS.busUrls],
     staleDays: Number.isInteger(days) && days >= 1 && days <= 90 ? days : CONNECTOR_PARITY_DEFAULTS.staleDays,
+    localEntries: (Array.isArray(raw.localEntries) ? raw.localEntries : []).filter((e, i, a) => e && typeof e === 'object' && !localEntryProblem(e.name, e.url) && a.findIndex((x) => x?.name === e.name) === i).map((e) => ({ name: e.name, url: String(e.url) })),
   };
 }
 

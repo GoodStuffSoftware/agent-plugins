@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.22 - 2026-12-01
+
+### Added
+
+* **session-sync:** automatic connector restore wake. A `UserPromptSubmit` hook (`artifact-hook.mjs restore`) tells an interactive session to run `session-sync:restore-connectors` when the signed-in account has a restore plan the session can act on. One session per account per 30 minutes (exclusive claim); per connector wake budget 30 minutes, 1 hour, 2 hours, parked after 4, revived when the account's captured set changes or a newer switch is recorded. Cheap when nothing is due; every error exits 0.
+* **session-sync:** `accounts connector-approve [--account] [--standing] [--org-name] [--provider <name>=<email>]`, `--list`, `--remove`: saved restore answers in `accounts/connector-sets.json`. `--restore-plan --json` carries them as `saved`. No provider account is applied unless the user named it.
+
+* **session-sync:** plugin-managed local connector entries for servers with their own OAuth sign-in (`bus`, `grocery-run`): `accounts local-entry add|remove|list|apply|off`, configured per machine in `connectorParity.localEntries`. `apply` adopts an existing entry with the same name and URL, reports a same-name different-URL entry as a conflict, and otherwise runs `claude mcp add --transport http --scope user`. The toggle is `deniedMcpServers: [{serverName}]` in `~/.claude/settings.json`: held off while the signed-in account's set has the URL (the app would otherwise load both), released when it lacks it, loading when the account or set is unknown. Docs checked 2026-12-01: the settings reference lists `deniedMcpServers` (any settings file, `serverName` matches wherever a server is defined), and the MCP page says `claude mcp remove` on a remote server also deletes its stored OAuth tokens and client registration, so remove is not the toggle (it would force a new sign-in at every switch). Only that key is written, only for marks session-sync recorded, atomically with a `.bak`; `permissions` is never touched. Run by the waiter after a targeted pass, never a hook; `accounts ready` and `accounts status` add WARN lines only; one SessionStart notice per entry. `LOCALAPPDATA` is now passed to the hidden CIM launch.
+
+### Changed
+
+* **session-sync:** the `restore-connectors` skill rule "Only Connect or Add" also allows **Continue** inside the Add custom connector dialog (step 3 already told the subagent to press it), and the skill has a short local-entries section.
+* **session-sync:** `session-sync:restore-connectors` skips the question when an approval is standing or was given since the last switch, and otherwise asks once and saves the answers. UI labels now match the app's pane (Settings > Connectors opens the Plugins page; search the directory and press Add; Add dropdown, Add custom connector with Name and MCP server URL, Continue, Add). The restore plan steps use the same labels.
+
+### Fixed
+
+* **session-sync:** local entries on a machine where `claude` is an npm shim (`claude.cmd`): the absolute path is resolved when a `local-entry` command runs and recorded (`claudePath` in `accounts/local-entries.json`) for the waiter, which has no PATH; a `.cmd` is run through `cmd.exe /d /s /c` with a strict argument check (unsafe characters are refused). `SESSION_SYNC_CLAUDE` still overrides. Entry names must start with a letter or digit.
+* **session-sync:** the 30-minute retry gate of local entries now covers failed, conflicting and timed-out attempts (it was defeated for any entry that was never recorded), and `claude mcp list` runs asynchronously with a timeout so the waiter's tick never blocks. `accounts ready` and `accounts status` read the waiter's last recorded result with its time (`--live` runs it now); a missing or stale result is a WARN, never a NO-GO. The local-entries check no longer depends on `connectorParity.enabled`.
+* **session-sync:** `~/.claude/settings.json` is re-read just before the rename (redone once on the new content, else given up and retried at the next check); the `.bak` is written only once, so it holds the original.
+* **session-sync:** the connector restore wake no longer loads its modules on a prompt with nothing to do: a small marker (`accounts/restore-due.json`, the stat signature of `connector-sets.json`, `connector-waivers.json`, `switch-history.json` plus the end of a backoff) lets the hook exit before any import for level, parked and backoff accounts. Errors still exit 0 with no output.
+* **session-sync:** read-modify-writes of `connector-sets.json` (wake counters, `connector-approve`, log capture) take a short exclusive lock (`accounts/connector-sets.lock`, stale after 30 s), so two writers no longer drop each other's change.
+* **session-sync:** the restore plan said "no org known" for an account whose captured set sat in several orgs (copied records). The org now falls back to the app's own `skills-plugin/<org>/<account>` folder.
+
 ## 0.5.21 - 2026-12-01
 
 ### Added

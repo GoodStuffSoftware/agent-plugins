@@ -12,11 +12,12 @@
  * Read only apart from connector-sets.json and connector-waivers.json.
  */
 
-import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, sleepSync } from './state.mjs';
+import { pidAlive } from '../lock.mjs';
 import { listFolders, accountsOf, UUID } from './folders.mjs';
 import { switchHistory, acctAt } from './rclinks.mjs';
 import { signedInNow } from './appstate.mjs';
@@ -45,6 +46,39 @@ const NEEDLE = 'replaceRemoteMcpServers';
 
 export const setsFile = (ctx) => accPath(ctx, 'connector-sets.json');
 export const waiversFile = (ctx) => accPath(ctx, 'connector-waivers.json');
+
+const SETS_LOCK_TTL_MS = 30_000;   // a read-modify-write of this file is milliseconds; a lock older than this is a dead writer's
+const SETS_LOCK_WAIT_MS = 2_000;   // never block a hook longer than this: past it the write goes ahead unlocked (as lock.mjs does when it cannot write a lock)
+
+/**
+ * Run fn (a read-modify-write of connector-sets.json) while holding accounts/connector-sets.lock: created exclusively (`wx`: the OS lets one
+ * creator win; lock.mjs's acquireLock reads, then writes, so two writers can both think they hold it), holding pid and time, taken over when its
+ * owner is gone or it is older than 30 s. Two writers (the hook, the waiter, a CLI command) no longer drop each other's change.
+ * A held lock is waited out for up to 2 s; after that fn runs unlocked rather than failing. Re-entrant within one process.
+ */
+let setsLockDepth = 0;
+export function withSetsLock(ctx, fn) {
+  if (setsLockDepth > 0) return fn();
+  const file = accPath(ctx, 'connector-sets.lock');
+  let held = false;
+  try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
+  for (let waited = 0; ; waited += 25) {
+    try { writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
+      if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked, a skipped write is worse than a missed lock
+    }
+    try {
+      const cur = JSON.parse(readFileSync(file, 'utf8'));
+      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > SETS_LOCK_TTL_MS) { try { unlinkSync(file); } catch { /* another writer took it over first */ } continue; }
+    } catch { try { if (Date.now() - statSync(file).mtimeMs > SETS_LOCK_TTL_MS) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
+    if (waited >= SETS_LOCK_WAIT_MS) break;
+    sleepSync(25);
+  }
+  setsLockDepth++;
+  try { return fn(); } finally {
+    setsLockDepth--;
+    if (held) { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } }
+  }
+}
 
 const lower = (s) => (typeof s === 'string' ? s.toLowerCase() : '');
 const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
@@ -174,7 +208,7 @@ export function readSets(ctx) {
       accounts[lower(a)] = {
         org: typeof e.org === 'string' ? e.org : null, capturedAt: e.capturedAt ?? null, eventAt: e.eventAt ?? null, sessionId: e.sessionId ?? null,
         serverCount: Number.isFinite(e.serverCount) ? e.serverCount : e.connectors.length, settled: !!e.settled, withheld: !!e.withheld,
-        intervalStart: e.intervalStart ?? null,
+        intervalStart: e.intervalStart ?? null, restore: normRestore(e.restore),
         connectors: e.connectors.filter(isObj).map((c) => ({ name: clean(c.name, 80), url: typeof c.url === 'string' ? displayUrl(c.url) : null, uuid: typeof c.uuid === 'string' ? c.uuid : null })),   // re-redacted on read: a set stored by an older version never prints a secret
       };
     }
@@ -185,11 +219,37 @@ export function readSets(ctx) {
   return { v: 1, cursor, accounts };
 }
 
-function writeSets(ctx, sets) {
+/**
+ * 0.5.22: the saved restore answers and wake counters of one account, `accounts.<acct>.restore` in the same file:
+ * { approvedAt (iso|null), standing (bool), orgName (string|null), providers: {<provider>: <email>}, items: {<connector key>: {name, wakes, lastWakeAt, setSig, switchAt}} }.
+ * Rebuilt field by field on every read and write, so nothing else a hand edit left in it is ever carried along. null when the account has none.
+ */
+export function normRestore(r) {
+  if (!isObj(r)) return null;
+  const providers = {};
+  if (isObj(r.providers)) for (const [k, v] of Object.entries(r.providers)) if (/^[a-z][a-z0-9-]{0,30}$/.test(k) && typeof v === 'string' && v.length <= 200) providers[k] = v;
+  const items = {};
+  if (isObj(r.items)) {
+    for (const [k, v] of Object.entries(r.items)) {
+      if (!isObj(v) || typeof k !== 'string' || !k || k.length > 400) continue;
+      items[k] = {
+        name: typeof v.name === 'string' ? clean(v.name, 80) : null, wakes: Number.isFinite(v.wakes) && v.wakes > 0 ? Math.floor(v.wakes) : 0,
+        lastWakeAt: typeof v.lastWakeAt === 'string' ? v.lastWakeAt : null, setSig: typeof v.setSig === 'string' ? v.setSig.slice(0, 40) : null,
+        switchAt: Number.isFinite(v.switchAt) ? v.switchAt : 0,
+      };
+    }
+  }
+  return {
+    approvedAt: typeof r.approvedAt === 'string' && Number.isFinite(Date.parse(r.approvedAt)) ? r.approvedAt : null, standing: r.standing === true,
+    orgName: typeof r.orgName === 'string' && r.orgName.trim() ? clean(r.orgName, 80) : null, providers, items,
+  };
+}
+
+export function writeSets(ctx, sets) {
   // Only name, url and uuid of a connector are ever stored: rebuilt field by field, never spread from a record.
   const accounts = {};
   for (const [a, e] of Object.entries(sets.accounts)) {
-    accounts[a] = { org: e.org ?? null, capturedAt: e.capturedAt, eventAt: e.eventAt, sessionId: e.sessionId, serverCount: e.serverCount, settled: !!e.settled, withheld: !!e.withheld, intervalStart: e.intervalStart ?? null,
+    accounts[a] = { org: e.org ?? null, capturedAt: e.capturedAt, eventAt: e.eventAt, sessionId: e.sessionId, serverCount: e.serverCount, settled: !!e.settled, withheld: !!e.withheld, intervalStart: e.intervalStart ?? null, ...(normRestore(e.restore) ? { restore: normRestore(e.restore) } : {}),
       connectors: e.connectors.map((c) => ({ name: c.name, url: c.url ?? null, uuid: c.uuid ?? null })) };
   }
   writeJsonAtomic(setsFile(ctx), { v: 1, cursor: sets.cursor ?? null, accounts });
@@ -333,7 +393,7 @@ export function applyEvents(ctx, sets, events, o = {}) {
       intervalStart: iso(best.intervalStart), connectors: best.connectors,
     };
     const same = cur && cur.eventAt === entry.eventAt && cur.sessionId === entry.sessionId && cur.settled === entry.settled && sigOf(cur.connectors) === sigOf(entry.connectors);
-    sets.accounts[acct] = same ? cur : entry;
+    sets.accounts[acct] = same ? cur : { ...entry, restore: cur?.restore ?? null };   // the saved restore answers outlive a new capture
     if (!same) changed.push(acct);
   }
   return changed;
@@ -353,6 +413,10 @@ function coverStart(history, t) {
  * @returns {{ran, reason?, mode?, events?, changed?:string[], parsedLines?, unparsed?, skipped?, formatChanged?:boolean}}
  */
 export function captureFromLog(ctx, o = {}) {
+  return withSetsLock(ctx, () => captureFromLogUnlocked(ctx, o));
+}
+
+function captureFromLogUnlocked(ctx, o = {}) {
   try {
     const dir = o.logDir !== undefined ? o.logDir : appLogDir(ctx);
     if (!dir) return { ran: false, reason: 'no-log-dir' };
@@ -649,12 +713,26 @@ export function formatStale(r) {
 const URL_HIDDEN_HOW = "its URL is not shown because it holds a secret; the user gets it from the loaded account (claude.ai Settings > Connectors, that connector's entry) or from the service's own setup page";
 
 /**
+ * The org that belongs to an account, from the app's own skills-plugin folder (`local-agent-mode-sessions/skills-plugin/<org>/<account>`, folder
+ * names only, no file is opened). The app creates it for the org an account is a member of, while session-sync copies of records can sit in
+ * several orgs of one account. Exactly one org holding the account's folder gives the org, otherwise null.
+ */
+export function ownOrgOf(ctx, acct) {
+  try {
+    const root = join(ctx.userData ?? '', 'local-agent-mode-sessions', 'skills-plugin');
+    const orgs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && UUID.test(d.name) && existsSync(join(root, d.name, acct)));
+    return orgs.length === 1 ? orgs[0].name : null;
+  } catch { return null; }
+}
+
+/**
  * What it takes to add each connector the target lacks, from data only: the name and URL of the connector (the loaded account has it), the
  * target's configured email and org (its last capture), and whether the app's browser pane is registered as signed in to that email. No
  * directory-or-custom guess is made: both routes are stated and the person (or the browser worker) picks the one the page offers.
  * @returns {{target, email, org, items:[{name, url, byName, byUrl}], possible, browser, reason}}
  */
-export function restoreInfo({ target, email, org, missing, shareState }) {
+export function restoreInfo({ target, email, org, missing, shareState, ctx }) {
+  if (!org && ctx) org = ownOrgOf(ctx, target);   // 0.5.22: the capture can be ambiguous (copied records sit in several orgs); the app's own per-account folder is not
   const pane = shareState?.browsers?.pane;
   const paneEmail = typeof pane?.email === 'string' ? pane.email.trim().toLowerCase() : null;
   const sameEmail = !!(email && paneEmail && paneEmail === String(email).trim().toLowerCase());
@@ -672,7 +750,7 @@ export function restoreInfo({ target, email, org, missing, shareState }) {
       const hidden = isRedactedUrl(c.url);
       const url = c.url && !hidden ? c.url : null;
       return {
-        name: c.name, url, urlHidden: hidden, byName: `claude.ai Settings > Connectors: search the directory for "${c.name}" and Connect`,
+        name: c.name, url, urlHidden: hidden, byName: `claude.ai Settings > Connectors: search the directory for "${c.name}" (Settings > Connectors opens the Plugins page) and press Add`,
         byUrl: url ? `or Add custom connector with name "${c.name}" and URL ${url}` : null, ...(hidden ? { getUrl: URL_HIDDEN_HOW } : {}),
       };
     }),
@@ -728,7 +806,7 @@ export function restorePlan(ctx, o = {}) {
   const now = o.now ?? ctx.now();
   const active = lower(o.active ?? signedInNow(ctx) ?? '') || null;
   const target = lower(o.target ?? active ?? '') || null;
-  const base = { target: id8(target), active: id8(active), email: o.email ?? null, org: null, known: false, reason: null, possible: false, browser: null, parity: null, sources: [], warnings: [], items: [], steps: [], hardStops: RESTORE_HARD_STOPS };
+  const base = { target: id8(target), active: id8(active), email: o.email ?? null, org: null, known: false, reason: null, possible: false, browser: null, parity: null, saved: null, sources: [], warnings: [], items: [], steps: [], hardStops: RESTORE_HARD_STOPS };
   if (!target) return { ...base, reason: 'no signed-in account is known; name the account with --to <acct>' };
   const folders = ctx.store ? listFolders(ctx.store) : [];
   const need = [...new Set(accountsOf(folders).map(lower))];
@@ -736,12 +814,13 @@ export function restorePlan(ctx, o = {}) {
   const mine = sets.accounts[target];
   if (!mine) return { ...base, reason: `no captured connector set for account ${id8(target)} (it is only visible while that account is signed in)` };
   const others = Object.entries(sets.accounts).filter(([a]) => a !== target);
-  if (!others.length) return { ...base, org: id8(mine.org), reason: 'no other account has a captured connector set to level with' };
+  const saved = savedView(mine.restore);
+  if (!others.length) return { ...base, org: id8(mine.org ?? ownOrgOf(ctx, target)), saved, reason: 'no other account has a captured connector set to level with' };
   const waivers = readWaivers(ctx);
   const miss = new Map();
   for (const [, e] of others) for (const c of diffSets(e, mine, waivers, target).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), { name: c.name, url: c.url ?? null });
   const missing = [...miss.values()];
-  const info = restoreInfo({ target, email: o.email ?? null, org: mine.org, missing, shareState: o.shareState });
+  const info = restoreInfo({ target, email: o.email ?? null, org: mine.org, missing, shareState: o.shareState, ctx });
   const warnings = [];
   if (!mine.settled) warnings.push(`account ${id8(target)}'s set was captured soon after a sign-in and may be short; some items may already be there`);
   if (others.some(([, e]) => !e.settled)) warnings.push('another account\'s set is not settled; the list may be too long');
@@ -754,16 +833,22 @@ export function restorePlan(ctx, o = {}) {
     steps.push(info.org ? `Pick org ${info.org} in the org switcher (it shows names, not ids: with one org listed use it; with more than one, ask the user which; never guess).` : "Pick the account's own org in the org switcher (with more than one org listed, ask the user which; never guess).");
     steps.push('Open Settings > Connectors.');
     for (const it of info.items) {
-      const custom = it.url ? `; if it is not listed, Add custom connector with name "${it.name}" and URL ${it.url}, then Connect`
+      const custom = it.url ? `; if it is not listed, open the Add dropdown, Add custom connector, enter name "${it.name}" and URL ${it.url}, Continue, then Add`
         : it.urlHidden ? `; if it is not listed, do not add a custom connector: hand "${it.name}" to the user (${URL_HIDDEN_HOW})` : '';
-      steps.push(`Add ${it.name}: Browse connectors, search "${it.name}", Connect and allow access for ${who}${custom}.`);
+      steps.push(`Add ${it.name}: search the directory for "${it.name}", press Add and allow access for ${who}${custom}.`);
     }
     steps.push('Back here: run `accounts connectors --restore-plan` (or `accounts ready`) again; the list is empty once the app has refreshed a session on this account.');
   }
   return {
     ...base, email: info.email, org: info.org, known: true, reason: info.reason, possible: info.possible, browser: info.browser,
-    parity: !missing.length, sources: others.map(([a]) => id8(a)), warnings, items: info.items, steps, hardStops: RESTORE_HARD_STOPS,
+    parity: !missing.length, saved, sources: others.map(([a]) => id8(a)), warnings, items: info.items, steps, hardStops: RESTORE_HARD_STOPS,
   };
+}
+
+/** The saved answers of a stored restore block as shown to a reader: no counters. null when nothing is saved. */
+export function savedView(r) {
+  if (!r || (!r.approvedAt && !r.standing && !r.orgName && !Object.keys(r.providers ?? {}).length)) return null;
+  return { approvedAt: r.approvedAt ?? null, standing: !!r.standing, orgName: r.orgName ?? null, providers: { ...(r.providers ?? {}) } };
 }
 
 export function formatRestorePlan(p) {
@@ -773,6 +858,7 @@ export function formatRestorePlan(p) {
   out.push(`account ${p.target}: ${p.items.length} connector(s) to add to match ${p.sources.join(', ')}${p.email ? ` (${p.email}${p.org ? `, org ${p.org}` : ''})` : ''}`);
   out.push(`browser: ${p.browser ?? 'none'} (${p.reason})`);
   for (const w of p.warnings) out.push(`WARN ${w}`);
+  if (p.saved) out.push(`saved answers: ${p.saved.standing ? 'standing approval' : `approved ${p.saved.approvedAt ?? 'never'}`}${p.saved.orgName ? `, org ${p.saved.orgName}` : ''}${Object.entries(p.saved.providers).map(([k, v]) => `, ${k} ${v}`).join('')}`);
   p.steps.forEach((s, i) => out.push(`${i + 1}. ${s}`));
   out.push('Stop and hand over at:');
   for (const h of p.hardStops) out.push(`  - ${h}`);

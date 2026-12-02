@@ -29,7 +29,8 @@ const PRELOAD = join(HERE, 'launch-env.mjs');
 
 /** Variables a CIM child needs, because it starts with the machine environment, not ours. */
 const FORWARD_ALWAYS = /^(SESSION_SYNC_|CLAUDE_SESSION_SYNC_|CLAUDE_PLUGIN_OPTION_)/;
-const FORWARD_NAMES = ['RCLONE_CONFIG', 'RCLONE_PATH'];
+// LOCALAPPDATA: a CIM child has no such variable, and a PowerShell it starts then drops its ModuleAnalysisCache into a relative `Microsoft/Windows/PowerShell` folder under the cwd (0.5.22).
+const FORWARD_NAMES = ['RCLONE_CONFIG', 'RCLONE_PATH', 'LOCALAPPDATA'];
 /** Only when the app-state seam is set (a sandbox): the redirected home and app-data roots. */
 const SANDBOX_NAMES = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME'];
 
