@@ -428,6 +428,11 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   if (src.withheld) warn('connectors-source-withheld', `the loaded account ${id8(loaded)}'s connector set is shorter than the app's own count (the app withheld some entries), so connectors may be missing that are not listed here`);
   if (srcStale) warn('connectors-source-stale-capture', `the loaded account ${id8(loaded)}'s connector set is ${ageDays(src, now)} days old, so it may lack connectors added since`);
   if (d.waived.length) warn('connectors-waived', `${d.waived.length} connector(s) waived for account ${id8(target)}: ${d.waived.map((w) => w.name).join(', ')}`);
+  // 0.5.23: the loaded account's own gap (what the target has and it lacks): the wake reminds once per switch, this keeps it visible. WARN only, never a NO-GO.
+  if (src.settled && !src.withheld) {
+    const own = diffSets(tgt, src, deps.waivers(ctx), loaded).missing;
+    if (own.length) warn('connectors-active-missing', `the loaded account ${id8(loaded)} lacks ${own.length} connector(s) its other account has: ${own.map((c) => cname(shown(c))).join(', ')}. Run the session-sync restore-connectors skill (plan: accounts connectors --restore-plan) to add them; the session-sync reminder comes once per switch.`);
+  }
   const missing = shownMissing.map((c) => ({ ...c, waived: false, add: addWhere }));
   let restore = null;
   if (missing.length && tgtSolid) {   // a restore plan only for a confirmed gap: it would send the person to add what is already there

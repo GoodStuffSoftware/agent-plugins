@@ -5,14 +5,15 @@
  * app's browser pane; this module makes the plugin ask for that by itself, the way the artifact share does (artifacts.mjs `wake`):
  *
  *   restoreWake  (UserPromptSubmit, `artifact-hook.mjs restore`)  when the app's account has a restore plan this session can act on, ONE interactive
- *                                                                 session per account per 30 minutes gets a one-time instruction to run the skill.
+ *                                                                 session per account per switch (once) gets an instruction to run the skill.
  *   saved answers (`accounts connector-approve`)                  `accounts.<acct>.restore` in accounts/connector-sets.json: approvedAt, standing,
  *                                                                 orgName, providers, and the per-item wake counters. state.json and
  *                                                                 switch-history.json are only read (switch-history.json) or not touched.
  *
- * Per item wake budget (the artifacts rule): each instruction counts against every item it names; the next wake for an item waits 30 min, 1 h, 2 h;
- * after MAX_WAKES (4) the item is parked and waits for the user. An item revives (counters reset) when the account's captured set changes or a
- * newer switch to the account is recorded.
+ * 0.5.23: ONE wake per account per switch (the work left is a sign-in only the user can do, so a repeat only costs a turn). Each wake stamps the items it
+ * names with wakes 1 and the switch time; the account is done for that switch while any item is stamped at that switch or later. Only a newer switch
+ * to the account (switch-history.json) makes it eligible again; a change of the captured set does not. 0.5.22 state (wakes 1..4) reads the same way.
+ * `accounts ready` / `status` keep a WARN naming what is missing.
  *
  * Cheap on purpose: with every account level (the common case) a prompt costs one read of connector-sets.json and one of connector-waivers.json.
  * Names are printed, never URLs or ids; no token, header or credential is read.
@@ -25,7 +26,7 @@ import { accPath } from './state.mjs';
 import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { switchHistory } from './rclinks.mjs';
 import { dueKey, writeRestoreQuiet } from './restore-due.mjs';
-import { CLAIM_MS, QUEUE_DIR, MAX_WAKES, isParked, inBackoff, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
+import { CLAIM_MS, QUEUE_DIR, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
 
 /** A session the app does not list as interactive is not asked again for this long (the artifacts rule). */
 const NOINT_MS = 5 * 60 * 1000;
@@ -142,11 +143,13 @@ function latestSwitchTo(ctx, acct) {
 
 const sigOfSet = (set) => h16((set?.connectors ?? []).map(connectorKey).sort().join('\n')).slice(0, 12);
 
-/** The counters an item counts with now: reset when the account's set changed or a newer switch to it was recorded. */
-function effective(state, setSig, switchAt) {
-  if (!state) return { wakes: 0, lastWakeAt: null };
-  if (state.setSig !== setSig || switchAt > (state.switchAt || 0)) return { wakes: 0, lastWakeAt: null };
-  return { wakes: state.wakes, lastWakeAt: state.lastWakeAt };
+/**
+ * 0.5.23: the account was already woken for the current switch when any saved item has a wake (wakes >= 1) stamped at this switch or a later one.
+ * A change in the captured set never counts (0.5.22 state with wakes 1..4 reads as done); only a newer switch to the account makes it eligible again.
+ * With no switch recorded (switchAt 0) one wake is all there is until a switch is recorded.
+ */
+function wokenForSwitch(saved, switchAt) {
+  return Object.values(saved?.items ?? {}).some((v) => (v?.wakes || 0) >= 1 && (v.switchAt || 0) >= switchAt);
 }
 
 /** What `acct` lacks that another account has (waived left out): the union over the other accounts, [{name, url, key}]. */
@@ -201,19 +204,10 @@ async function restoreDecide(o) {
   const switchAt = latestSwitchTo(ctx, active);
   const setSig = sigOfSet(mine);
   const saved = mine.restore ?? null;
-  const budget = (m) => ({ ...effective(saved?.items?.[m.key], setSig, switchAt) });
-  const due = missing.filter((m) => { const b = budget(m); return !isParked(b) && !inBackoff(b, now); });
+  // one wake per account per switch: a file change (a newer switch-history.json, a new stamp) is the only thing that can end 'parked'
+  if (wokenForSwitch(saved, switchAt)) return { act: false, reason: 'parked' };
+  const due = missing;
   const claim = claimPath(ctx, active);
-  if (!due.length) {
-    if (missing.every((m) => isParked(budget(m)))) return { act: false, reason: 'parked' };
-    // when the first backed-off connector is due again (the earliest end of a backoff; parked ones never end it)
-    let until = Infinity;
-    for (const m of missing) {
-      const b = budget(m);
-      if (!isParked(b) && b.wakes > 0) { const t = Date.parse(b.lastWakeAt ?? ''); if (Number.isFinite(t)) until = Math.min(until, t + CLAIM_MS * 2 ** (b.wakes - 1)); }
-    }
-    return { act: false, reason: 'backoff', until: Number.isFinite(until) ? until : undefined };
-  }
   try { if (now - statSync(claim).mtimeMs < CLAIM_MS) return { act: false, reason: 'claimed' }; } catch { /* not taken yet */ }
 
   const emails = o.cfg?.artifactShare?.emails ?? {};
@@ -241,7 +235,7 @@ async function restoreDecide(o) {
   try { mkdirSync(accPath(ctx), { recursive: true }); } catch { /* the claim create reports it */ }
   if (!takeClaim(claim, now)) return { act: false, reason: 'claimed' };
   stampWakes(ctx, active, due, missing, { now, setSig, switchAt });
-  return { act: true, reason: 'claimed-now', due, text: restoreInstruction({ due, active, email, saved, switchAt, missing, budgetOf: budget }) };
+  return { act: true, reason: 'claimed-now', due, text: restoreInstruction({ due, active, email, saved, switchAt, missing }) };
 }
 
 /** Count one instruction against each due item (re-reads the file; best effort: a failed write never breaks the prompt, the claim still rate-limits). */
@@ -254,13 +248,9 @@ function stampUnlocked(ctx, active, due, missing, { now, setSig, switchAt }) {
     const e = sets.accounts[active];
     if (!e) return;
     const cur = e.restore ?? { approvedAt: null, standing: false, orgName: null, providers: {}, items: {} };
-    const keep = new Set(missing.map((m) => m.key));
-    const items = {};
-    for (const [k, v] of Object.entries(cur.items)) if (keep.has(k)) items[k] = v;
-    for (const d of due) {
-      const b = effective(items[d.key], setSig, switchAt);
-      items[d.key] = { name: d.name, wakes: b.wakes + 1, lastWakeAt: new Date(now).toISOString(), setSig, switchAt };
-    }
+    // existing items stay (a set change must not erase the proof of this switch's wake); the woken ones are stamped for this switch
+    const items = { ...cur.items };
+    for (const d of due) items[d.key] = { name: d.name, wakes: 1, lastWakeAt: new Date(now).toISOString(), setSig, switchAt };
     sets.accounts[active] = { ...e, restore: normRestore({ ...cur, items }) };
     writeSets(ctx, sets);
   }
@@ -271,16 +261,15 @@ function stampUnlocked(ctx, active, due, missing, { now, setSig, switchAt }) {
  * otherwise it asks once, then saves the answers with `connector-approve`. A provider account is never assumed: a configured email may be
  * offered in the question as a suggestion only.
  */
-export function restoreInstruction({ due, active, email, saved, switchAt, missing, budgetOf }) {
+export function restoreInstruction({ due, active, email, saved, switchAt, missing }) {
   const n = due.length;
   const names = due.slice(0, 8).map((d) => d.name || '(unnamed)').join(', ') + (n > 8 ? `, and ${n - 8} more` : '');
-  const lastReminder = due.some((d) => (budgetOf(d).wakes || 0) + 1 >= MAX_WAKES);
   const approvedNow = !!saved && (saved.standing || (saved.approvedAt && Date.parse(saved.approvedAt) >= switchAt));
   const answers = [];
   if (saved?.orgName) answers.push(`org name "${saved.orgName}"`);
   for (const [k, v] of Object.entries(saved?.providers ?? {})) answers.push(`${k} account ${v}`);
   const lines = [
-    `session-sync: account ${active.slice(0, 8)}${email ? ` (${email})` : ''} is missing ${n} connector${n === 1 ? '' : 's'} that your other account has: ${names}${lastReminder ? ' (last reminder)' : ''}.`,
+    `session-sync: account ${active.slice(0, 8)}${email ? ` (${email})` : ''} is missing ${n} connector${n === 1 ? '' : 's'} that your other account has: ${names}. This is the only reminder for this switch; \`accounts ready\` keeps listing what is missing.`,
     'Run the session-sync restore-connectors skill (skills/restore-connectors): read the plan with `accounts connectors --restore-plan --json`, then hand the work to ONE background browser subagent for the app\'s browser pane. Do not open any browser window yourself, and never launch Chrome.',
   ];
   if (saved?.standing) lines.push(`A standing approval is saved: do NOT ask the user; run step 3 of the skill now with the saved answers (${answers.length ? answers.join('; ') : 'no org name or provider account saved: stop at every provider consent screen, and with more than one org listed stop at the org switcher'}).`);
@@ -289,8 +278,6 @@ export function restoreInstruction({ due, active, email, saved, switchAt, missin
     const suggest = email ? ` A suggestion only, never to be applied without the user's yes: ${email} is the configured email of this account.` : '';
     lines.push(`No approval is saved for this switch: ask the user ONCE (skill step 2), including the org name if the account has more than one org and the provider account to allow at a consent screen.${suggest} Then save the answers: \`accounts connector-approve\` (add --standing when the user says always; --org-name <name>; --provider google=<email>).`);
   }
-  const rest = missing.length - n;
-  if (rest > 0) lines.push(`${rest} more connector${rest === 1 ? ' is' : 's are'} waiting on their own reminder budget.`);
   lines.push('If the user is busy, mention it in one line and carry on with their request first. A hard stop in the skill (password, code, consent screen) is handed to the user, never worked around. To stop these reminders for good: `accounts connector-waive <name>`.');
   return lines.join('\n');
 }
