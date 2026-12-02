@@ -16,6 +16,11 @@
 
 ### Fixed
 
+* **session-sync:** local entries on a machine where `claude` is an npm shim (`claude.cmd`): the absolute path is resolved when a `local-entry` command runs and recorded (`claudePath` in `accounts/local-entries.json`) for the waiter, which has no PATH; a `.cmd` is run through `cmd.exe /d /s /c` with a strict argument check (unsafe characters are refused). `SESSION_SYNC_CLAUDE` still overrides. Entry names must start with a letter or digit.
+* **session-sync:** the 30-minute retry gate of local entries now covers failed, conflicting and timed-out attempts (it was defeated for any entry that was never recorded), and `claude mcp list` runs asynchronously with a timeout so the waiter's tick never blocks. `accounts ready` and `accounts status` read the waiter's last recorded result with its time (`--live` runs it now); a missing or stale result is a WARN, never a NO-GO. The local-entries check no longer depends on `connectorParity.enabled`.
+* **session-sync:** `~/.claude/settings.json` is re-read just before the rename (redone once on the new content, else given up and retried at the next check); the `.bak` is written only once, so it holds the original.
+* **session-sync:** the connector restore wake no longer loads its modules on a prompt with nothing to do: a small marker (`accounts/restore-due.json`, the stat signature of `connector-sets.json`, `connector-waivers.json`, `switch-history.json` plus the end of a backoff) lets the hook exit before any import for level, parked and backoff accounts. Errors still exit 0 with no output.
+* **session-sync:** read-modify-writes of `connector-sets.json` (wake counters, `connector-approve`, log capture) take a short exclusive lock (`accounts/connector-sets.lock`, stale after 30 s), so two writers no longer drop each other's change.
 * **session-sync:** the restore plan said "no org known" for an account whose captured set sat in several orgs (copied records). The org now falls back to the app's own `skills-plugin/<org>/<account>` folder.
 
 ## 0.5.21 - 2026-12-01
