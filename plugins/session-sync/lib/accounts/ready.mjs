@@ -375,9 +375,9 @@ export async function runReady(ctx, o = {}) {
 
   // 7 (0.5.22): the plugin-managed local connector entries; WARN only, never a NO-GO (a dry run: nothing is written, nothing is added)
   let localEntries = null;
-  if (enabled) {
+  {   // not gated on connectorParity.enabled: the waiter applies local entries whatever that says
     try {
-      const le = deps.localEntries(ctx, { signedIn: loaded, now });
+      const le = await deps.localEntries(ctx, { signedIn: loaded, now, live: !!o.live });
       if (le) { for (const w of le.warnings) warn(w.code, w.text); localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines }; }
     } catch (e) { warn('local-entry-unknown', `local connectors not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
   }

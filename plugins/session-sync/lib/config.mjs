@@ -73,7 +73,7 @@ export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls:
 
 /** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
 export function localEntryProblem(name, url) {
-  if (typeof name !== 'string' || !/^[a-z0-9-]+$/.test(name)) return 'the name must be lowercase letters, digits and hyphens';
+  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(name)) return 'the name must be lowercase letters, digits and hyphens, not starting with a hyphen';
   if (name === 'agent-bus' || name.startsWith('plugin')) return `the name "${name}" is reserved (agent-bus and plugin* belong to the app and plugins)`;
   let u; try { u = new URL(String(url)); } catch { return 'the URL is not valid'; }
   if (u.protocol !== 'https:') return 'the URL must be https';
