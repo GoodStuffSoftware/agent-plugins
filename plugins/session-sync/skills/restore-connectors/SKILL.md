@@ -22,6 +22,8 @@ Every command uses this prefix (`--json` prints an object):
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts <command>
 ```
 
+**One reminder per switch (0.5.23).** The session-sync wake notice that sends you here comes once per account per switch: a repeat would cost a turn on an account near its usage limit for work only the user can finish (the sign-ins). It does not come back after 30 minutes, 1 hour or 2 hours, and a change in the account's connector set does not bring it back; only a newer switch to the account does. `accounts ready` and `accounts status` keep a WARN listing what is still missing, so if the user is busy, say it in one line and let them run this skill later by hand.
+
 ## 1. Read the restore plan (main session)
 
 ```bash

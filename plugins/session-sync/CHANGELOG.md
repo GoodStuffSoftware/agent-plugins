@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.23 - 2026-12-02
+
+### Changed
+
+* **session-sync:** the connector restore reminder fires once per account per switch. 0.5.22 copied the artifact ladder (up to 4 wakes, 30 min, 1 h, 2 h, counters reset when the captured set changed), and on 2026-12-02 it woke three sessions for one switch although the work left is a sign-in only you can do. Now one wake stamps the items it names and the account is done for that switch; only a newer switch to the account (`switch-history.json`, read only) makes it eligible again, and a change in the captured connector set does not. With no switch recorded it wakes at most once. State written by 0.5.22 (`wakes` 1 to 4 for the current switch) counts as done, so installing 0.5.23 stops further wakes for the current switch. The 30-minute claim file and the interactive-only rule stay; the artifact reminder ladder is unchanged.
+* **session-sync:** the reminder text says it is the only one for this switch and that `accounts ready` keeps listing what is missing. `accounts ready` now carries a WARN (never a NO-GO) when the loaded account lacks connectors its other account has, and `accounts status` marks its "Connectors missing" hint as a WARN with the restore command.
+
 ## 0.5.22 - 2026-12-01
 
 ### Added

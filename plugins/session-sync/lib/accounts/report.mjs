@@ -262,7 +262,8 @@ export function formatStatus(st, { all = false } = {}) {
     const tag = st.lists.views.length > 1 ? ` for ${v.account}` : '';
     const cl = all ? v.connectorsMissing : v.connectorsMissing.slice(0, 10);
     out.push(`Connectors missing${tag}: ${v.connectorsMissing.length}${cl.length ? ` - ${cl.map((c) => (c.url ? `${c.name} (${c.url})` : c.name)).join('; ')}` : ''}${v.connectorsMissing.length > cl.length ? `; and ${v.connectorsMissing.length - cl.length} more` : ''}${v.connectorsSource === 'estimate' ? ' (estimate from session records)' : ''}.`);
-    if (v.connectorsMissing.length) out.push('Add each at claude.ai Settings, Connectors.');
+    if (v.connectorsMissing.length && v.connectorsSource !== 'estimate') out.push(`WARN Connectors missing${tag}: add each at claude.ai Settings, Connectors, or run the session-sync restore-connectors skill while that account is signed in (plan: accounts connectors --restore-plan). The session reminder comes once per switch; this line stays until they are added.`);
+    else if (v.connectorsMissing.length) out.push('Add each at claude.ai Settings, Connectors.');
     const al = all ? v.artifactsFromOthers : v.artifactsFromOthers.slice(0, 20);
     out.push(`Artifacts from other accounts${tag}: ${v.artifactsFromOthers.length}${al.length ? ` (${all ? 'all' : `newest ${al.length}`})` : ''}.`);
     for (const a of al) out.push(`  ${a.title ?? '(untitled)'} ${a.url}`);

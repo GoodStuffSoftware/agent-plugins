@@ -1,5 +1,5 @@
 /**
- * connrestore.mjs (0.5.22 leg A): the connector restore wake (restoreWake, `artifact-hook.mjs restore`), its due rule and wake budget, the saved
+ * connrestore.mjs (0.5.22 leg A): the connector restore wake (restoreWake, `artifact-hook.mjs restore`), its once-per-switch rule, the saved
  * answers (`accounts connector-approve`) and their place in `--restore-plan --json`. Fixture roots only; the live store and ~/.claude are never touched.
  */
 
@@ -98,55 +98,84 @@ test('claim exclusivity: one session per account per 30 minutes; the claim is re
   const w = await world();
   const res = await Promise.all([1, 2, 3, 4].map((i) => w.wake({ sessionKey: `s${i}` })));
   assert.equal(res.filter((x) => x.act).length, 1, JSON.stringify(res.map((x) => x.reason)));
-  assert.ok(res.every((x) => x.act || x.reason === 'claimed' || x.reason === 'backoff'));
+  assert.ok(res.every((x) => x.act || x.reason === 'claimed' || x.reason === 'parked'));
   assert.equal((await w.wake({ now: w.now + 29 * MIN })).act, false);
-  // after 30 minutes the claim is expired but the item is still in its first backoff window (30 min): due again at exactly the window end
-  const later = await w.wake({ now: w.now + 31 * MIN });
-  assert.equal(later.act, true, later.reason);
-  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 2);
 });
 
-test('backoff 30 min, 1 h, 2 h; parked after 4 wakes', async () => {
+const switchTo = (w, acct, at) => writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(at).toISOString(), acct: A }, { at: new Date(at + MIN).toISOString(), acct }]));
+
+test('0.5.23: one wake per switch; none after 30 min, 1 h, 2 h or a day, even with the 30 minute claim expired', async () => {
   const w = world();
-  let t = w.now;
-  const gaps = [30, 60, 120];
-  assert.equal((await w.wake({ now: t })).act, true);                                   // wake 1
-  for (const g of gaps) {
-    assert.equal((await w.wake({ now: t + g * MIN - 1000 })).act, false, `still waiting before ${g} min`);
-    t += g * MIN + 1000;
-    const d = await w.wake({ now: t });
-    assert.equal(d.act, true, `wake after ${g} min: ${d.reason}`);
+  switchTo(w, B, w.now - 10 * MIN);
+  assert.equal((await w.wake()).act, true);
+  for (const m of [1, 29, 31, 61, 121, 24 * 60]) {
+    const d = await w.wake({ now: w.now + m * MIN + 1000 });
+    assert.equal(d.act, false, `no wake after ${m} min`);
+    assert.equal(d.reason, 'parked');
   }
-  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 4);
-  const parked = await w.wake({ now: t + 24 * 60 * MIN });
-  assert.equal(parked.act, false);
-  assert.equal(parked.reason, 'parked');
-  assert.match((await world().wake()).text, /Gmail/);
+  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1);
+  assert.match((await world().wake()).text, /only reminder for this switch/);
 });
 
-test('revive: a changed account set or a newer switch to the account gives the budget back; a stale item is dropped', async () => {
+test('0.5.23: a switch not yet recorded (history ends on the other account) gives no wake and no stamp; once recorded, one wake', async () => {
   const w = world();
-  let t = w.now;
-  const exhaust = async () => { for (const g of [0, 30, 60, 120]) { t += g * MIN + 1000; assert.equal((await w.wake({ now: t })).act, true); } t += 600 * MIN; assert.equal((await w.wake({ now: t })).reason, 'parked'); };
-  await exhaust();
-  // the account's set changes (another connector arrives, Gmail still missing)
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(w.now - 60 * MIN).toISOString(), acct: B }, { at: new Date(w.now - 30 * MIN).toISOString(), acct: A }]));
+  const d = await w.wake();
+  assert.equal(d.act, false);
+  assert.equal(d.reason, 'switch-unrecorded');
+  assert.equal(Object.keys(w.sets().accounts[B].restore?.items ?? {}).length, 0, 'nothing stamped');
+  switchTo(w, B, w.now - 5 * MIN);
+  assert.equal((await w.wake()).act, true);
+  assert.equal((await w.wake({ now: w.now + 40 * MIN })).act, false);
+});
+
+test('0.5.23: no switch recorded still wakes at most once', async () => {
+  const w = world();
+  assert.equal((await w.wake()).act, true);
+  assert.equal((await w.wake({ now: w.now + 3 * 60 * MIN })).act, false);
+  assert.equal((await w.wake({ now: w.now + 48 * 60 * MIN })).act, false);
+});
+
+test('0.5.23: a changed captured set does not wake again; a newer switch to the account does, once', async () => {
+  const w = world();
+  switchTo(w, B, w.now - 10 * MIN);
+  assert.equal((await w.wake()).act, true);
+  let t = w.now + 3 * 60 * MIN;
+  // another connector arrives on B (Gmail still missing), the saved wake state is kept
   const s = JSON.parse(readFileSync(join(w.r.acc, 'connector-sets.json'), 'utf8'));
   s.accounts[B].connectors.push({ name: 'Extra', url: 'https://extra.example.test/mcp', uuid: uuid('f', 9) });
   writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ ...s, accounts: { ...s.accounts, [B]: { ...s.accounts[B], restore: w.sets().accounts[B].restore } } }));
-  t += 1000;
-  const r1 = await w.wake({ now: t });
-  assert.equal(r1.act, true, r1.reason);
-  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1, 'the counter restarted');
-  // exhaust again, then a newer switch to B revives it
-  for (const g of [30, 60, 120]) { t += g * MIN + 1000; assert.equal((await w.wake({ now: t })).act, true); }
-  t += 600 * MIN;
-  assert.equal((await w.wake({ now: t })).reason, 'parked');
-  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(t - 5 * MIN).toISOString(), acct: A }, { at: new Date(t - MIN).toISOString(), acct: B }]));
+  assert.equal((await w.wake({ now: t })).act, false, 'set change: no wake');
+  // a set where the woken connector is gone and a different one is missing: still the same switch, still no wake
+  const s2 = JSON.parse(readFileSync(join(w.r.acc, 'connector-sets.json'), 'utf8'));
+  s2.accounts[B].connectors = [{ ...C1, uuid: uuid('f', 1) }];
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify(s2));
+  assert.equal((await w.wake({ now: t })).act, false, 'a different missing connector in the same switch: no wake');
+  // a newer switch to B
+  switchTo(w, B, t - 5 * MIN);
   const r2 = await w.wake({ now: t });
   assert.equal(r2.act, true, r2.reason);
-  assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1);
+  assert.equal((await w.wake({ now: t + 5 * 60 * MIN })).act, false, 'and once only');
   // switch-history.json was only read
   assert.equal(JSON.parse(readFileSync(join(w.r.acc, 'switch-history.json'), 'utf8')).length, 2);
+});
+
+test('0.5.23: 0.5.22 state (wakes 3 for the current switch) counts as done; a stale one from an older switch does not', async () => {
+  const w = world();
+  switchTo(w, B, w.now - 10 * MIN);
+  const at = w.now - 10 * MIN + MIN;
+  const old = (switchAt, setSig) => {
+    const s = w.sets();
+    const key = 'gmail|0.5.22';   // the key of an item is not read by the decision; only its counters and switch time are
+    s.accounts[B].restore = { approvedAt: null, standing: false, orgName: null, providers: {}, items: { [key]: { name: 'Gmail', wakes: 3, lastWakeAt: new Date(w.now - 90 * MIN).toISOString(), setSig, switchAt } } };
+    writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify(s));
+  };
+  old(at, 'oldsigoldsig');   // a different signature than now: the set changed since, still done
+  const d = await w.wake({ now: w.now + 3 * 60 * MIN });
+  assert.equal(d.act, false);
+  assert.equal(d.reason, 'parked');
+  old(at - 60 * MIN, 'oldsigoldsig');
+  assert.equal((await w.wake({ now: w.now + 3 * 60 * MIN })).act, true, 'wakes counted at an older switch do not count');
 });
 
 test('saved answers shape the text: a standing approval skips the question and carries the org name and provider account; a per-switch approval older than the switch asks again', async () => {
@@ -301,21 +330,20 @@ test('org falls back to the app skills-plugin folder when the captured set has n
 
 /* ------------------------------------------------------------------ 0.5.22 fix round: hook cost (marker) and the sets lock */
 
-test('marker: level, parked and backoff decisions leave accounts/restore-due.json; any change to a watched file or the clock past until ends the quiet', async () => {
+test('marker: level and parked decisions leave accounts/restore-due.json; any change to a watched file or the clock past until ends the quiet', async () => {
   const w = world();
   const acc = w.r.acc;
   const marker = () => JSON.parse(readFileSync(join(acc, 'restore-due.json'), 'utf8'));
   // a due decision writes no marker
   assert.equal((await w.wake()).act, true);
   assert.ok(!existsSync(join(acc, 'restore-due.json')), 'an act leaves no marker');
-  // the first backoff window: the marker holds its end
-  assert.equal((await w.wake({ now: w.now + 5 * MIN })).reason, 'backoff');
+  // woken for this switch: parked, the marker has no end
+  assert.equal((await w.wake({ now: w.now + 5 * MIN })).reason, 'parked');
   const m = marker();
   assert.equal(m.v, 1);
-  assert.equal(typeof m.until, 'number');
-  assert.ok(m.until > w.now && m.until <= w.now + 31 * MIN, 'until is the end of the first backoff window');
+  assert.equal(m.until, null);
   assert.equal(restoreQuiet(acc, w.now + 5 * MIN), true);
-  assert.equal(restoreQuiet(acc, m.until + 1), false, 'the clock past until ends the quiet');
+  assert.equal(restoreQuiet(acc, w.now + 99 * 60 * MIN), true);
   // a rewrite of the sets file changes the signature
   writeFileSync(join(acc, 'connector-sets.json'), `${readFileSync(join(acc, 'connector-sets.json'), 'utf8')} `);
   assert.equal(restoreQuiet(acc, w.now + 5 * MIN), false);
@@ -328,7 +356,7 @@ test('marker: level, parked and backoff decisions leave accounts/restore-due.jso
   // parked: until null
   const p = world();
   let t = p.now;
-  for (const g of [0, 30, 60, 120]) { t += g * MIN + 1000; assert.equal((await p.wake({ now: t })).act, true); }
+  assert.equal((await p.wake({ now: t })).act, true);
   t += 600 * MIN;
   assert.equal((await p.wake({ now: t })).reason, 'parked');
   assert.equal(JSON.parse(readFileSync(join(p.r.acc, 'restore-due.json'), 'utf8')).until, null);

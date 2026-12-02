@@ -7,8 +7,8 @@
  *   node artifact-hook.mjs wake      UserPromptSubmit: tell ONE session to share when a browser reachable from its account can send or accept
  *                                    an entry (entries 2+ minutes old, once per 30 minutes per account). Prints nothing otherwise.
  *   node artifact-hook.mjs restore   UserPromptSubmit (0.5.22, accounts/connrestore.mjs): tell ONE interactive session to run the restore-connectors skill when
- *                                    the app's account lacks connectors the other account has and the session can act on it (once per 30 minutes per
- *                                    account, a wake budget per connector). Level 0 (no import, three stats): a switched-off feature, or the accounts/restore-due.json marker the last "nothing to do" decision left (level, parked, backoff). Prints nothing otherwise.
+ *                                    the app's account lacks connectors the other account has and the session can act on it (once per switch (0.5.23), claim
+ *                                    30 minutes per account). Level 0 (no import, three stats): a switched-off feature, or the accounts/restore-due.json marker the last "nothing to do" decision left (level, parked). Prints nothing otherwise.
  *
  * Any error: exit 0 with no output, so a prompt or a tool call is never broken by this.
  */
@@ -65,7 +65,7 @@ try {
     const prompt = String(input.prompt ?? '').trim();
     const sid = typeof input.session_id === 'string' ? input.session_id : '';
     // Level 0: nothing is imported or read before these exits. A switched-off feature, then the marker the last "nothing to do" decision left
-    // (accounts/restore-due.json: same stat signature of the three files it read and the backoff not over yet; level, parked and backoff accounts all land here).
+    // (accounts/restore-due.json: same stat signature of the three files it read; level, parked and backoff accounts all land here).
     if (prompt && sid && !prompt.startsWith('/') && loadConfig().connectorParity?.enabled !== false && !restoreQuiet(join(STATE_DIR, 'accounts'))) {
       const { restoreWake } = await import('./accounts/connrestore.mjs');
       const { makeCtx } = await import('./accounts/state.mjs');

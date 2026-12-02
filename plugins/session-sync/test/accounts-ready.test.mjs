@@ -425,12 +425,17 @@ test('ready connectors: a target that lacks connectors the loaded account has is
   assert.ok(!all.includes(uuid('e', 1)) && !all.includes(uuid('f', 1)), 'no connector uuid is printed');
 });
 
-test('ready connectors: the same connectors under other uuids, and extra ones on the target, are no reason and no WARN', async () => {
+test('ready connectors: the same connectors under other uuids are no reason and no WARN; an extra one on the target is no reason, and a WARN (0.5.23) that the loaded account lacks it', async () => {
   const w = world();
-  putSets(w.ctx, entry(3), entry(4, { uuidSeed: 'f' }));
-  const r = await w.run({ to: 'bbbb' });
+  putSets(w.ctx, entry(3), entry(3, { uuidSeed: 'f' }));
+  let r = await w.run({ to: 'bbbb' });
   assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
   assert.deepEqual(warns(r), []);
+  putSets(w.ctx, entry(3), entry(4, { uuidSeed: 'f' }));
+  r = await w.run({ to: 'bbbb' });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.deepEqual(warns(r), ['connectors-active-missing']);
+  assert.ok(formatReady(r).some((l) => l.startsWith('WARN ') && /lacks 1 connector\(s\).*Notes.*restore-connectors/.test(l)));
   assert.deepEqual(r.connectors.missing, []);
   assert.deepEqual(r.connectors.extra.map((c) => c.name), ['Notes']);
 });
