@@ -38,6 +38,7 @@ import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
 import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
+import { applyLocalEntries } from './localentries.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
 /** How long the watcher looks for the app's own launch-restore lines after a start (they come within a minute or two). */
@@ -624,6 +625,8 @@ export async function runWaiter(ctx, o = {}) {
               switchSweep();          // the sessions of the account just signed in: clear every stale link while their CLIs are not running yet (background, with a back-off)
               spawnLook();            // and name the ones started from claude.ai under the account just left (detached at the next stop)
             }
+            // 0.5.22: the local connector entries (bus, grocery-run) follow the signed-in account; here only, never from a hook
+            if (app.signedIn) { try { applyLocalEntries(ctx, { signedIn: app.signedIn, force: !!res?.switched }); } catch (e) { o.log?.(`waiter: local entries failed: ${e?.message ?? e}`); } }
             await toastConflicts(ctx, o.notify);
             const end = coolingEndsAt(loadState(ctx), ctx.now());
             w.coolUntil = end;

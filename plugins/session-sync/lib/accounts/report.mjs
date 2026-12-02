@@ -244,6 +244,7 @@ export function formatStatus(st, { all = false } = {}) {
   out.push(`Waiter: ${st.waiter.alive ? `armed (pid ${st.waiter.pid}; ${st.waiter.reasons.join(', ') || 'no reason'})` : 'none'}.`);
   if (st.linked && st.switchState) out.push(`Account switch: signed in ${st.switchState.signedIn}${st.switchState.previous ? `, previous ${st.switchState.previous}` : ''}${st.switchState.cooling.length ? `; just switched away from ${st.switchState.cooling.join(', ')} (kept as it is for a few seconds)` : ''}.`);
   if (st.rcNames) out.push(...formatRcNames(st.rcNames));   // 0.5.20: random Remote Control names, stale links, spawn fix, the switch sweep (attached by the status command)
+  if (st.localEntries) { out.push(...st.localEntries.lines); for (const w of st.localEntries.warnings ?? []) out.push(`WARN ${w.text}`); }   // 0.5.22: plugin-managed local connector entries (attached by the status command)
   for (const c of st.conflicts ?? []) out.push(`Conversation ${c.id} was continued from an older copy in ${c.winner}; the other version (from ${c.loser}) is kept in the session-sync backups${c.cliChanged ? ' (it pointed at a different transcript)' : ''}.`);
   for (const h of st.held ?? []) out.push(`Conversation ${h.id} is still running in ${h.runningIn}${h.idleCopyIn ? `; an idle copy shows in ${h.idleCopyIn}` : ''}. Finish or stop it before switching straight between two signed-in accounts.`);
   if (st.rollbackActive) out.push('A rollback is running or was interrupted: no pass runs until it finishes (run: accounts rollback again).');
