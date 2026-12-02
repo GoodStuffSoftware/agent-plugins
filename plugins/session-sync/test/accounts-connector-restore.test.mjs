@@ -7,8 +7,9 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, rmSync, mkdirSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawnSync, spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { restoreQuiet } from '../lib/accounts/restore-due.mjs';
 import { restoreWake, approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from '../lib/accounts/connrestore.mjs';
 import { readSets, applyEvents, restorePlan, addWaiver } from '../lib/accounts/connsets.mjs';
 import { makeRoot, uuid } from './fixtures/store.mjs';
@@ -296,4 +297,106 @@ test('org falls back to the app skills-plugin folder when the captured set has n
   assert.equal(plan().possible, true);
   mkdirSync(join(sp, uuid('9', 9), B), { recursive: true });
   assert.equal(plan().org, null, 'two orgs hold the account: never guess');
+});
+
+/* ------------------------------------------------------------------ 0.5.22 fix round: hook cost (marker) and the sets lock */
+
+test('marker: level, parked and backoff decisions leave accounts/restore-due.json; any change to a watched file or the clock past until ends the quiet', async () => {
+  const w = world();
+  const acc = w.r.acc;
+  const marker = () => JSON.parse(readFileSync(join(acc, 'restore-due.json'), 'utf8'));
+  // a due decision writes no marker
+  assert.equal((await w.wake()).act, true);
+  assert.ok(!existsSync(join(acc, 'restore-due.json')), 'an act leaves no marker');
+  // the first backoff window: the marker holds its end
+  assert.equal((await w.wake({ now: w.now + 5 * MIN })).reason, 'backoff');
+  const m = marker();
+  assert.equal(m.v, 1);
+  assert.equal(typeof m.until, 'number');
+  assert.ok(m.until > w.now && m.until <= w.now + 31 * MIN, 'until is the end of the first backoff window');
+  assert.equal(restoreQuiet(acc, w.now + 5 * MIN), true);
+  assert.equal(restoreQuiet(acc, m.until + 1), false, 'the clock past until ends the quiet');
+  // a rewrite of the sets file changes the signature
+  writeFileSync(join(acc, 'connector-sets.json'), `${readFileSync(join(acc, 'connector-sets.json'), 'utf8')} `);
+  assert.equal(restoreQuiet(acc, w.now + 5 * MIN), false);
+  // level: until null
+  const l = world();
+  l.put(entry([{ ...C1, uuid: uuid('e', 1) }]), entry([{ ...C1, uuid: uuid('f', 1) }], { org: OB }));
+  assert.equal((await l.wake()).reason, 'level');
+  assert.equal(JSON.parse(readFileSync(join(l.r.acc, 'restore-due.json'), 'utf8')).until, null);
+  assert.equal(restoreQuiet(l.r.acc, l.now + 99 * 60 * MIN), true, 'level stays quiet until a file changes');
+  // parked: until null
+  const p = world();
+  let t = p.now;
+  for (const g of [0, 30, 60, 120]) { t += g * MIN + 1000; assert.equal((await p.wake({ now: t })).act, true); }
+  t += 600 * MIN;
+  assert.equal((await p.wake({ now: t })).reason, 'parked');
+  assert.equal(JSON.parse(readFileSync(join(p.r.acc, 'restore-due.json'), 'utf8')).until, null);
+  assert.equal(restoreQuiet(p.r.acc, t + 1), true);
+  // a garbage marker and a missing folder are not quiet
+  writeFileSync(join(p.r.acc, 'restore-due.json'), '{nope');
+  assert.equal(restoreQuiet(p.r.acc, t), false);
+  assert.equal(restoreQuiet(join(p.r.acc, 'missing-dir'), t), false);
+});
+
+test('hook level 0: with a valid marker the hook loads no restore module; without one, or after a watched file changed, it does; errors still exit 0 silently', () => {
+  const w = cworld({ config: { accountLink: 'off' } });
+  mkdirSync(w.acc, { recursive: true });
+  const levelSet = () => entry([{ ...C1, uuid: uuid('e', 1) }]);
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: levelSet(), [CB]: levelSet() } }));
+  // an ESM resolve hook (off-thread) that logs every module specifier the hook resolves
+  const log = join(w.home, 'resolved.log');
+  const hooksFile = join(w.home, 'trace-hooks.mjs');
+  writeFileSync(hooksFile, `import { appendFileSync } from 'node:fs';\nexport async function resolve(spec, ctx, next) { try { appendFileSync(${JSON.stringify(log)}, spec + '\\n'); } catch {} return next(spec, ctx); }\n`);
+  const preload = join(w.home, 'trace-register.mjs');
+  writeFileSync(preload, `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(hooksFile).href)});\n`);
+  const run = () => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, HOOK, 'restore'], {
+    input: JSON.stringify({ session_id: 'abc12345', prompt: 'hello' }), encoding: 'utf8', timeout: 30000, windowsHide: true,
+    env: { ...process.env, USERPROFILE: w.home, HOME: w.home, APPDATA: join(w.home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(w.home, '.config'), SESSION_SYNC_TEST_APP_STATE: w.appFile },
+  });
+  const loaded = () => (existsSync(log) ? readFileSync(log, 'utf8') : '');
+  let r = run();
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  assert.match(loaded(), /connrestore\.mjs/, 'no marker yet: the full decision loads the module');
+  assert.ok(existsSync(join(w.acc, 'restore-due.json')), 'the level decision wrote the marker');
+  rmSync(log, { force: true });
+  r = run();
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  assert.doesNotMatch(loaded(), /connrestore|connsets|rclinks|state\.mjs/, 'quiet: nothing of the restore wake is imported');
+  rmSync(log, { force: true });
+  writeFileSync(join(w.acc, 'connector-sets.json'), `${readFileSync(join(w.acc, 'connector-sets.json'), 'utf8')}\n`);
+  r = run();
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  assert.match(loaded(), /connrestore\.mjs/, 'a changed sets file ends the quiet');
+  rmSync(log, { force: true });
+  writeFileSync(join(w.acc, 'restore-due.json'), 'garbage');
+  r = run();
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+});
+
+test('sets lock: two processes each doing many read-modify-writes of connector-sets.json lose none of them; a dead owner or an old lock is taken over', async () => {
+  const w = world();
+  const child = join(w.r.root, 'writer.mjs');
+  writeFileSync(child, [
+    `import { approveRestore } from ${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../lib/accounts/connrestore.mjs', import.meta.url))).href)};`,
+    `const ctx = { acc: ${JSON.stringify(w.r.acc)}, now: () => Date.now(), platform: process.platform };`,
+    'const tag = process.argv[2];',
+    `for (let i = 0; i < 12; i++) approveRestore(ctx, { signedIn: ${JSON.stringify(B)}, providers: [{ provider: tag + i, email: 'x' + i + '@example.test' }] });`,
+  ].join('\n'));
+  const go = (tag) => new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, [child, tag], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = ''; c.stderr.on('data', (d) => { err += d; });
+    c.on('error', reject); c.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`writer ${tag} exited ${code}: ${err.slice(0, 300)}`))));
+  });
+  await Promise.all([go('pa'), go('pb')]);
+  const providers = Object.keys(w.sets().accounts[B].restore.providers).sort();
+  assert.equal(providers.length, 24, `every write kept: ${providers.join(',')}`);
+  assert.ok(!existsSync(join(w.r.acc, 'connector-sets.lock')), 'the lock is released');
+  // a lock left by a dead process, and one older than 30 s, are taken over
+  writeFileSync(join(w.r.acc, 'connector-sets.lock'), JSON.stringify({ pid: 2 ** 22 + 12345, at: Date.now() }));
+  approveRestore(w.ctx, { signedIn: B, providers: [{ provider: 'dead', email: 'd@example.test' }] });
+  writeFileSync(join(w.r.acc, 'connector-sets.lock'), JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 }));
+  approveRestore(w.ctx, { signedIn: B, providers: [{ provider: 'old', email: 'o@example.test' }] });
+  assert.ok('dead' in w.sets().accounts[B].restore.providers && 'old' in w.sets().accounts[B].restore.providers);
+  assert.ok(!existsSync(join(w.r.acc, 'connector-sets.lock')));
 });

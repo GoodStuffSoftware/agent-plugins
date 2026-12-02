@@ -12,11 +12,12 @@
  * Read only apart from connector-sets.json and connector-waivers.json.
  */
 
-import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, sleepSync } from './state.mjs';
+import { pidAlive } from '../lock.mjs';
 import { listFolders, accountsOf, UUID } from './folders.mjs';
 import { switchHistory, acctAt } from './rclinks.mjs';
 import { signedInNow } from './appstate.mjs';
@@ -45,6 +46,39 @@ const NEEDLE = 'replaceRemoteMcpServers';
 
 export const setsFile = (ctx) => accPath(ctx, 'connector-sets.json');
 export const waiversFile = (ctx) => accPath(ctx, 'connector-waivers.json');
+
+const SETS_LOCK_TTL_MS = 30_000;   // a read-modify-write of this file is milliseconds; a lock older than this is a dead writer's
+const SETS_LOCK_WAIT_MS = 2_000;   // never block a hook longer than this: past it the write goes ahead unlocked (as lock.mjs does when it cannot write a lock)
+
+/**
+ * Run fn (a read-modify-write of connector-sets.json) while holding accounts/connector-sets.lock: created exclusively (`wx`: the OS lets one
+ * creator win; lock.mjs's acquireLock reads, then writes, so two writers can both think they hold it), holding pid and time, taken over when its
+ * owner is gone or it is older than 30 s. Two writers (the hook, the waiter, a CLI command) no longer drop each other's change.
+ * A held lock is waited out for up to 2 s; after that fn runs unlocked rather than failing. Re-entrant within one process.
+ */
+let setsLockDepth = 0;
+export function withSetsLock(ctx, fn) {
+  if (setsLockDepth > 0) return fn();
+  const file = accPath(ctx, 'connector-sets.lock');
+  let held = false;
+  try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
+  for (let waited = 0; ; waited += 25) {
+    try { writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
+      if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked, a skipped write is worse than a missed lock
+    }
+    try {
+      const cur = JSON.parse(readFileSync(file, 'utf8'));
+      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > SETS_LOCK_TTL_MS) { try { unlinkSync(file); } catch { /* another writer took it over first */ } continue; }
+    } catch { try { if (Date.now() - statSync(file).mtimeMs > SETS_LOCK_TTL_MS) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
+    if (waited >= SETS_LOCK_WAIT_MS) break;
+    sleepSync(25);
+  }
+  setsLockDepth++;
+  try { return fn(); } finally {
+    setsLockDepth--;
+    if (held) { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } }
+  }
+}
 
 const lower = (s) => (typeof s === 'string' ? s.toLowerCase() : '');
 const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
@@ -379,6 +413,10 @@ function coverStart(history, t) {
  * @returns {{ran, reason?, mode?, events?, changed?:string[], parsedLines?, unparsed?, skipped?, formatChanged?:boolean}}
  */
 export function captureFromLog(ctx, o = {}) {
+  return withSetsLock(ctx, () => captureFromLogUnlocked(ctx, o));
+}
+
+function captureFromLogUnlocked(ctx, o = {}) {
   try {
     const dir = o.logDir !== undefined ? o.logDir : appLogDir(ctx);
     if (!dir) return { ran: false, reason: 'no-log-dir' };

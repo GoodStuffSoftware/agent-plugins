@@ -22,8 +22,9 @@ import { mkdirSync, closeSync, openSync, statSync, utimesSync, unlinkSync, readd
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { accPath } from './state.mjs';
-import { readSets, writeSets, readWaivers, diffSets, connectorKey, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
+import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { switchHistory } from './rclinks.mjs';
+import { dueKey, writeRestoreQuiet } from './restore-due.mjs';
 import { CLAIM_MS, QUEUE_DIR, MAX_WAKES, isParked, inBackoff, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
 
 /** A session the app does not list as interactive is not asked again for this long (the artifacts rule). */
@@ -72,6 +73,9 @@ function targetOf(ctx, account, sets, signedIn) {
  * o: { account, signedIn, standing, orgName, providers: [{provider, email}], now }. Returns {account, restore (the saved view)}.
  */
 export function approveRestore(ctx, o = {}) {
+  return withSetsLock(ctx, () => approveUnlocked(ctx, o));
+}
+function approveUnlocked(ctx, o) {
   const sets = readSets(ctx);
   const acct = targetOf(ctx, o.account, sets, o.signedIn);
   const cur = sets.accounts[acct].restore ?? { approvedAt: null, standing: false, orgName: null, providers: {}, items: {} };
@@ -88,6 +92,9 @@ export function approveRestore(ctx, o = {}) {
  * Forget saved answers: all of them for the account, or one provider's with `provider`. The wake counters stay. Returns {account, removed}.
  */
 export function removeRestoreAnswers(ctx, o = {}) {
+  return withSetsLock(ctx, () => removeUnlocked(ctx, o));
+}
+function removeUnlocked(ctx, o) {
   const sets = readSets(ctx);
   const acct = targetOf(ctx, o.account, sets, o.signedIn);
   const cur = sets.accounts[acct].restore;
@@ -166,6 +173,15 @@ function missingFor(sets, waivers, acct) {
  * @returns {Promise<{act:boolean, reason:string, due?:object[], text?:string}>}
  */
 export async function restoreWake(o = {}) {
+  const key = dueKey(o.ctx.acc);   // taken before anything is read: a file that changes meanwhile makes the marker stale, never wrong
+  const d = await restoreDecide(o);
+  // Decisions only the saved files and the clock can change leave a marker, so the hook's next prompt exits before loading this module (restore-due.mjs).
+  if (!d.act && ['level', 'no-sets', 'parked'].includes(d.reason)) writeRestoreQuiet(o.ctx.acc, key, null);
+  else if (!d.act && d.reason === 'backoff' && Number.isFinite(d.until)) writeRestoreQuiet(o.ctx.acc, key, d.until);
+  return d;
+}
+
+async function restoreDecide(o) {
   const ctx = o.ctx;
   const now = o.now ?? ctx.now();
   if (o.cfg?.connectorParity?.enabled === false) return { act: false, reason: 'disabled' };
@@ -190,7 +206,13 @@ export async function restoreWake(o = {}) {
   const claim = claimPath(ctx, active);
   if (!due.length) {
     if (missing.every((m) => isParked(budget(m)))) return { act: false, reason: 'parked' };
-    return { act: false, reason: 'backoff' };
+    // when the first backed-off connector is due again (the earliest end of a backoff; parked ones never end it)
+    let until = Infinity;
+    for (const m of missing) {
+      const b = budget(m);
+      if (!isParked(b) && b.wakes > 0) { const t = Date.parse(b.lastWakeAt ?? ''); if (Number.isFinite(t)) until = Math.min(until, t + CLAIM_MS * 2 ** (b.wakes - 1)); }
+    }
+    return { act: false, reason: 'backoff', until: Number.isFinite(until) ? until : undefined };
   }
   try { if (now - statSync(claim).mtimeMs < CLAIM_MS) return { act: false, reason: 'claimed' }; } catch { /* not taken yet */ }
 
@@ -224,7 +246,10 @@ export async function restoreWake(o = {}) {
 
 /** Count one instruction against each due item (re-reads the file; best effort: a failed write never breaks the prompt, the claim still rate-limits). */
 function stampWakes(ctx, active, due, missing, { now, setSig, switchAt }) {
-  try {
+  try { withSetsLock(ctx, () => stampUnlocked(ctx, active, due, missing, { now, setSig, switchAt })); } catch { /* not counted this time */ }
+}
+function stampUnlocked(ctx, active, due, missing, { now, setSig, switchAt }) {
+  {
     const sets = readSets(ctx);
     const e = sets.accounts[active];
     if (!e) return;
@@ -238,7 +263,7 @@ function stampWakes(ctx, active, due, missing, { now, setSig, switchAt }) {
     }
     sets.accounts[active] = { ...e, restore: normRestore({ ...cur, items }) };
     writeSets(ctx, sets);
-  } catch { /* not counted this time */ }
+  }
 }
 
 /**
