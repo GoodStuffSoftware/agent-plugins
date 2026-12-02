@@ -431,7 +431,7 @@ function connectorParity(ctx, { loaded, target, now, deps, why, warn }) {
   // 0.5.23: the loaded account's own gap (what the target has and it lacks): the wake reminds once per switch, this keeps it visible. WARN only, never a NO-GO.
   if (src.settled && !src.withheld) {
     const own = diffSets(tgt, src, deps.waivers(ctx), loaded).missing;
-    if (own.length) warn('connectors-active-missing', `the loaded account ${id8(loaded)} lacks ${own.length} connector(s) its other account has: ${own.map((c) => cname(shown(c))).join(', ')}. Run the session-sync restore-connectors skill (plan: accounts connectors --restore-plan) to add them; the session-sync reminder comes once per switch.`);
+    if (own.length) warn('connectors-active-missing', `the loaded account ${id8(loaded)} lacks ${own.length} connector(s) its other account has: ${own.map((c) => cname(shown(c))).join(', ')}. After a switch to ${id8(target)} this does not apply to it; on the loaded account, run the session-sync restore-connectors skill (plan: accounts connectors --restore-plan) to add them. The session-sync reminder comes once per switch.`);
   }
   const missing = shownMissing.map((c) => ({ ...c, waived: false, add: addWhere }));
   let restore = null;

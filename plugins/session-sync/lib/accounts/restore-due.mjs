@@ -3,7 +3,7 @@
  *
  * `artifact-hook.mjs restore` runs on every prompt, and the wake logic (connrestore.mjs, about 900 lines of modules) is loaded with dynamic imports.
  * When the last decision was "nothing to do" for a reason that only the saved files and the clock can change (every account level, fewer than two
- * sets, every missing connector parked, or waiting out a backoff), the wake logic writes accounts/restore-due.json:
+ * sets, the account already woken for this switch), the wake logic writes accounts/restore-due.json:
  *   { v: 1, key: <stat signature of connector-sets.json, connector-waivers.json, switch-history.json>, until: <ms> | null }
  * and the hook stats those three files first. Same signature and (until is null or the clock is before it): exit at once, with no import and no read of
  * the big files. Any change to a file, or the time passing `until`, falls through to the full decision, which writes a fresh marker.

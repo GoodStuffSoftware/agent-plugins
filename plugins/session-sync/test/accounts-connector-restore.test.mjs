@@ -1,5 +1,5 @@
 /**
- * connrestore.mjs (0.5.22 leg A): the connector restore wake (restoreWake, `artifact-hook.mjs restore`), its due rule and wake budget, the saved
+ * connrestore.mjs (0.5.22 leg A): the connector restore wake (restoreWake, `artifact-hook.mjs restore`), its once-per-switch rule, the saved
  * answers (`accounts connector-approve`) and their place in `--restore-plan --json`. Fixture roots only; the live store and ~/.claude are never touched.
  */
 
@@ -115,6 +115,18 @@ test('0.5.23: one wake per switch; none after 30 min, 1 h, 2 h or a day, even wi
   }
   assert.equal(Object.values(w.sets().accounts[B].restore.items)[0].wakes, 1);
   assert.match((await world().wake()).text, /only reminder for this switch/);
+});
+
+test('0.5.23: a switch not yet recorded (history ends on the other account) gives no wake and no stamp; once recorded, one wake', async () => {
+  const w = world();
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(w.now - 60 * MIN).toISOString(), acct: B }, { at: new Date(w.now - 30 * MIN).toISOString(), acct: A }]));
+  const d = await w.wake();
+  assert.equal(d.act, false);
+  assert.equal(d.reason, 'switch-unrecorded');
+  assert.equal(Object.keys(w.sets().accounts[B].restore?.items ?? {}).length, 0, 'nothing stamped');
+  switchTo(w, B, w.now - 5 * MIN);
+  assert.equal((await w.wake()).act, true);
+  assert.equal((await w.wake({ now: w.now + 40 * MIN })).act, false);
 });
 
 test('0.5.23: no switch recorded still wakes at most once', async () => {
@@ -318,7 +330,7 @@ test('org falls back to the app skills-plugin folder when the captured set has n
 
 /* ------------------------------------------------------------------ 0.5.22 fix round: hook cost (marker) and the sets lock */
 
-test('marker: level, parked and backoff decisions leave accounts/restore-due.json; any change to a watched file or the clock past until ends the quiet', async () => {
+test('marker: level and parked decisions leave accounts/restore-due.json; any change to a watched file or the clock past until ends the quiet', async () => {
   const w = world();
   const acc = w.r.acc;
   const marker = () => JSON.parse(readFileSync(join(acc, 'restore-due.json'), 'utf8'));

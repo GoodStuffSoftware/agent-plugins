@@ -131,14 +131,18 @@ export function listRestoreAnswers(ctx) {
 
 /* ------------------------------------------------------------------ the wake */
 
-/** The newest recorded switch to `acct` in switch-history.json (ms; 0 when none or only a seed). Read only, never reads the app's log. */
+/**
+ * The newest recorded switch to `acct` in switch-history.json (ms; 0 when none), and whether that history is current: its newest entry names `acct`
+ * (or there is no history at all). A history whose newest entry names another account means the app switched and the plugin has not recorded it
+ * yet; a wake then would be stamped at the older switch and repeat once the new one is recorded. Read only, never reads the app's log.
+ */
 function latestSwitchTo(ctx, acct) {
   try {
     const { list } = switchHistory(ctx, { acct, rcLog: null });
     let at = 0;
     for (const e of list) if (e.acct === acct && e.at > at) at = e.at;
-    return at;
-  } catch { return 0; }
+    return { at, current: !list.length || list[list.length - 1].acct === acct };
+  } catch { return { at: 0, current: true }; }
 }
 
 const sigOfSet = (set) => h16((set?.connectors ?? []).map(connectorKey).sort().join('\n')).slice(0, 12);
@@ -167,7 +171,7 @@ function missingFor(sets, waivers, acct) {
 /**
  * Decide whether this prompt's session should be told to restore connectors, and take the claim if so.
  * Due when: the feature is on; the app's account has a settled, complete captured set and at least one other account has a set; that account lacks
- * connectors (waived left out); at least one of them has wake budget left; the email of the account is configured (artifactShare.emails) and the org is
+ * connectors (waived left out); the account was not already woken for this switch (once per switch, 0.5.23) and the switch to it is recorded; the email of the account is configured (artifactShare.emails) and the org is
  * known; and the app's browser pane is registered as signed in as that email. A plan the session cannot act on never wakes: the two first-time
  * questions (the org name when the account has several orgs, the provider account at a consent screen) are asked BY the woken session, so a missing
  * answer to them does not hold the wake back, while a missing email, org id or pane does.
@@ -180,7 +184,6 @@ export async function restoreWake(o = {}) {
   const d = await restoreDecide(o);
   // Decisions only the saved files and the clock can change leave a marker, so the hook's next prompt exits before loading this module (restore-due.mjs).
   if (!d.act && ['level', 'no-sets', 'parked'].includes(d.reason)) writeRestoreQuiet(o.ctx.acc, key, null);
-  else if (!d.act && d.reason === 'backoff' && Number.isFinite(d.until)) writeRestoreQuiet(o.ctx.acc, key, d.until);
   return d;
 }
 
@@ -201,11 +204,14 @@ async function restoreDecide(o) {
   const missing = missingFor(sets, waivers, active);
   if (!missing.length) return { act: false, reason: 'level' };
 
-  const switchAt = latestSwitchTo(ctx, active);
+  const sw = latestSwitchTo(ctx, active);
+  const switchAt = sw.at;
   const setSig = sigOfSet(mine);
   const saved = mine.restore ?? null;
   // one wake per account per switch: a file change (a newer switch-history.json, a new stamp) is the only thing that can end 'parked'
   if (wokenForSwitch(saved, switchAt)) return { act: false, reason: 'parked' };
+  // the switch to this account is not recorded yet (the pass notes it a moment later): no wake and no stamp now, or it would repeat once it is recorded
+  if (!sw.current) return { act: false, reason: 'switch-unrecorded' };
   const due = missing;
   const claim = claimPath(ctx, active);
   try { if (now - statSync(claim).mtimeMs < CLAIM_MS) return { act: false, reason: 'claimed' }; } catch { /* not taken yet */ }
