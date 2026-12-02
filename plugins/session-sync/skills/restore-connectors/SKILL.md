@@ -12,7 +12,7 @@ Connectors (Gmail, Drive, the Deckhand bus and so on) live on the claude.ai acco
 - **No windows, and never launch Chrome.** Use only the Claude desktop app's built-in pane (tools named `mcp__Claude_Browser__*`). Do not start Chrome or open a window. Reuse one pane tab and close it when done. Do not use `claude-in-chrome` or `computer-use` tools at all, for any reason.
 - **Claude in Chrome never touches claude.ai Settings, Customize or Plugins pages.** Not for this job, not as a fallback. If the pane cannot be used, go to the manual fallback at the end.
 - **Never enter a password or a one-time code.** Never solve a CAPTCHA.
-- **Only Connect or Add.** Never press Disconnect, Remove, Delete, or edit a connector's tool permissions or any other setting. Never touch payment, plan, upgrade, invite or admin screens.
+- **Only Connect or Add.** The one other button you may press is **Continue**, inside the Add custom connector dialog. Never press Disconnect, Remove, Delete, or edit a connector's tool permissions or any other setting. Never touch payment, plan, upgrade, invite or admin screens.
 - **Print only the connector name and url.** No uuids, headers, tokens or cookies, in output, logs or notes. A url that contains `<redacted>` (or is null) is never typed anywhere; it is not a real address.
 - **Who runs what.** The main session runs steps 1, 2 and 4: it reads the plan, asks the user once, hands the work to ONE background browser subagent (`agent-companion:ac-browser` when it exists; otherwise any subagent that has the `mcp__Claude_Browser__*` tools) and verifies. The subagent does step 3 only. Do not start a second subagent. The subagent does not see this file: paste the whole Rules section above and the hard stops from step 3 into its brief, word for word, together with the data in step 3.
 
@@ -95,6 +95,10 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-stale --json
 ```
 
 Each listed session needs one click in the app sidebar to pick up the new set (nothing is lost, no restart; an agent cannot open other sessions). Report in one block: connectors added, items handed to the user, stale sessions to click. Never ask the user to restart Claude.
+
+## Local entries (0.5.22: nothing for you to do)
+
+Some servers hold their own sign-in (for example `bus` and `grocery-run`). On a machine where they are configured (`accounts local-entry list`), session-sync adds them to Claude Code's user config by itself and keeps them from loading twice: while the signed-in account's connector set has the same URL, the local entry is held off (a `deniedMcpServers` mark in `~/.claude/settings.json`); when the account lacks it, the entry loads. The restore plan above still lists the account connector, because the account is where it belongs: once the account has it, the local entry is held off. Never add, remove or edit these entries by hand or with `claude mcp` from this skill, and never touch `permissions`. A local entry that needs its one-time sign-in is a WARN line in `accounts ready` and `accounts status`: tell the user to type `/mcp` in a new Code-tab session.
 
 ## Manual fallback (copy this to the user)
 

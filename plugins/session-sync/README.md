@@ -277,6 +277,18 @@ Connectors belong to the claude.ai account and organization. After a switch to a
 * **Org.** The org of an account comes from its captured set and, when that is ambiguous (copied records sit in several orgs), from the app's own `skills-plugin/<org>/<account>` folder name.
 * **Labels.** The skill uses the labels the app's pane shows: Settings > Connectors opens the Plugins page, search the directory and press **Add**, or open the **Add** dropdown, **Add custom connector** (Name, MCP server URL, Continue, then Add). Every rule and hard stop is unchanged.
 
+### Local connector entries (0.5.22)
+
+Servers that hold their own sign-in (agent-bus as `bus`, Grocery Run as `grocery-run`) can be a Claude Code user-scope MCP entry that the plugin keeps for you. Nothing is built in: you name the entries per machine.
+
+* **Commands.** `accounts local-entry add <name> <https url>` (lowercase name, no `agent-bus` or `plugin*`, https, no user info or query), `remove <name>`, `list`, `apply [--dry-run]`, `off` (all take `--json`). `add`, `remove` and `list` only change the configuration (`connectorParity.localEntries`); `apply` is what runs `claude mcp list` and `claude mcp add --transport http --scope user <name> <url>`. `claude mcp get` is never run (it can print headers).
+* **Adopt, never overwrite.** An entry with the same name and URL that is already there is adopted (kept, and left in place by `off`). The same name with another URL is a conflict: reported, never changed.
+* **No double copy.** The desktop app loads a user-scope entry and the account's claude.ai connector with the same URL, so both would show. While the signed-in account's captured set has the URL, the entry is held off with a `{serverName}` mark in `deniedMcpServers` in `~/.claude/settings.json`; when the account lacks it, the mark is released and the entry loads. An unknown account or set keeps it loading. `claude mcp remove` is not used as the toggle: the Claude Code MCP docs say removing a remote server deletes the OAuth tokens and client registration stored for it, so a switch would cost a new sign-in each time. A deny by `serverName` (settings reference, `deniedMcpServers`, any settings file) keeps both. A `serverUrl` rule is not used: it would hide the account connector too.
+* **What is touched.** Only the `deniedMcpServers` key, only for marks session-sync wrote (recorded in `accounts/local-entries.json`), written atomically with a `settings.json.bak` beside it. `permissions` is never written. A settings file that is not valid JSON is left as it is and reported.
+* **When it runs.** `apply` from the background waiter after a targeted pass (never from a hook), forced after an account switch, `claude mcp list` at most every 30 minutes otherwise. `accounts ready` and `accounts status` show a line per entry and WARN (never NO-GO) for a conflict, a missing entry or one that needs its sign-in. A SessionStart notice says once per entry what was added and that the one-time sign-in is `/mcp` in a new Code-tab session; unattended tasks need `mcp__<name>__*` in `permissions.allow` (you add it).
+* **Undo.** `accounts local-entry off` releases the marks and removes only the entries the plugin added (that removal drops their sign-in); adopted entries stay.
+* **Spawns.** `claude` runs hidden; `SESSION_SYNC_CLAUDE` overrides the command (empty means none; the test sandbox sets it empty). `LOCALAPPDATA` is passed to the hidden CIM launch so the child finds the user's tools.
+
 ## Notes from actually running this on Windows
 
 These cost real debugging time. If you're building something similar, they'll save you a day:
