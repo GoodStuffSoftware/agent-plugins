@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { accPath } from './state.mjs';
 import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { switchHistory } from './rclinks.mjs';
-import { dueKey, writeRestoreQuiet } from './restore-due.mjs';
+import { dueKey, writeRestoreQuiet, newestSwitchMs, writeReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
 import { CLAIM_MS, QUEUE_DIR, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
 
 /** A session the app does not list as interactive is not asked again for this long (the artifacts rule). */
@@ -286,4 +286,71 @@ export function restoreInstruction({ due, active, email, saved, switchAt, missin
   }
   lines.push('If the user is busy, mention it in one line and carry on with their request first. A hard stop in the skill (password, code, consent screen) is handed to the user, never worked around. To stop these reminders for good: `accounts connector-waive <name>`.');
   return lines.join('\n');
+}
+
+/* ------------------------------------------------------------------ 0.5.24: the post-switch connector check (reconnect) */
+
+/** A session that started this soon after the switch may have been opened while the app still announced a partial connector set. */
+export const RECONNECT_WINDOW_MS = 10 * 60 * 1000;
+const RECONNECT_RETRY_MS = 5 * 60 * 1000;
+const TOOLS_LINE = 'mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector';
+
+/**
+ * Should this prompt's session be asked to check and reconnect its connectors? Once per session per switch (marker per session id and switch time,
+ * restore-due.mjs). Due when: parity and `connectorParity.reconnectAfterSwitch` are on; a switch to the app's account is recorded (switch-history.json,
+ * two entries or more) and is the newest; the session's record (interactive only) says it started before that switch (old connector ids) or within
+ * RECONNECT_WINDOW_MS after it (partial set). Anything else leaves no instruction. o: { ctx, cfg, now, active, sessionKey, sets }
+ * @returns {Promise<{act:boolean, reason:string, text?:string}>}
+ */
+export async function reconnectCheck(o = {}) {
+  const ctx = o.ctx;
+  const now = o.now ?? ctx.now();
+  const cp = o.cfg?.connectorParity;
+  if (cp?.enabled === false || cp?.reconnectAfterSwitch === false) return { act: false, reason: 'disabled' };
+  const sid = o.sessionKey;
+  if (!sid) return { act: false, reason: 'no-session' };
+  const active = lower(o.active !== undefined ? o.active : await activeAccount());
+  const sw = newestSwitchMs(ctx.acc);
+  if (!sw) return { act: false, reason: 'no-switch' };
+  // a "not due yet" answer leaves a skip marker that holds for RECONNECT_RETRY_MS, so level 0 goes quiet and the full path runs at most every 5 minutes
+  if (!active) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'no-active' }; }
+  const sh = latestSwitchTo(ctx, active);
+  if (!sh.current || sh.at !== sw) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'switch-unrecorded' }; }   // the app's account is not the newest entry: try again once it is recorded
+  const { recordForCliSession, interactiveSession } = await import('./rcrestore.mjs');
+  const found = recordForCliSession(ctx, active, sid);
+  if (!found || !interactiveSession(found.rec)) {
+    // not found: retry every 5 minutes while a new session's record may still appear (the window), then for good
+    const late = now > sw + RECONNECT_WINDOW_MS + RECONNECT_RETRY_MS;
+    writeReconnectMarker(ctx.acc, sid, sw, 'skip', late ? null : now + RECONNECT_RETRY_MS, now);
+    return { act: false, reason: 'not-interactive' };
+  }
+  const c = found.rec.createdAt;
+  const started = typeof c === 'number' ? c : Date.parse(c ?? '');
+  if (!Number.isFinite(started)) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'start-unknown' }; }
+  if (started > sw + RECONNECT_WINDOW_MS) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'started-later' }; }
+  pruneReconnectMarkers(ctx.acc);
+  if (!writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, true)) return { act: false, reason: 'already-asked' };
+  let expected = [];
+  try {
+    const set = (o.sets ?? readSets(ctx)).accounts[active];
+    if (set && set.settled && !set.withheld) expected = [...new Set(set.connectors.map((x) => x.name).filter(Boolean))];
+  } catch { /* the comparison is left out */ }
+  return { act: true, reason: 'asked', text: reconnectInstruction({ expected }) };
+}
+
+/** The instruction: names only. `expected` = the connector names the app's account is captured with (empty: unknown, the comparison is left out). */
+export function reconnectInstruction({ expected = [] } = {}) {
+  const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
+  return [
+    'session-sync: the app just switched accounts, so this session may hold the old account\'s connector ids or a partial connector set. Before anything else, check its connectors once:',
+    `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
+    '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user. Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
+    expected.length ? `3. Compare the row names with the connectors this account should have: ${names}. A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known, so skip the comparison.)',
+    'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or expected connectors missing from this session ("one click on this session in the sidebar, or a new session"); otherwise say nothing about the check. Then carry on with the user\'s request.',
+  ].join('\n');
+}
+
+/** One instruction when both are due: the connector check first, then the restore. */
+export function combineInstructions(reconnectText, restoreText) {
+  return `${reconnectText}\n\nAfter that check, and only then, this second item:\n${restoreText}`;
 }

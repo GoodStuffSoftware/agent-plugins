@@ -112,11 +112,11 @@ test('rcRestore: defaults, a partial block keeps the other defaults, a bad value
 /* ------------------------------------------------------------------ 0.5.21: connectorParity */
 
 test('connectorParity: defaults when absent; a partial block keeps the other defaults; bad values fall back', () => {
-  assert.deepEqual(connectorParitySettings({}), { enabled: true, busUrls: ['https://deckhand.goodstuff.software/mcp'], staleDays: 7, localEntries: [] });
+  assert.deepEqual(connectorParitySettings({}), { enabled: true, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, staleDays: 7, localEntries: [] });
   assert.deepEqual(connectorParitySettings({ connectorParity: { localEntries: [{ name: 'bus', url: 'https://a.example.test/mcp', extra: 1 }, { name: 'bus', url: 'https://b.example.test/mcp' }, { name: 'agent-bus', url: 'https://c.example.test/mcp' }, { name: 'x', url: 'http://d.example.test' }, 5] } }).localEntries, [{ name: 'bus', url: 'https://a.example.test/mcp' }]);
   assert.deepEqual(connectorParitySettings(undefined), connectorParitySettings({}));
   assert.deepEqual(DEFAULTS.connectorParity, CONNECTOR_PARITY_DEFAULTS);
-  assert.deepEqual(connectorParitySettings({ connectorParity: { enabled: false } }), { enabled: false, busUrls: ['https://deckhand.goodstuff.software/mcp'], staleDays: 7, localEntries: [] });
+  assert.deepEqual(connectorParitySettings({ connectorParity: { enabled: false } }), { enabled: false, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, staleDays: 7, localEntries: [] });
   assert.equal(connectorParitySettings({ connectorParity: { staleDays: 30 } }).staleDays, 30);
   for (const bad of [0, 91, 1.5, 'x', null, -3]) assert.equal(connectorParitySettings({ connectorParity: { staleDays: bad } }).staleDays, 7, `staleDays ${bad}`);
   assert.deepEqual(connectorParitySettings({ connectorParity: { busUrls: ['http://insecure.example.test', 'https://ok.example.test/mcp', 5, 'https://has space'] } }).busUrls, ['https://ok.example.test/mcp']);

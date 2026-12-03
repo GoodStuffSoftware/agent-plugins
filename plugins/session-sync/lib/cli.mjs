@@ -50,6 +50,7 @@ import { quitSupport } from './accounts/appquit.mjs';
 import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
 import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntriesStatus, rememberClaude, readRecord as readLocalRecord } from './accounts/localentries.mjs';
 import { localEntryProblem } from './config.mjs';
+import { newestSwitchMs, reconnectAskedCount } from './accounts/restore-due.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
@@ -1067,6 +1068,10 @@ async function accountsCommand(sub, args) {
     st.rcNames = await rcNameStatus(ctx, { appRunning: st.app.running, sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' });   // 0.5.20: read only
     try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
     const lines = formatStatus(st, { all: has('--all') });
+    try {   // 0.5.24: sessions asked to check their connectors after the latest switch
+      const sw = newestSwitchMs(ctx.acc);
+      if (sw) { st.connectorCheck = { switchAt: new Date(sw).toISOString(), sessionsAsked: reconnectAskedCount(ctx.acc, sw) }; lines.push(`Connector check after the latest switch: ${st.connectorCheck.sessionsAsked} session(s) asked.`); }
+    } catch { /* a status line, never a failure */ }
     if (remote) lines.push(remote.checked ? `Remote check: ${remote.ids} record(s), ${remote.duplicates} duplicate(s)${remote.neverPushed ? ' (nothing has been pushed yet)' : ''}.` : `Remote check not run: ${remote.reason}.`);
     emit({ command: 'status', ...st, ...(remote ? { remoteCheck: remote } : {}) }, lines);
     return 0;
@@ -1380,6 +1385,14 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.reconnectAfterSwitch') {
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.reconnectAfterSwitch <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ connectorParity: { reconnectAfterSwitch: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.staleDays') {
     const n = Number(value);
     if (!Number.isInteger(n) || n < 1 || n > 90) { console.error(`"${value}" is not a valid connectorParity.staleDays: use a whole number of days from 1 to 90.`); process.exit(2); }
@@ -1438,7 +1451,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.staleDays, connectorParity.busUrls');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls');
   process.exit(2);
 }
 

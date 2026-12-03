@@ -9,6 +9,9 @@
  *   node artifact-hook.mjs restore   UserPromptSubmit (0.5.22, accounts/connrestore.mjs): tell ONE interactive session to run the restore-connectors skill when
  *                                    the app's account lacks connectors the other account has and the session can act on it (once per switch (0.5.23), claim
  *                                    30 minutes per account). Level 0 (no import, three stats): a switched-off feature, or the accounts/restore-due.json marker the last "nothing to do" decision left (level, parked). Prints nothing otherwise.
+ *                                    0.5.24: the same command also asks an interactive session, once per switch, to check its connectors (session_connectors_status,
+ *                                    reconnect failed ones; accounts/connrestore.mjs reconnectCheck) when it started before the switch or within 10 minutes after it;
+ *                                    `connectorParity.reconnectAfterSwitch` false turns that off. Both due: one combined instruction. Level 0: switch-history.json and one marker stat.
  *
  * Any error: exit 0 with no output, so a prompt or a tool call is never broken by this.
  */
@@ -16,7 +19,7 @@
 import { appendFileSync, mkdirSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { STATE_DIR, loadConfig } from './config.mjs';
-import { restoreQuiet } from './accounts/restore-due.mjs';
+import { restoreQuiet, reconnectQuiet } from './accounts/restore-due.mjs';
 import { QUEUE_DIR, entryFromHook, isNewArtifact, enqueue, wake, featureOn, activeAccount, interactiveSessionFor } from './artifacts.mjs';
 
 const mode = process.argv[2];
@@ -66,13 +69,25 @@ try {
     const sid = typeof input.session_id === 'string' ? input.session_id : '';
     // Level 0: nothing is imported or read before these exits. A switched-off feature, then the marker the last "nothing to do" decision left
     // (accounts/restore-due.json: same stat signature of the three files it read; level, parked and backoff accounts all land here).
-    if (prompt && sid && !prompt.startsWith('/') && loadConfig().connectorParity?.enabled !== false && !restoreQuiet(join(STATE_DIR, 'accounts'))) {
-      const { restoreWake } = await import('./accounts/connrestore.mjs');
-      const { makeCtx } = await import('./accounts/state.mjs');
-      const d = await restoreWake({ ctx: makeCtx(), cfg: loadConfig(), sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) });
-      if (d.act) {
-        log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
-        try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: d.text } })}\n`); } catch { /* no stdout */ }
+    // 0.5.24: the post-switch connector check (reconnect) rides the same hook; its level 0 is two small reads (switch-history.json and the session's marker file), no imports.
+    const acc = join(STATE_DIR, 'accounts');
+    const cp = prompt && sid && !prompt.startsWith('/') ? loadConfig().connectorParity : null;
+    if (cp && cp.enabled !== false) {
+      const restoreDue = !restoreQuiet(acc);
+      const reconnectDue = cp.reconnectAfterSwitch !== false && !reconnectQuiet(acc, sid);
+      if (restoreDue || reconnectDue) {
+        const { makeCtx } = await import('./accounts/state.mjs');
+        const { restoreWake, reconnectCheck, combineInstructions } = await import('./accounts/connrestore.mjs');
+        const ctx = makeCtx();
+        const cfg = loadConfig();
+        const rc = reconnectDue ? await reconnectCheck({ ctx, cfg, sessionKey: sid }) : { act: false };
+        let d = { act: false };
+        // a restore failure must not swallow the connector check whose marker is already spent
+        if (restoreDue) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }
+        if (rc.act) log(`connector-reconnect: instruction given to session ${sid.slice(0, 8)}`);
+        if (d.act) log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
+        const text = rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '';
+        if (text) { try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } })}\n`); } catch { /* no stdout */ } }
       }
     }
   } else if (mode === 'wake') {

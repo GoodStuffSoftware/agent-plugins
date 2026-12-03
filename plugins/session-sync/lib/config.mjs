@@ -67,9 +67,9 @@ export function artifactShareSettings(cfg = {}) {
 /**
  * Connector parity at an account switch (accounts/connsets.mjs, busfail.mjs). enabled: false skips the connector comparison in `accounts ready`
  * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
- * back `accounts connector-stale` looks for sessions.
+ * back `accounts connector-stale` looks for sessions. reconnectAfterSwitch (0.5.24): false stops the post-switch connector check the hook asks sessions for.
  */
-export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]) });
+export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true });
 
 /** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
 export function localEntryProblem(name, url) {
@@ -89,6 +89,7 @@ export function connectorParitySettings(cfg = {}) {
   return {
     enabled: raw.enabled === undefined ? CONNECTOR_PARITY_DEFAULTS.enabled : raw.enabled !== false,
     busUrls: urls.length ? urls : [...CONNECTOR_PARITY_DEFAULTS.busUrls],
+    reconnectAfterSwitch: raw.reconnectAfterSwitch === undefined ? CONNECTOR_PARITY_DEFAULTS.reconnectAfterSwitch : raw.reconnectAfterSwitch !== false,
     staleDays: Number.isInteger(days) && days >= 1 && days <= 90 ? days : CONNECTOR_PARITY_DEFAULTS.staleDays,
     localEntries: (Array.isArray(raw.localEntries) ? raw.localEntries : []).filter((e, i, a) => e && typeof e === 'object' && !localEntryProblem(e.name, e.url) && a.findIndex((x) => x?.name === e.name) === i).map((e) => ({ name: e.name, url: String(e.url) })),
   };
