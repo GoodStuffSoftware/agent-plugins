@@ -121,7 +121,11 @@ test('the instruction: tools line, reconnect rule, never set_session_connector_e
   assert.match(d.text, /Never call set_session_connector_enabled/);
   assert.match(d.text, /needs_auth rows except to name them/);
   assert.match(d.text, /should have: Drive, Gmail|should have: Gmail, Drive/);
-  assert.match(d.text, /at most one line/);
+  assert.match(d.text, /at most one line, and only for needs_auth rows/);
+  assert.match(d.text, /type \/mcp to sign in/);
+  assert.match(d.text, /do not mention those rows to the user/);
+  assert.match(d.text, /Ignore failed rows of any other kind/);
+  assert.match(d.text, /otherwise say nothing about the check/);
   assert.ok(!d.text.includes('example.test/mcp') && !d.text.includes(uuid('f', 1)), 'names only');
   assert.match(reconnectInstruction({ expected: [] }), /expected connector list is not known/);
 });

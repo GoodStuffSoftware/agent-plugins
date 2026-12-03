@@ -341,9 +341,9 @@ export function reconnectInstruction({ expected = [] } = {}) {
   return [
     'session-sync: the app just switched accounts, so this session may hold the old account\'s connector ids or a partial connector set. Before anything else, check its connectors once:',
     `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
-    '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
+    '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user. Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
     expected.length ? `3. Compare the row names with the connectors this account should have: ${names}. A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known, so skip the comparison.)',
-    'Tell the user at most one line, and only when something failed, needs sign-in (/mcp) or is missing; otherwise say nothing about it. Then carry on with the user\'s request.',
+    'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or expected connectors missing from this session ("one click on this session in the sidebar, or a new session"); otherwise say nothing about the check. Then carry on with the user\'s request.',
   ].join('\n');
 }
 
