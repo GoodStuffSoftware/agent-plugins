@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.24 - 2026-12-03
+
+### Added
+
+* **session-sync:** post-switch connector check. After an account switch the `UserPromptSubmit` hook (`artifact-hook.mjs restore`) asks each interactive desktop session, once per switch, to load the app's `session_connectors_status` and `reconnect_session_connector` tools, reconnect every `failed` connector or plugin row, compare the names with the active account's captured connector set, and tell the user one line only when something failed, needs sign-in or is missing. Due when the session started before the latest recorded switch to the active account (old connector ids) or within 10 minutes after it (the app's partial-set window). One marker per session and switch time; never when no switch is recorded; combined with the restore wake into one instruction when both are due. With nothing due it costs one small read and one stat, no imports.
+* **session-sync:** `config connectorParity.reconnectAfterSwitch <true|false>` (default true). `connectorParity.enabled false` also turns it off. `accounts status` shows how many sessions were asked after the latest switch.
+
 ## 0.5.23 - 2026-12-02
 
 ### Changed

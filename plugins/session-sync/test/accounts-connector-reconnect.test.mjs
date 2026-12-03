@@ -1,0 +1,175 @@
+/**
+ * 0.5.24: the post-switch connector check (connrestore.mjs reconnectCheck, `artifact-hook.mjs restore`): which sessions are asked, once per switch,
+ * the instruction text, the combined text with the restore wake, the config switch and the level-0 cost. Fixture roots only.
+ */
+
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, rmSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { reconnectCheck, reconnectInstruction, combineInstructions, restoreWake } from '../lib/accounts/connrestore.mjs';
+import { reconnectQuiet, reconnectAskedCount } from '../lib/accounts/restore-due.mjs';
+import { makeRoot, uuid, addFolder, putRecord } from './fixtures/store.mjs';
+import { cworld, cleanupWorlds, A as CA, B as CB, OB as COB } from './fixtures/cliworld.mjs';
+
+const A = uuid('a', 1); const B = uuid('b', 1);
+const OB = uuid('2', 2);
+const HOOK = fileURLToPath(new URL('../lib/artifact-hook.mjs', import.meta.url));
+const MIN = 60_000;
+const roots = [];
+afterEach(() => { for (const d of roots.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+test.after(() => cleanupWorlds());
+
+const C1 = { name: 'Gmail', url: 'https://gmail.example.test/mcp' };
+const C2 = { name: 'Drive', url: 'https://drive.example.test/mcp' };
+const entry = (conns, over = {}) => ({ org: null, capturedAt: '2026-01-15T00:00:00.000Z', eventAt: '2026-01-15T00:00:00.000Z', sessionId: 'local_x', serverCount: conns.length, settled: true, withheld: false, connectors: conns, ...over });
+const iso = (ms) => new Date(ms).toISOString();
+
+/** A root where B is the signed-in account (switched to at `sw`), with its connector set, and the sessions n = 1.. as records of B. */
+function world({ switchedAgo = 60 * MIN } = {}) {
+  const r = makeRoot('reconn');
+  roots.push(r.root);
+  const now = r.ctx.now();
+  const sw = now - switchedAgo;
+  writeFileSync(join(r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: {
+    [A]: entry([{ ...C1, uuid: uuid('e', 1) }, { ...C2, uuid: uuid('e', 2) }]),
+    [B]: entry([{ ...C2, uuid: uuid('f', 2) }, { ...C1, uuid: uuid('f', 1) }], { org: OB }),
+  } }));
+  const setHistory = (at) => writeFileSync(join(r.acc, 'switch-history.json'), JSON.stringify([{ at: iso(at - 600 * MIN), acct: A }, { at: iso(at), acct: B }]));
+  setHistory(sw);
+  const folder = addFolder(r.store, B, OB);
+  const w = { r, ctx: r.ctx, now, sw, folder, setHistory };
+  /** n: a session of B whose record says it started `startedMs` (absolute). Its CLI session id is the one the check is given. */
+  w.session = (n, startedMs, over = {}) => { putRecord(folder.path, n, { createdAt: iso(startedMs), ...over }); return uuid('d', n); };
+  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, ...o });
+  return w;
+}
+
+test('a session that started before the switch is asked once; a second prompt is not asked again', async () => {
+  const w = world();
+  const sid = w.session(1, w.sw - 120 * MIN);
+  const d = await w.check(sid);
+  assert.equal(d.act, true, d.reason);
+  assert.equal((await w.check(sid)).act, false);
+  assert.equal((await w.check(sid)).reason, 'already-asked');
+  assert.equal(reconnectQuiet(w.r.acc, sid, w.now), true, 'the hook level 0 sees the marker');
+  assert.equal(reconnectAskedCount(w.r.acc, w.sw), 1);
+});
+
+test('a session that started 5 minutes after the switch is asked once; one that started an hour after is not', async () => {
+  const w = world({ switchedAgo: 120 * MIN });
+  const near = w.session(1, w.sw + 5 * MIN);
+  assert.equal((await w.check(near)).act, true);
+  assert.equal((await w.check(near)).act, false);
+  const late = w.session(2, w.sw + 60 * MIN);
+  const d = await w.check(late);
+  assert.equal(d.act, false);
+  assert.equal(d.reason, 'started-later');
+  assert.equal(reconnectQuiet(w.r.acc, late, w.now), true, 'a not-due session is decided for good: level 0 exits');
+  assert.equal(reconnectAskedCount(w.r.acc, w.sw), 1);
+});
+
+test('a newer switch re-arms the session', async () => {
+  const w = world();
+  const sid = w.session(1, w.sw - 120 * MIN);
+  assert.equal((await w.check(sid)).act, true);
+  assert.equal((await w.check(sid)).act, false);
+  w.setHistory(w.now - 5 * MIN);
+  assert.equal(reconnectQuiet(w.r.acc, sid, w.now), false, 'a new switch time has no marker yet');
+  assert.equal((await w.check(sid)).act, true);
+});
+
+test('no switch recorded, a single history entry, or a history that does not end at the active account: never fires', async () => {
+  const w = world();
+  const sid = w.session(1, w.sw - 120 * MIN);
+  rmSync(join(w.r.acc, 'switch-history.json'));
+  assert.equal((await w.check(sid)).reason, 'no-switch');
+  assert.equal(reconnectQuiet(w.r.acc, sid, w.now), true);
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: iso(w.sw), acct: B }]));
+  assert.equal((await w.check(sid)).reason, 'no-switch');
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: iso(w.sw - 60 * MIN), acct: B }, { at: iso(w.sw), acct: A }]));
+  assert.equal((await w.check(sid)).reason, 'switch-unrecorded');
+  assert.deepEqual(readdirSync(w.r.acc).filter((n) => n.startsWith('reconnect-')), []);
+});
+
+test('config off: reconnectAfterSwitch false and parity disabled never fire and write no marker', async () => {
+  const w = world();
+  const sid = w.session(1, w.sw - 120 * MIN);
+  assert.equal((await w.check(sid, { cfg: { connectorParity: { reconnectAfterSwitch: false } } })).reason, 'disabled');
+  assert.equal((await w.check(sid, { cfg: { connectorParity: { enabled: false } } })).reason, 'disabled');
+  assert.deepEqual(readdirSync(w.r.acc).filter((n) => n.startsWith('reconnect-')), []);
+  assert.equal((await w.check(sid)).act, true, 'default on');
+});
+
+test('a session the app does not list as interactive (scheduled, archived, unknown id) is not asked', async () => {
+  const w = world();
+  const sched = w.session(1, w.sw - 120 * MIN, { scheduledTaskId: 'task-1' });
+  assert.equal((await w.check(sched)).reason, 'not-interactive');
+  const arch = w.session(2, w.sw - 120 * MIN, { isArchived: true });
+  assert.equal((await w.check(arch)).reason, 'not-interactive');
+  assert.equal((await w.check(uuid('d', 77))).reason, 'not-interactive');
+  assert.equal(reconnectAskedCount(w.r.acc, w.sw), 0);
+});
+
+test('the instruction: tools line, reconnect rule, never set_session_connector_enabled, the expected names, one line to the user', async () => {
+  const w = world();
+  const d = await w.check(w.session(1, w.sw - 120 * MIN));
+  assert.match(d.text, /select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector/);
+  assert.match(d.text, /status "failed" and kind "connector" or "plugin", call reconnect_session_connector/);
+  assert.match(d.text, /Never call set_session_connector_enabled/);
+  assert.match(d.text, /needs_auth rows except to name them/);
+  assert.match(d.text, /should have: Drive, Gmail|should have: Gmail, Drive/);
+  assert.match(d.text, /at most one line/);
+  assert.ok(!d.text.includes('example.test/mcp') && !d.text.includes(uuid('f', 1)), 'names only');
+  assert.match(reconnectInstruction({ expected: [] }), /expected connector list is not known/);
+});
+
+test('combined: when the restore wake is due too, the hook sends one instruction, check first', async () => {
+  const w = world();
+  const sid = w.session(1, w.sw - 120 * MIN);
+  const rc = await w.check(sid);
+  // account B lacks nothing here; build the restore side from a gap: A has Gmail, B only Drive
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: {
+    [A]: entry([{ ...C1, uuid: uuid('e', 1) }, { ...C2, uuid: uuid('e', 2) }]), [B]: entry([{ ...C2, uuid: uuid('f', 2) }], { org: OB }) } }));
+  const cfg = { artifactShare: { emails: { aaaaaaaa: 'ay@example.test', bbbbbbbb: 'bee@example.test' } } };
+  const shareState = { browsers: { pane: { email: 'bee@example.test', at: '2026-12-01T00:00:00.000Z' } } };
+  const rs = await restoreWake({ ctx: w.ctx, cfg, active: B, shareState, sessionCheck: async () => true, now: w.now });
+  assert.equal(rs.act, true, rs.reason);
+  const text = combineInstructions(rc.text, rs.text);
+  assert.ok(text.indexOf('session_connectors_status') < text.indexOf('restore-connectors skill'), 'check before restore');
+  assert.equal(text.split('session-sync: the app just switched').length, 2);
+  assert.match(text, /only then, this second item/);
+});
+
+test('hook: a due session gets one additionalContext once; the second prompt prints nothing; config off prints nothing; slash prompt prints nothing', () => {
+  const w = cworld({ config: { accountLink: 'off' }, accounts: 2, records: 1 });
+  const now = Date.now();
+  const sw = now - 30 * MIN;
+  const home = w.home;
+  const env = { ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config'), SESSION_SYNC_TEST_APP_STATE: w.appFile };
+  w.setApp({ running: true, signedIn: CB });
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(join(w.acc, 'switch-history.json'), JSON.stringify([{ at: iso(sw - 600 * MIN), acct: CA }, { at: iso(sw), acct: CB }]));
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: entry([{ ...C1, uuid: uuid('e', 1) }]), [CB]: entry([{ ...C1, uuid: uuid('f', 1) }], { org: COB }) } }));
+  putRecord(w.fB.path, 9, { createdAt: iso(sw - 3600_000) });
+  const sid = uuid('d', 9);
+  const run = (payload) => spawnSync(process.execPath, [HOOK, 'restore'], { input: JSON.stringify(payload), encoding: 'utf8', timeout: 30000, windowsHide: true, env });
+  let r = run({ session_id: sid, prompt: '/clear' });
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  r = run({ session_id: sid, prompt: 'hello' });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  assert.match(out.hookSpecificOutput.additionalContext, /session_connectors_status/);
+  r = run({ session_id: sid, prompt: 'again' });
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+  assert.equal(existsSync(join(w.acc, 'reconnect-x.json')), false);
+  // config off
+  writeFileSync(join(w.stateDir, 'config.json'), JSON.stringify({ notifications: false, connectorParity: { reconnectAfterSwitch: false } }));
+  const sid2 = uuid('d', 8);
+  putRecord(w.fB.path, 8, { createdAt: iso(sw - 3600_000) });
+  r = run({ session_id: sid2, prompt: 'hello' });
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
+});

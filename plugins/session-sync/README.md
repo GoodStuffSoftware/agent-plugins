@@ -268,6 +268,15 @@ Connectors belong to the claude.ai account and organization. After a switch to a
 * **After a switch.** The SessionStart hook says once per switch how many connectors the account has and which sessions still hold old connector ids (`accounts connector-stale`); each needs one click in the sidebar, no restart. `accounts bus-failures` lists sessions whose Deckhand bus calls failed since the switch so they can redo their updates. `accounts connector-waive <name>` accepts a gap on purpose.
 * **Config.** `config connectorParity.enabled|staleDays|busUrls` (default on, 7 days, the Deckhand bus URL). Adding a connector needs a sign-in; the plugin cannot do that for you.
 
+### Post-switch connector check (0.5.24)
+
+Right after a desktop account switch the app can announce a partial connector set (its log says `ensureAllConfiguredConnected timed out`), and sessions opened before the switch keep the old account's connector ids. Nothing in the app forces a reconnect, but every Code-tab session has two app tools: `session_connectors_status` and `reconnect_session_connector`. The `UserPromptSubmit` hook (`artifact-hook.mjs restore`) therefore asks each affected interactive session, once per switch, to run them.
+
+* **Which sessions.** Interactive desktop sessions only (never scheduled, headless or CLI-only). Due once per switch when the session started before the latest recorded switch to the active account, or within 10 minutes after it (session start is the `createdAt` of its record). One marker per session and switch time (`accounts/reconnect-<hash>.json`); no switch recorded (fewer than two entries in `switch-history.json`): never.
+* **What the session is told.** Load the two tools with ToolSearch, call `session_connectors_status`, call `reconnect_session_connector` for each `failed` row of kind `connector` or `plugin`, never `set_session_connector_enabled`, never touch `needs_auth` rows except to name them, compare the names with the connectors the active account was captured with and treat a missing one as "one click in the sidebar, or a new session", tell the user one line only when something failed, needs sign-in or is missing. When the restore wake is due in the same prompt, one combined instruction (check first, then the restore).
+* **Cost.** With nothing due: one small read (`switch-history.json`) and one stat, no module imports. Any error exits 0 silently.
+* **Config.** `config connectorParity.reconnectAfterSwitch <true|false>` (default true). `connectorParity.enabled false` turns it off too. `accounts status` shows how many sessions were asked after the latest switch.
+
 ### Automatic connector restore (0.5.22)
 
 0.5.21 made the missing connectors visible and fixable on request. 0.5.22 lets the plugin ask for the fix by itself, and remember the answers.
