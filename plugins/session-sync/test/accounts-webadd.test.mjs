@@ -161,7 +161,7 @@ test('webRoute: the same org with another email, or a non claude.ai login, is no
   assert.match(key.reason, /not a claude\.ai sign-in/);
 });
 
-test('addWeb: "Stopped waiting" with exit 0 is timed-out, not success; the child gets BROWSER=none', async () => {
+test('addWeb: "Stopped waiting" with exit 0 is timed-out, not success', async () => {
   const f = logFile(); process.env.FAKE_WEB_LOG = f; process.env.FAKE_WEB_MODE = 'stopped';
   try {
     const r = await addWeb({ name: 'Gmail', url: 'https://gmail.example.test/mcp' }, { claude: FAKE });
