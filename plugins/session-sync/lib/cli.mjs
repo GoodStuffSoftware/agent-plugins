@@ -53,7 +53,7 @@ import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount } from './accounts/restore-due.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
-import { webRoute, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
+import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';

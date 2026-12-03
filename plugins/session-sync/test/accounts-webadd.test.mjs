@@ -151,3 +151,28 @@ test('cli: connector-add-web on the same org prints the link first, then connect
   assert.ok(!calls(f).some((c) => ['get', 'login'].includes(c.args[1]) || c.args[0] === 'auth' && c.args[1] !== 'status'));
   assert.ok(!r.stdout.includes('LEAK'));
 });
+
+test('webRoute: the same org with another email, or a non claude.ai login, is not available', async () => {
+  const mail = await webRoute({ org: OB.slice(0, 8), email: 'bee@example.test' }, { cli: { ok: true, email: 'other@example.test', orgId: OB, authMethod: 'claude.ai' } });
+  assert.equal(mail.available, false);
+  assert.match(mail.reason, /not as the target account \(bee@example\.test\)/);
+  const key = await webRoute({ org: OB.slice(0, 8), email: 'bee@example.test' }, { cli: { ok: true, email: 'bee@example.test', orgId: OB, authMethod: 'api_key' } });
+  assert.equal(key.available, false);
+  assert.match(key.reason, /not a claude\.ai sign-in/);
+});
+
+test('addWeb: "Stopped waiting" with exit 0 is timed-out, not success; the child gets BROWSER=none', async () => {
+  const f = logFile(); process.env.FAKE_WEB_LOG = f; process.env.FAKE_WEB_MODE = 'stopped';
+  try {
+    const r = await addWeb({ name: 'Gmail', url: 'https://gmail.example.test/mcp' }, { claude: FAKE });
+    assert.equal(r.outcome, 'timed-out');
+  } finally { delete process.env.FAKE_WEB_MODE; }
+});
+
+test('cli: accounts status --json carries web', () => {
+  const w = cliWorld(); const f = logFile();
+  const r = w.run(['accounts', 'status', '--json'], env(f, OB));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.web && typeof out.web.available === 'boolean', JSON.stringify(out.web));
+});

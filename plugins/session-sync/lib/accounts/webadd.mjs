@@ -7,7 +7,7 @@
  * target account's org.
  *
  * Only email, orgId and authMethod are read from `auth status`; nothing else is kept, stored or printed. The commands run hidden with piped stdio
- * (stdin too: with no terminal the CLI prints a link instead of opening a browser). The link is handed to the caller; this module never opens it.
+ * (stdin too, and BROWSER=none; the docs say the CLI usually opens a browser, so whether piped stdio stops that is NOT verified against the real CLI). The link is handed to the caller; this module never opens it.
  * `claude mcp login`, `mcp get`, `auth login` and `auth logout` are never run. The binary is found like local entries do (SESSION_SYNC_CLAUDE overrides).
  */
 
@@ -43,6 +43,10 @@ export async function webRoute(target = {}, o = {}) {
   const out = { ...base, cliEmail: cli.email ?? null, cliOrg: id8(cli.orgId) };
   if (!target.org) return { ...out, reason: 'the target account\'s org is not known, so a link add cannot be checked against it' };
   if (!cli.orgId) return { ...out, reason: 'the claude CLI did not report an org, so a link add cannot be checked' };
+  if (cli.authMethod && lower(cli.authMethod) !== 'claude.ai') return { ...out, reason: `the claude CLI login is not a claude.ai sign-in (${cli.authMethod}), so connectors would not load there` };
+  if (target.email && cli.email && lower(cli.email) !== lower(target.email)) {
+    return { ...out, reason: `the claude CLI is signed in as ${cli.email} (org ${id8(cli.orgId)}), not as the target account (${target.email}), so a --web add would land on that other account` };
+  }
   if (lower(cli.orgId).slice(0, 8) !== lower(target.org).slice(0, 8)) {
     return { ...out, reason: `the claude CLI is signed in as ${cli.email ?? 'another account'} (org ${id8(cli.orgId)}), not as the target account${target.email ? ` (${target.email})` : ''}, so a --web add would land on that other account` };
   }
@@ -52,7 +56,7 @@ export async function webRoute(target = {}, o = {}) {
 /** The `web` object for an account id (its org from the captured set, else the app's own folder) for `ready` and `status`. Never throws. */
 export async function webForAccount(ctx, acct, o = {}) {
   let org = null;
-  try { org = (readSets(ctx).accounts[lower(acct)]?.org) ?? ownOrgOf(ctx, lower(acct)); } catch { org = null; }
+  try { org = ownOrgOf(ctx, lower(acct)) ?? (readSets(ctx).accounts[lower(acct)]?.org); } catch { org = null; }
   try { return await webRoute({ org, email: o.email ?? null, acct: id8(acct) }, o); } catch (e) { return { available: false, cliEmail: null, cliOrg: null, reason: `not checked: ${String(e?.message ?? e).slice(0, 100)}` }; }
 }
 
@@ -99,7 +103,8 @@ export function addWeb({ name, url }, o = {}) {
     if (!c) return resolve({ ...done0, error: 'no claude command (SESSION_SYNC_CLAUDE is empty)' });
     const args = ['mcp', 'add', '--web', name, url];
     let argv = [...c.pre, ...args];
-    const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['pipe', 'pipe', 'pipe'] };
+    // BROWSER=none: best effort so a CLI that honours it does not launch a browser; the docs say --web usually opens one, so this is not verified against the real CLI.
+    const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...(o.env ?? process.env), BROWSER: 'none' } };
     if (c.shim) {
       if (!SAFE_SHIM.test(c.shim) || args.some((a) => !SAFE_ARG.test(a))) return resolve({ ...done0, error: 'refused: the claude shim path or an argument holds a character that is not safe for cmd.exe' });
       argv = ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`];
@@ -109,7 +114,8 @@ export function addWeb({ name, url }, o = {}) {
     const end = (r) => {
       if (done) return; done = true; clearTimeout(timer);
       const said = /\b(?:now |already )?connected\b/i.test(text.replace(/\bnot (?:yet )?connected\b/gi, ''));
-      const outcome = r.timedOut ? 'timed-out' : r.status === 0 ? (said ? 'connected' : link ? 'exited-after-link' : 'failed') : 'failed';
+      const stopped = /stopped waiting|timed out|did not (?:finish|complete)/i.test(text);
+      const outcome = (r.timedOut || stopped) ? 'timed-out' : r.status === 0 ? (said ? 'connected' : link ? 'exited-after-link' : 'failed') : 'failed';
       resolve({ ...done0, link, outcome, status: r.status ?? null, error: r.error ?? (outcome === 'failed' ? (r.status === 0 ? 'ended with no link and no sign of a connection' : `exit ${r.status}`) : null) });
     };
     const take = (d) => {

@@ -51,7 +51,7 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-approve [--standing]
 
 Add `--standing` only when the user says "always" (or equivalent). Without it the approval covers this switch only. `connector-approve --list` shows what is saved; `connector-approve --remove` (with `--provider <name>` for one provider account) undoes it. Never save a provider account the user did not name.
 
-Ask the user in chat, one question: "Add these N connectors (name list) to <email> (org <org>) in the app's browser pane? I stop at any password, code, payment, upgrade, admin prompt or account chooser and hand that step to you. Two answers I need with the yes: (a) if this account has more than one org, the org NAME to use; (b) the account to allow at a provider consent screen (for example the Google account for Gmail or Drive), which need not be <email>. With no provider account named, I stop at every provider consent screen."
+Ask the user in chat, one question (when `web.available` is true, say the connectors are added by sign-in links, one click each, instead of the pane): "Add these N connectors (name list) to <email> (org <org>) in the app's browser pane? I stop at any password, code, payment, upgrade, admin prompt or account chooser and hand that step to you. Two answers I need with the yes: (a) if this account has more than one org, the org NAME to use; (b) the account to allow at a provider consent screen (for example the Google account for Gmail or Drive), which need not be <email>. With no provider account named, I stop at every provider consent screen."
 
 A yes covers that list for this switch only; do not ask again for the same switch. A no: print the manual fallback (end of this file) and stop.
 

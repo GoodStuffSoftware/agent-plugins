@@ -13,6 +13,7 @@ if (a[0] === 'mcp' && a[1] === 'add' && a[2] === '--web') {
   if (mode === 'nolink') { console.log('nothing to do'); process.exit(0); }
   console.log(`Open https://claude.ai/customize/connectors?add=${encodeURIComponent(a[3])}. to connect ${a[3]}`);
   if (mode === 'exit-link') process.exit(0);
+  if (mode === 'stopped') { console.log('Stopped waiting after 10 minutes'); process.exit(0); }
   if (mode === 'hang') setTimeout(() => process.exit(0), 60000);
   else setTimeout(() => { console.log(`${a[3]} is now connected`); process.exit(0); }, 300);
 } else { console.error('refused by the fake'); process.exit(9); }
