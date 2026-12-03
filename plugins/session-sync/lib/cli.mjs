@@ -53,6 +53,7 @@ import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount } from './accounts/restore-due.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
+import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
@@ -860,6 +861,13 @@ async function restorePlanCommand(ctx, args) {
   const i = args.indexOf('--to');
   let target;
   try { if (i >= 0) target = resolveWaiverAccount(ctx, args[i + 1]); } catch (e) { console.error(String(e?.message ?? e)); return 2; }
+  const { r, web } = await planWithWeb(ctx, target);
+  emit({ ok: true, command: 'connectors-restore-plan', ...r, web }, [...formatRestorePlan(r), webLine(web)]);
+  return 0;
+}
+
+/** The restore plan plus the `web` object (0.5.25): whether `claude mcp add --web` would land on the target account. Reads only email, orgId, authMethod. */
+async function planWithWeb(ctx, target) {
   const A = await import('./artifacts.mjs');
   let email = null; let shareState = null;
   const cfg = loadConfig();
@@ -867,8 +875,27 @@ async function restorePlanCommand(ctx, args) {
   try { email = active ? A.emailOf(cfg.artifactShare?.emails ?? {}, active) : null; } catch { email = null; }
   try { shareState = A.readShareState(A.QUEUE_DIR); } catch { shareState = null; }
   const r = restorePlan(ctx, { target, email, shareState });
-  emit({ ok: true, command: 'connectors-restore-plan', ...r }, formatRestorePlan(r));
-  return 0;
+  const web = await webRoute({ org: r.org, email: r.email, acct: r.target }, { claudePath: readLocalRecord(ctx).claudePath });
+  return { r, web };
+}
+
+/**
+ * 0.5.25: `accounts connector-add-web <name> [--json]`: `claude mcp add --web <name> <url>` for one item of the current restore plan, only when the
+ * CLI's login is the target account. Prints the first https link as soon as the child prints it (the user opens it; this never does), then waits for
+ * the child's own poll and says connected or timed out. With --json: one line {"link"} when it appears, then the result.
+ */
+async function connectorAddWebCommand(ctx, args) {
+  const name = args.find((a) => !a.startsWith('--'));
+  const fail = (msg) => { emit({ ok: false, command: 'connector-add-web', error: msg }, [`accounts connector-add-web: ${msg}`]); return 2; };
+  if (!name) return fail('Usage: accounts connector-add-web <name> [--json]');
+  const { r, web } = await planWithWeb(ctx, undefined);
+  const pick = pickItem(r, web, name);
+  if (!pick.ok) return fail(pick.error);
+  const res = await addWeb(pick, { claudePath: readLocalRecord(ctx).claudePath,
+    onLink: (link) => console.log(jsonOut ? JSON.stringify({ command: 'connector-add-web', name: pick.name, link }) : `Open this link in a browser signed in as ${r.email ?? 'the target account'}: ${link}`) });
+  const said = { connected: `${pick.name}: connected. Reload plugins or start a new session to use it.`, 'exited-after-link': `${pick.name}: the command ended after printing the link; finish connecting at the link, then reload.`, 'timed-out': `${pick.name}: timed out before it was connected.`, failed: `${pick.name}: failed (${res.error}).` }[res.outcome];
+  emit({ ok: res.outcome === 'connected' || res.outcome === 'exited-after-link', command: 'connector-add-web', name: pick.name, outcome: res.outcome, link: res.link, status: res.status, error: res.error }, [said]);
+  return res.outcome === 'connected' || res.outcome === 'exited-after-link' ? 0 : 1;
 }
 
 /** `accounts connector-stale [--days n] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set. */
@@ -1072,6 +1099,9 @@ async function accountsCommand(sub, args) {
       const sw = newestSwitchMs(ctx.acc);
       if (sw) { st.connectorCheck = { switchAt: new Date(sw).toISOString(), sessionsAsked: reconnectAskedCount(ctx.acc, sw) }; lines.push(`Connector check after the latest switch: ${st.connectorCheck.sessionsAsked} session(s) asked.`); }
     } catch { /* a status line, never a failure */ }
+    try {   // 0.5.25: would a link add (claude mcp add --web) land on the signed-in account?
+      if (st.app.signedIn) { st.web = await webForAccount(ctx, st.app.signedIn, { claudePath: readLocalRecord(ctx).claudePath }); lines.push(webLine(st.web)); }
+    } catch { /* a status line, never a failure */ }
     if (remote) lines.push(remote.checked ? `Remote check: ${remote.ids} record(s), ${remote.duplicates} duplicate(s)${remote.neverPushed ? ' (nothing has been pushed yet)' : ''}.` : `Remote check not run: ${remote.reason}.`);
     emit({ command: 'status', ...st, ...(remote ? { remoteCheck: remote } : {}) }, lines);
     return 0;
@@ -1219,6 +1249,7 @@ async function accountsCommand(sub, args) {
 
   // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
   if (sub === 'connectors') return connectorsCommand(ctx, args);
+  if (sub === 'connector-add-web') return connectorAddWebCommand(ctx, args);
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
   if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
@@ -1281,7 +1312,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 

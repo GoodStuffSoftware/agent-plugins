@@ -151,6 +151,28 @@ test('the instruction: tools line, reconnect rule, never set_session_connector_e
   assert.match(reconnectInstruction({ expected: [] }), /expected connector list is not known/);
 });
 
+test('0.5.25: local entries from the local-entry state are re-dialed by ToolSearch by name; other user rows are ignored; no state, no rule', async () => {
+  const w = world();
+  writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { bus: { url: 'https://bus.example.test/mcp' }, 'grocery-run': { url: 'https://g.example.test/mcp' } } }));
+  const d = await w.check(w.session(1, w.sw - 120 * MIN));
+  assert.match(d.text, /kind "user" named bus, grocery-run, run one ToolSearch whose query contains that name/);
+  assert.match(d.text, /Other failed user rows are not yours/);
+  assert.match(d.text, /needs_auth rows except to name them/);
+  assert.ok(!d.text.includes('example.test/mcp'), 'names only');
+  const w2 = world();
+  assert.doesNotMatch((await w2.check(w2.session(1, w2.sw - 120 * MIN))).text, /kind "user"/);
+  assert.match(reconnectInstruction({ expected: [], local: ['x1'] }), /kind "user" named x1,/);
+});
+
+test('0.5.25: step 3 counts an expected connector as present when a row has its name OR the session has mcp__<name>__* tools (visualize)', async () => {
+  const w = world();
+  const d = await w.check(w.session(1, w.sw - 120 * MIN));
+  assert.match(d.text, /One counts as present when a row has its name or this session already has tools named mcp__<name>__\*/);
+  const t = reconnectInstruction({ expected: ['visualize', 'Gmail'] });
+  assert.match(t, /should have: visualize, Gmail\. One counts as present when a row has its name or this session already has tools named mcp__<name>__\*/);
+  assert.match(t, /A missing one means/);
+});
+
 test('combined: when the restore wake is due too, the hook sends one instruction, check first', async () => {
   const w = world();
   const sid = w.session(1, w.sw - 120 * MIN);
