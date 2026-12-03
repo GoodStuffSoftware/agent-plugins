@@ -91,7 +91,28 @@ test('no switch recorded, a single history entry, or a history that does not end
   assert.equal((await w.check(sid)).reason, 'no-switch');
   writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: iso(w.sw - 60 * MIN), acct: B }, { at: iso(w.sw), acct: A }]));
   assert.equal((await w.check(sid)).reason, 'switch-unrecorded');
-  assert.deepEqual(readdirSync(w.r.acc).filter((n) => n.startsWith('reconnect-')), []);
+  assert.equal(reconnectQuiet(w.r.acc, sid, w.now), true, 'a retry marker holds level 0 quiet for 5 minutes');
+  assert.equal(reconnectAskedCount(w.r.acc, w.sw), 0);
+  // once the switch is recorded and the retry time has passed, the session is asked (a skip marker never blocks the asked write)
+  w.setHistory(w.sw);
+  const later = w.now + 6 * MIN;
+  assert.equal((await w.check(sid, { now: later })).act, true);
+  assert.equal(reconnectAskedCount(w.r.acc, w.sw), 1);
+});
+
+test('a skip marker (record not found yet) never blocks a later asked write; after the window the skip is final', async () => {
+  const w = world({ switchedAgo: 8 * MIN });
+  const sid = uuid('d', 31);
+  assert.equal((await w.check(sid)).reason, 'not-interactive');
+  w.session(31, w.sw - 30 * MIN);
+  const later = w.now + 6 * MIN;
+  assert.equal(reconnectQuiet(w.r.acc, sid, later), false, 'retry time passed');
+  assert.equal((await w.check(sid, { now: later })).act, true);
+  assert.equal((await w.check(sid, { now: later })).reason, 'already-asked');
+  const w2 = world({ switchedAgo: 120 * MIN });
+  const gone = uuid('d', 32);
+  assert.equal((await w2.check(gone)).reason, 'not-interactive');
+  assert.equal(reconnectQuiet(w2.r.acc, gone, w2.now + 10 * 86400000), true, 'past the window the skip is for good');
 });
 
 test('config off: reconnectAfterSwitch false and parity disabled never fire and write no marker', async () => {
@@ -169,7 +190,7 @@ test('hook: a due session gets one additionalContext once; the second prompt pri
   assert.match(out.hookSpecificOutput.additionalContext, /session_connectors_status/);
   r = run({ session_id: sid, prompt: 'again' });
   assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
-  assert.equal(existsSync(join(w.acc, 'reconnect-x.json')), false);
+  assert.equal(readdirSync(w.acc).filter((n) => /^reconnect-[0-9a-f]{16}.json$/.test(n)).length, 1, 'one marker for the one session');
   // config off
   writeFileSync(join(w.stateDir, 'config.json'), JSON.stringify({ notifications: false, connectorParity: { reconnectAfterSwitch: false } }));
   const sid2 = uuid('d', 8);

@@ -310,15 +310,18 @@ export async function reconnectCheck(o = {}) {
   const sid = o.sessionKey;
   if (!sid) return { act: false, reason: 'no-session' };
   const active = lower(o.active !== undefined ? o.active : await activeAccount());
-  if (!active) return { act: false, reason: 'no-active' };
   const sw = newestSwitchMs(ctx.acc);
   if (!sw) return { act: false, reason: 'no-switch' };
+  // a "not due yet" answer leaves a skip marker that holds for RECONNECT_RETRY_MS, so level 0 goes quiet and the full path runs at most every 5 minutes
+  if (!active) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'no-active' }; }
   const sh = latestSwitchTo(ctx, active);
-  if (!sh.current || sh.at !== sw) return { act: false, reason: 'switch-unrecorded' };   // the app's account is not the newest entry: try again once it is recorded
+  if (!sh.current || sh.at !== sw) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'switch-unrecorded' }; }   // the app's account is not the newest entry: try again once it is recorded
   const { recordForCliSession, interactiveSession } = await import('./rcrestore.mjs');
   const found = recordForCliSession(ctx, active, sid);
   if (!found || !interactiveSession(found.rec)) {
-    writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now);
+    // not found: retry every 5 minutes while a new session's record may still appear (the window), then for good
+    const late = now > sw + RECONNECT_WINDOW_MS + RECONNECT_RETRY_MS;
+    writeReconnectMarker(ctx.acc, sid, sw, 'skip', late ? null : now + RECONNECT_RETRY_MS, now);
     return { act: false, reason: 'not-interactive' };
   }
   const c = found.rec.createdAt;

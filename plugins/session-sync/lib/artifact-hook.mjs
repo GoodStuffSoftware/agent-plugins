@@ -69,7 +69,7 @@ try {
     const sid = typeof input.session_id === 'string' ? input.session_id : '';
     // Level 0: nothing is imported or read before these exits. A switched-off feature, then the marker the last "nothing to do" decision left
     // (accounts/restore-due.json: same stat signature of the three files it read; level, parked and backoff accounts all land here).
-    // 0.5.24: the post-switch connector check (reconnect) rides the same hook; its level 0 is one small read (switch-history.json) and one stat.
+    // 0.5.24: the post-switch connector check (reconnect) rides the same hook; its level 0 is two small reads (switch-history.json and the session's marker file), no imports.
     const acc = join(STATE_DIR, 'accounts');
     const cp = prompt && sid && !prompt.startsWith('/') ? loadConfig().connectorParity : null;
     if (cp && cp.enabled !== false) {
@@ -81,7 +81,9 @@ try {
         const ctx = makeCtx();
         const cfg = loadConfig();
         const rc = reconnectDue ? await reconnectCheck({ ctx, cfg, sessionKey: sid }) : { act: false };
-        const d = restoreDue ? await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }) : { act: false };
+        let d = { act: false };
+        // a restore failure must not swallow the connector check whose marker is already spent
+        if (restoreDue) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }
         if (rc.act) log(`connector-reconnect: instruction given to session ${sid.slice(0, 8)}`);
         if (d.act) log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
         const text = rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '';

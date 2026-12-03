@@ -69,8 +69,17 @@ export function reconnectQuiet(acc, sid, now = Date.now()) {
 export function writeReconnectMarker(acc, sid, sw, d, until, now, exclusive = false) {
   try {
     mkdirSync(acc, { recursive: true });
-    writeFileSync(reconnectMarkerFile(acc, sid, sw), JSON.stringify({ v: 1, sw, d, until: until ?? null, at: now }), exclusive ? { flag: 'wx' } : undefined);
-    return true;
+    const file = reconnectMarkerFile(acc, sid, sw);
+    const body = JSON.stringify({ v: 1, sw, d, until: until ?? null, at: now });
+    try { writeFileSync(file, body, exclusive ? { flag: 'wx' } : undefined); return true; } catch (e) {
+      if (!exclusive || e?.code !== 'EEXIST') return false;
+      // an earlier "not due yet" (skip) marker never blocks the asked write; an asked marker does
+      let prev = null;
+      try { prev = JSON.parse(readFileSync(file, 'utf8')); } catch { /* unreadable: leave it */ }
+      if (prev?.d !== 'skip') return false;
+      writeFileSync(file, body);
+      return true;
+    }
   } catch { return false; }
 }
 
