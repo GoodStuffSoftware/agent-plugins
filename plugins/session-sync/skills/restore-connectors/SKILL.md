@@ -55,6 +55,8 @@ Ask the user in chat, one question: "Add these N connectors (name list) to <emai
 
 A yes covers that list for this switch only; do not ask again for the same switch. A no: print the manual fallback (end of this file) and stop.
 
+**Link route (0.5.25), ahead of the pane route.** The restore plan also carries a `web` object (`available`, `cliEmail`, `cliOrg`, `reason`). When `web.available` is true (the CLI is signed in as the target account), the same once-per-switch ask covers it: run `node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts connector-add-web <name>` per item that has a usable url, in the background (one command per item; each prints a link, then waits for the add to finish). Give the user the links: one click each, in a browser signed in as `email`. Never open a link yourself and never run `claude mcp add --web` directly. Items the command refuses (hidden url) and any item still missing afterwards go to the pane route. When `web.available` is false, keep the pane route and say the `web.reason` in one line.
+
 Use the pane only when `browser` is `pane` and the email the pane is signed in as equals `email`. If `browser` is null, or the pane email differs from `email` (compare after reading the pane's account menu in step 3), do not sign in, switch or add anything: print the manual fallback.
 
 ## 3. Add the connectors (background browser subagent)

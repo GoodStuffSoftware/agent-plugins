@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.25 - 2026-12-03
+
+### Added
+
+* **session-sync:** `accounts connector-add-web <name>`: adds one missing restore-plan item with `claude mcp add --web <name> <url>` (stdio piped, never a TTY, so the CLI prints a sign-in link instead of opening a browser; `windowsHide`). It prints the first https link as soon as it appears, never opens it, then waits for the CLI's own poll and reports connected or timed out. `SESSION_SYNC_CLAUDE` overrides the binary (tests). Refuses an item that is not in the current plan, has no usable https url, or when the route is not available.
+* **session-sync:** `accounts connectors --restore-plan --json` carries a `web` object (`available`, `cliEmail`, `cliOrg` 8-character prefix, `reason`), and `accounts ready` and `accounts status` print a web line. The route is available only when `claude auth status --json` reports the same org as the target account; only `email`, `orgId` and `authMethod` are read and nothing else is kept. A mismatch would add the connector to the wrong account, and changing the CLI login is yours to do.
+* **session-sync:** `restore-connectors` skill: a link route ahead of the pane route when `web.available` is true (links given to the user, one click each in a browser signed in as the target email).
+
+### Changed
+
+* **session-sync:** the post-switch connector check also re-dials a failed row of kind `user` whose name is one of the plugin-managed local entries (live names from `local-entry`, today `bus` and `grocery-run`), silently, with one ToolSearch whose query contains the server name (the app's `reconnect_session_connector` refuses user-scope rows). Other failed user rows stay ignored; `needs_auth` handling is unchanged.
+* **session-sync:** the check counts an expected connector as present when it has a row or the session already has tools named `mcp__<name>__*` (for example `visualize`, which has no row), so it is no longer called missing.
+* **session-sync:** the `test` script now includes `accounts-stale-copy`, `accounts-connector-reconnect` and `accounts-webadd`.
+
 ## 0.5.24 - 2026-12-03
 
 ### Added
