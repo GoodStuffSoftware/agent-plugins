@@ -57,8 +57,8 @@ export function claudeCommand(o = {}, env = process.env, platform = process.plat
   return { cmd: c, pre: [] };
 }
 
-const SAFE_ARG = /^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
-const SAFE_SHIM = /^[A-Za-z]:[\\/][^"%&|<>^!\r\n]+$/;   // an absolute drive path (spaces allowed: it is quoted)
+export const SAFE_ARG = /^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
+export const SAFE_SHIM =/^[A-Za-z]:[\\/][^"%&|<>^!\r\n]+$/;   // an absolute drive path (spaces allowed: it is quoted)
 
 /**
  * `claude <args>` without blocking: spawn (never a window), output capped, killed after o.timeoutMs (45 s). Always resolves, never rejects.

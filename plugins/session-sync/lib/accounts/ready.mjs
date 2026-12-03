@@ -33,6 +33,7 @@ import { ensureSets, readWaivers, diffSets, restoreInfo, STALE_CAPTURE_MS } from
 import { isRedactedUrl } from './lists.mjs';
 import { loadConfig, connectorParitySettings } from '../config.mjs';
 import { localEntriesStatus } from './localentries.mjs';
+import { webForAccount, webLine } from './webadd.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
@@ -280,7 +281,7 @@ export async function runReady(ctx, o = {}) {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
-    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
+    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -382,8 +383,12 @@ export async function runReady(ctx, o = {}) {
     } catch (e) { warn('local-entry-unknown', `local connectors not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
   }
 
+  // 8 (0.5.25): whether `claude mcp add --web` would land on the target account (info only: never a NO-GO)
+  let web = null;
+  try { web = await deps.web(ctx, target); } catch { web = null; }
+
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
@@ -466,6 +471,7 @@ export function formatReady(r) {
   if (r.restore) out.push(`restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);
   out.push(...formatRcNames(r.rc));
   for (const l of r.localEntries?.lines ?? []) out.push(l);
+  if (r.web) out.push(webLine(r.web));
   out.push(`${r.elapsedMs} ms`);
   return out;
 }

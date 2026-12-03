@@ -335,17 +335,25 @@ export async function reconnectCheck(o = {}) {
     const set = (o.sets ?? readSets(ctx)).accounts[active];
     if (set && set.settled && !set.withheld) expected = [...new Set(set.connectors.map((x) => x.name).filter(Boolean))];
   } catch { /* the comparison is left out */ }
-  return { act: true, reason: 'asked', text: reconnectInstruction({ expected }) };
+  let local = [];
+  try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* no local entries known: the rule is left out */ }
+  return { act: true, reason: 'asked', text: reconnectInstruction({ expected, local }) };
 }
 
-/** The instruction: names only. `expected` = the connector names the app's account is captured with (empty: unknown, the comparison is left out). */
-export function reconnectInstruction({ expected = [] } = {}) {
+/**
+ * The instruction: names only. `expected` = the connector names the app's account is captured with (empty: unknown, the comparison is left out);
+ * `local` = the plugin-managed local entries (localentries.mjs record keys): reconnect_session_connector refuses user-scope rows, so a failed row of
+ * kind "user" with one of these names is re-dialed with one ToolSearch whose query holds the name (the session harness connects a failed server again).
+ */
+export function reconnectInstruction({ expected = [], local = [] } = {}) {
+  const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
+  const locRule = loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (silent too; reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : '';
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
   return [
     'session-sync: the app just switched accounts, so this session may hold the old account\'s connector ids or a partial connector set. Before anything else, check its connectors once:',
     `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
-    '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user. Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
-    expected.length ? `3. Compare the row names with the connectors this account should have: ${names}. A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known, so skip the comparison.)',
+    '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user.' + locRule + ' Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
+    expected.length ? `3. Compare with the connectors this account should have: ${names}. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known, so skip the comparison.)',
     'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or expected connectors missing from this session ("one click on this session in the sidebar, or a new session"); otherwise say nothing about the check. Then carry on with the user\'s request.',
   ].join('\n');
 }
