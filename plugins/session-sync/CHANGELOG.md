@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.26 - 2026-12-06
+
+### Added
+
+* **session-sync:** `after-switch` skill and `accounts after-switch [--json] [--done]`: the whole post-switch check in one go. The waiter writes `accounts/post-switch.json` (an `early` report at the switch, a `final` one after the sign-in settles; names and counts only); the command builds the same report live and adds the Remote Control name check and bus failure count; the skill does the session-only steps and marks the switch done.
+* **session-sync:** one nudge per switch: the first interactive session to submit a prompt takes it (exclusive-create claim), is told to run the skill, and no other session is asked. No nudge for a switch older than 12 hours or one already marked done; no SessionStart nudge.
+
+### Fixed
+
+* **session-sync:** the post-switch connector check no longer loses its comparison list: the list is computed before the "asked" marker is written, a set still loading is compared as partial, and a session told "the list is not known yet" is asked once more when it is (up to an hour after the switch). `accounts ready` words the line to match.
+* **session-sync:** the `test` script includes `accounts-after-switch`.
+
 ## 0.5.25 - 2026-12-03
 
 ### Added

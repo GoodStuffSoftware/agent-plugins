@@ -178,5 +178,5 @@ test('CLI from a copy of the plugin in a temp folder (no rpm path): the report, 
   const skill = readFileSync(join(here, 'skills', 'after-switch', 'SKILL.md'), 'utf8');
   assert.match(skill, /\$\{CLAUDE_PLUGIN_ROOT\}\/lib\/cli\.mjs" accounts after-switch/);
   assert.doesNotMatch(skill, /rpm[\\/]/);
-  assert.match(skill, /^---\ndescription: .*switched.*\n---/s);
+  assert.match(skill, /^---\r?\ndescription: .*switched.*\r?\n---/s);
 });
