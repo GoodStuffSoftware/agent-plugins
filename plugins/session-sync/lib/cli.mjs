@@ -1441,7 +1441,15 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'artifactShare.email': { [acct.toLowerCase()]: mail }, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'pluginMirror.enabled' || key === 'pluginMirror.catalog') {
+  if (key === 'crossOrg.prompt') {
+    const v = String(value ?? '').trim().toLowerCase();
+    if (!['warn', 'block', 'off'].includes(v)) { console.error('usage: config crossOrg.prompt <warn|block|off>'); process.exit(2); }
+    saveConfig({ crossOrg: { prompt: v } });
+    log(`config: crossOrg.prompt -> ${v}`);
+    console.log(JSON.stringify({ ok: true, 'crossOrg.prompt': v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'pluginMirror.enabled' ||key === 'pluginMirror.catalog') {
     if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error(`usage: config ${key} <true|false>   (a value is required)`); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
     saveConfig({ pluginMirror: { [key.split('.')[1]]: on } });
@@ -1523,7 +1531,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
   process.exit(2);
 }
 

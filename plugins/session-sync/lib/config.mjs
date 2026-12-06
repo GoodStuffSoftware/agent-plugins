@@ -108,6 +108,19 @@ export function pluginMirrorSettings(cfg = {}) {
   };
 }
 
+/**
+ * Cross-org first-prompt notice (0.5.28, accounts/crossorg.mjs): `prompt` is 'warn' (default: a one-time warning with the first prompt of a session that
+ * last ran under the other account before the newest switch), 'block' (the same text blocks that prompt once; sending it again goes through) or 'off'.
+ * `config crossOrg.prompt warn|block|off`.
+ */
+export const CROSS_ORG_PROMPT_MODES = Object.freeze(['warn', 'block', 'off']);
+export const CROSS_ORG_DEFAULTS = Object.freeze({ prompt: 'warn' });
+export function crossOrgSettings(cfg = {}) {
+  const raw = cfg?.crossOrg && typeof cfg.crossOrg === 'object' ? cfg.crossOrg : {};
+  const p = String(raw.prompt ?? '').trim().toLowerCase();
+  return { prompt: CROSS_ORG_PROMPT_MODES.includes(p) ? p : CROSS_ORG_DEFAULTS.prompt };
+}
+
 export const DEFAULTS = Object.freeze({
   // <rclone remote>:<path>. The path is yours — put it wherever you keep things.
   remote: 'gdrive:Claude/live',
@@ -162,6 +175,8 @@ export const DEFAULTS = Object.freeze({
   connectorParity: CONNECTOR_PARITY_DEFAULTS,
   // Mirror a newer CLI plugin install over older desktop-app copies in every account (see pluginMirrorSettings; `config pluginMirror.enabled|catalog`).
   pluginMirror: PLUGIN_MIRROR_DEFAULTS,
+  // First prompt after an account switch (see crossOrgSettings; `config crossOrg.prompt warn|block|off`).
+  crossOrg: CROSS_ORG_DEFAULTS,
 });
 
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
@@ -173,6 +188,7 @@ export function loadConfig() {
   cfg.artifactShare = artifactShareSettings(file);
   cfg.connectorParity = connectorParitySettings(file);
   cfg.pluginMirror = pluginMirrorSettings(file);
+  cfg.crossOrg = crossOrgSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
@@ -201,6 +217,7 @@ export function saveConfig(patch) {
   }
   if (patch.connectorParity && typeof patch.connectorParity === 'object') next.connectorParity = { ...(current.connectorParity && typeof current.connectorParity === 'object' ? current.connectorParity : {}), ...patch.connectorParity };
   if (patch.pluginMirror && typeof patch.pluginMirror === 'object') next.pluginMirror = { ...(current.pluginMirror && typeof current.pluginMirror === 'object' ? current.pluginMirror : {}), ...patch.pluginMirror };
+  if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
   // Never persist derived fields
   delete next.remoteFrom;
   mkdirSync(dirname(CONFIG_FILE), { recursive: true });
@@ -258,6 +275,7 @@ export function describeConfig(cfg = loadConfig()) {
     artifactShare: artifactShareSettings(cfg),
     connectorParity: connectorParitySettings(cfg),
     pluginMirror: pluginMirrorSettings(cfg),
+    crossOrg: crossOrgSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),

@@ -97,7 +97,9 @@ export function readMarker(home, ids, lastTurnMs) {
     let text; try { text = readFileSync(p, 'utf8'); } catch { continue; }
     let j = null; try { j = JSON.parse(text.replace(/^﻿/, '')); } catch { /* unreadable marker */ }
     const at = j && typeof j.at === 'string' ? Date.parse(j.at) : NaN;
-    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs, id } : { at: null, newer: false, id };
+    // 0.5.28 (crossorg.mjs): the file list the session wrote (paths only, at most 10, each cut at 300 characters)
+    const files = Array.isArray(j?.files) ? j.files.filter((f) => typeof f === 'string' && f.trim()).slice(0, 10).map((f) => f.slice(0, 300)) : [];
+    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs, id, files } : { at: null, newer: false, id, files };
   }
   return null;
 }
