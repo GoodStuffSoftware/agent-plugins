@@ -53,7 +53,7 @@ test('the waiter step writes an early report at the switch, a final one after th
   const early = readPostSwitch(w.ctx);
   assert.equal(early.v, 1); assert.equal(early.sw, w.sw); assert.equal(early.stage, 'early');
   assert.equal(early.to, B.slice(0, 8)); assert.equal(early.from, A.slice(0, 8));
-  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'restore', 'sets', 'stale', 'sweep']);
+  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'plugins', 'restore', 'sets', 'stale', 'sweep']);
   assert.ok(early.steps.restore && 'known' in early.steps.restore);
   assert.equal(early.steps.sets.accounts.length, 2);
   assert.ok(early.steps.sets.accounts.every((a) => Array.isArray(a.names)), 'the connector names are in the report (the skill compares them)');
