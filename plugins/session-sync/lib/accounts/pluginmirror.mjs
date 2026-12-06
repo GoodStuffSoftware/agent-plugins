@@ -21,24 +21,16 @@
  */
 
 import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, rmSync, renameSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
-import { join, dirname, resolve, relative, sep } from 'node:path';
+import { join, dirname, resolve, relative, sep, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { compareVersions } from './version.mjs';
-import { loadConfig } from '../config.mjs';
+import { loadConfig, PLUGIN_MIRROR_DEFAULTS, pluginMirrorSettings } from '../config.mjs';
 
 const SELF_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
-/** `pluginMirror` settings: `enabled` (default true) and `catalog` (default false: anthropic_catalog plugins are left alone). */
-export const PLUGIN_MIRROR_DEFAULTS = Object.freeze({ enabled: true, catalog: false });
-export function pluginMirrorSettings(cfg = {}) {
-  const raw = cfg?.pluginMirror && typeof cfg.pluginMirror === 'object' ? cfg.pluginMirror : {};
-  return {
-    enabled: raw.enabled === undefined ? PLUGIN_MIRROR_DEFAULTS.enabled : raw.enabled !== false,
-    catalog: raw.catalog === undefined ? PLUGIN_MIRROR_DEFAULTS.catalog : raw.catalog === true,
-  };
-}
+export { PLUGIN_MIRROR_DEFAULTS, pluginMirrorSettings };
 
 /** Top-level names of the CLI install that are the CLI's own bookkeeping, never part of the plugin. */
 const SOURCE_SKIP = new Set(['.in_use', '.orphaned_at']);
@@ -315,6 +307,20 @@ function swapIn(ctx, row, srcDir, version, rpmRoot, deps, extraMeta = {}) {
     out.backup = final;
   } catch (e) { out.backupError = String(e?.message ?? e); }
   return out;
+}
+
+/**
+ * `accounts ready`'s step: put the newest cache copy of session-sync over one older rpm copy, by the same swap, backup (accounts/plugin-backups) and
+ * log as `accounts plugins mirror`. Not gated by `pluginMirror.enabled` (ready's contract is that the copies are current before a switch).
+ * copy: { name, path, acct, org, version }. @returns {{action:'mirrored'|'locked'|'failed', error?, backup?}}
+ */
+export function mirrorRpmCopy(ctx, copy, srcDir, version, o = {}) {
+  const rpmRoot = join(ctx.userData ?? '', 'rpm');
+  const row = { acct: copy.acct ?? 'unknown', org: copy.org, name: copy.name, id: basename(copy.path), dir: copy.path, version: copy.version };
+  const r = swapIn(ctx, row, srcDir, version, rpmRoot, o.deps ?? {});
+  if (r.action === 'mirrored') { const holds = readHolds(ctx); const k = holdKey(row.acct, row.name); if (holds[k]) { delete holds[k]; writeJsonAtomic(holdsFile(ctx), holds); } }
+  logMirror(ctx, { event: r.action, via: 'ready', acct: row.acct, org: row.org, plugin: row.name, from: row.version, to: version, ...(r.error ? { error: r.error } : {}), ...(r.backupError ? { backupError: r.backupError } : {}) });
+  return r;
 }
 
 /* ------------------------------------------------------------------ mirror and restore */

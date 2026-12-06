@@ -3,7 +3,7 @@
  * browser is looked at once and the result is written to ONE new state file, accounts/post-switch.json:
  *
  *   { v: 1, sw: <switch ms>, to: <8 hex>|null, from: <8 hex>|null, builtAt: <ms>, stage: 'early'|'final', steps: { restore, sets, stale, localEntries,
- *     sweep, artifacts, connectorCheck } }
+ *     sweep, artifacts, connectorCheck, plugins } }
  *
  * `early` is written when the switch is first seen (the app's connector set is usually still short then); `final` once the sign-in has settled
  * (SETTLE_MS plus 30 s after the switch). The file is rewritten in place for a newer switch; state.json and switch-history.json are only read.
@@ -21,6 +21,7 @@ import { readConnectorMarker, flagsFile } from './connectors.mjs';
 import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mjs';
 import { signedInNow } from './appstate.mjs';
 import { loadConfig } from '../config.mjs';
+import { planPlugins } from './pluginmirror.mjs';
 
 export const postSwitchFile = (ctx) => accPath(ctx, 'post-switch.json');
 /** The final report waits this long past the sign-in's settle time (the connector set of a new sign-in lands in steps). */
@@ -78,6 +79,10 @@ export async function buildReport(ctx, o = {}) {
     const flagged = f && Date.parse(f.switchAt) === Date.parse(m?.switchAt ?? '') ? Object.values(f.tasks ?? {}).map((t) => t.displayName ?? '') : [];
     return { marker: !!m, forSwitch: !!m && Math.abs(Date.parse(m.switchAt) - sw) < 5 * 60 * 1000, checkedTasks: Object.keys(m?.checked ?? {}).length, flagged };
   }, { marker: false });
+  steps.plugins = attempt(() => {   // 0.5.27: plugins one account has and another lacks, and app copies that lag the CLI install (read only; `accounts plugins mirror` fixes the lag)
+    const plan = planPlugins(ctx, { emails: loadConfig().artifactShare?.emails ?? {} });
+    return { accounts: plan.accounts.length, behind: plan.accounts.flatMap((a) => a.plugins.filter((p) => p.state === 'behind').map((p) => `${p.plugin} in ${id8(a.acct)}`)), mirror: plan.settings.enabled, gaps: plan.gaps.map((g) => ({ plugin: g.plugin, haveIn: g.haveIn.map(id8), missingIn: id8(g.missingIn), closes: g.closes, text: g.text })) };
+  }, { accounts: 0, behind: [], gaps: [] });
   if (o.live) {
     steps.rcNames = await (async () => {
       try { const { rcNameStatus } = await import('./rcrepair.mjs'); const r = await rcNameStatus(ctx, { now }); return { checked: r.checked, randomNamed: r.randomNamedCount, queued: r.queuedCount, staleLeft: r.staleLeft, spawnPending: r.spawnPending, attention: r.attention, attentionWhy: r.attentionWhy }; } catch (e) { return { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
@@ -120,6 +125,7 @@ export function formatReport(rep) {
   if (s.sweep) out.push(`switch sweep (Remote Control links): ${s.sweep.forSwitch ? (s.sweep.firstDoneAt ? 'first pass done' : 'started, not finished') : 'not recorded for this switch'}`);
   if (s.artifacts) out.push(`artifact queue: ${s.artifacts.pending} pending, ${s.artifacts.open} open`);
   if (s.connectorCheck) out.push(`scheduled-task connector check: ${s.connectorCheck.forSwitch ? `${s.connectorCheck.checkedTasks} task(s) checked${s.connectorCheck.flagged.length ? `; flagged: ${s.connectorCheck.flagged.join(', ')}` : ''}` : 'not recorded for this switch'}`);
+  if (s.plugins) out.push(`plugins across accounts: ${s.plugins.gaps.length || s.plugins.behind.length ? [...s.plugins.gaps.map((g) => `${g.plugin} is in ${g.haveIn.join(', ')} but not in ${g.missingIn} (${g.text})`), ...(s.plugins.behind.length ? [`app copies behind the CLI install: ${s.plugins.behind.join(', ')}${s.plugins.mirror ? ' (the waiter mirrors them; or run accounts plugins mirror)' : ' (mirror is off)'}`] : [])].join('; ') : 'every account has the same plugins, copies current'}`);
   if (s.rcNames) out.push(`Remote Control names: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued, ${s.rcNames.staleLeft} stale links left${s.rcNames.attention ? `; ATTENTION: ${s.rcNames.attentionWhy}` : ''}` : `not checked (${s.rcNames.error ?? 'unknown'})`}`);
   if (s.bus) out.push(`bus failures since the switch: ${s.bus.sessions ?? 'unknown'}`);
   return out;

@@ -8,10 +8,18 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { buildReport, formatReport } from '../lib/accounts/afterswitch.mjs';
+import { loadConfig, saveConfig, describeConfig } from '../lib/config.mjs';
 import {
   readRpm, readCliInstalls, pickCli, planPlugins, runMirror, restorePlugin, createMirrorWatch, computeGaps, readCliMarketplaces,
   pluginMirrorSettings, pluginsCommand, afterSelfMirror, formatPlugins,
 } from '../lib/accounts/pluginmirror.mjs';
+
+import { cpSync } from 'node:fs';
+import { CONFIG_FILE as CONFIG_PATH } from '../lib/config.mjs';
+const readFileSyncSafe = (f) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
 
 const tmps = [];
 const tmp = (l) => { const d = mkdtempSync(join(tmpdir(), `ss-pm-${l}-`)); tmps.push(d); return d; };
@@ -360,3 +368,59 @@ test('settings: defaults on, catalog off; bad values fall back', () => {
 });
 
 import { renameSync as renameSyncReal } from 'node:fs';
+
+test('config: pluginMirror merges key by key and describeConfig shows it', () => {
+  const before = readFileSyncSafe(CONFIG_PATH);
+  try {
+    saveConfig({ pluginMirror: { catalog: true } });
+    saveConfig({ pluginMirror: { enabled: false } });
+    assert.deepEqual(loadConfig().pluginMirror, { enabled: false, catalog: true });
+    assert.deepEqual(describeConfig().pluginMirror, { enabled: false, catalog: true });
+  } finally {
+    if (before === null) rmSync(CONFIG_PATH, { force: true }); else writeFileSync(CONFIG_PATH, before);
+  }
+});
+
+test('after-switch report: a plugins step lists the gaps and the lagging copies, and formatReport prints them', async () => {
+  const w = world(both());
+  const sw = Date.parse('2026-12-06T11:00:00Z');
+  put(join(w.ctx.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(sw - 3600000).toISOString(), acct: ACCT_B }, { at: new Date(sw).toISOString(), acct: ACCT_A }]));
+  const rep = await buildReport(w.ctx, { queueDir: tmp('queue') });
+  assert.ok(rep.steps.plugins.gaps.length > 0);
+  assert.ok(rep.steps.plugins.behind.includes(`session-sync in ${ACCT_A}`));
+  assert.ok(rep.steps.plugins.gaps.every((g) => g.plugin && g.missingIn && g.text));
+  const text = formatReport(rep).join('\n');
+  assert.match(text, /plugins across accounts: .*is in .* but not in /);
+  assert.match(text, /app copies behind the CLI install: session-sync in /);
+  assert.equal(text.includes('\u2014'), false);
+});
+
+test('CLI: accounts plugins --json, mirror --dry-run, and config pluginMirror.enabled through the real entry point (temp home, fixture app data)', () => {
+  const w = world(both());
+  const home = w.home;
+  put(join(home, 'AppData', 'Roaming', 'Claude', 'claude-code-sessions', 'x', 'y', 'local_s.json'), '{}');
+  // the fixture app data lives where the CLI under this temp home looks for it
+  const appData = join(home, 'AppData', 'Roaming', 'Claude');
+  for (const acct of [ACCT_A, ACCT_B]) {
+    const from = join(w.userData, 'rpm', acct);
+    if (existsSync(from)) cpSync(from, join(appData, 'rpm', acct), { recursive: true });
+  }
+  const env = { ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config') };
+  const cli = fileURLToPath(new URL('../lib/cli.mjs', import.meta.url));
+  const run = (...a) => spawnSync(process.execPath, [cli, ...a], { encoding: 'utf8', timeout: 60000, windowsHide: true, env });
+  let r = run('accounts', 'plugins', '--json');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout);
+  assert.equal(j.command, 'plugins'); assert.equal(j.enabled, true); assert.equal(j.accounts.length, 2);
+  r = run('accounts', 'plugins', 'mirror', '--dry-run', '--json');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).dryRun, true);
+  assert.equal(readFileSync(join(appData, 'rpm', ACCT_A, ORG_A, 'plugin_AAA', '.claude-plugin', 'plugin.json'), 'utf8').includes('0.5.24'), true, 'a dry run changes nothing');
+  r = run('config', 'pluginMirror.enabled', 'false');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  r = run('accounts', 'plugins', 'mirror', '--json');
+  assert.equal(JSON.parse(r.stdout).enabled, false);
+  assert.equal(readFileSync(join(appData, 'rpm', ACCT_A, ORG_A, 'plugin_AAA', '.claude-plugin', 'plugin.json'), 'utf8').includes('0.5.24'), true, 'off: nothing mirrored');
+  r = run('config', 'pluginMirror.enabled');
+  assert.equal(r.status, 2, 'a value is required');
+});

@@ -10,7 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runReady, mirrorTree, backupCopy, resolveTarget, waiterOlderThanSelf, formatReady, ReadyError } from '../lib/accounts/ready.mjs';
+import { runReady, resolveTarget, waiterOlderThanSelf, formatReady, ReadyError } from '../lib/accounts/ready.mjs';
 import { emptyState, saveState, accPath } from '../lib/accounts/state.mjs';
 import { pairKey } from '../lib/accounts/folders.mjs';
 import { addWaiver, removeWaiver } from '../lib/accounts/connsets.mjs';
@@ -69,23 +69,6 @@ function world({ waiterVersion = '0.5.16', rpmVersion = '0.5.11', linked = true 
     run: (o = {}) => runReady(r.ctx, { home, self: { path: cache, version: '0.5.17' }, ...o, deps: { ...deps, ...(o.deps ?? {}) } }) };
 }
 
-test('mirrorTree: copies what differs, removes the extras, leaves .in_use alone, refuses outside the allowed root', () => {
-  const root = tmp('mirror');
-  const src = join(root, 'src'); const dest = join(root, 'rpm', 'x');
-  plugin(src, '2.0.0', { 'lib/a.mjs': 'new', 'lib/sub/b.mjs': 'b' });
-  plugin(dest, '1.0.0', { 'lib/a.mjs': 'old', 'lib/extra.mjs': 'e', 'lib/oldsub/c.mjs': 'c' });
-  mkdirSync(join(dest, '.in_use'), { recursive: true });
-  const r = mirrorTree(src, dest, join(root, 'rpm'));
-  assert.ok(r.copied >= 3 && r.removed === 2);
-  assert.equal(readFileSync(join(dest, 'lib', 'a.mjs'), 'utf8'), 'new');
-  assert.equal(readFileSync(join(dest, 'lib', 'sub', 'b.mjs'), 'utf8'), 'b');
-  assert.equal(JSON.parse(readFileSync(join(dest, '.claude-plugin', 'plugin.json'), 'utf8')).version, '2.0.0');
-  assert.ok(!existsSync(join(dest, 'lib', 'extra.mjs')) && !existsSync(join(dest, 'lib', 'oldsub')));
-  assert.ok(existsSync(join(dest, '.in_use')), '.in_use stays');
-  assert.deepEqual(mirrorTree(src, dest, join(root, 'rpm')), { copied: 0, removed: 0 });   // a second run changes nothing
-  assert.throws(() => mirrorTree(src, join(root, 'elsewhere'), join(root, 'rpm')), ReadyError);
-});
-
 /** Make `fn` of node:fs fail for the paths `bad(p)` accepts, for the duration of `body`; the ESM named imports follow through syncBuiltinESMExports. */
 function failing(fn, bad, body) {
   const orig = fs[fn];
@@ -100,41 +83,6 @@ function failing(fn, bad, body) {
 }
 const versionOf = (root) => JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8')).version;
 const norm = (p) => p.replace(/\\/g, '/');
-
-test('mirrorTree: a source folder that cannot be listed aborts, nothing is deleted and the version label is not written', () => {
-  const root = tmp('mirror-src');
-  const src = join(root, 'src'); const dest = join(root, 'rpm', 'x');
-  plugin(src, '2.0.0', { 'lib/a.mjs': 'new', 'lib/accounts/w.mjs': 'w' });
-  plugin(dest, '1.0.0', { 'lib/a.mjs': 'old', 'lib/accounts/w.mjs': 'old-w', 'lib/extra.mjs': 'e' });
-  assert.throws(() => failing('readdirSync', (p) => norm(p) === norm(join(src, 'lib', 'accounts')), () => mirrorTree(src, dest, join(root, 'rpm'))), /cannot list/);
-  assert.ok(existsSync(join(dest, 'lib', 'extra.mjs')) && existsSync(join(dest, 'lib', 'accounts', 'w.mjs')), 'nothing was deleted');
-  assert.equal(versionOf(dest), '1.0.0');
-});
-
-test('mirrorTree: a delete that fails leaves the old version label (the next run redoes the mirror)', () => {
-  const root = tmp('mirror-del');
-  const src = join(root, 'src'); const dest = join(root, 'rpm', 'x');
-  plugin(src, '2.0.0', { 'lib/a.mjs': 'new' });
-  plugin(dest, '1.0.0', { 'lib/a.mjs': 'old', 'lib/extra.mjs': 'e' });
-  assert.throws(() => failing('rmSync', (p) => norm(p).endsWith('lib/extra.mjs'), () => mirrorTree(src, dest, join(root, 'rpm'))), /injected rmSync/);
-  assert.equal(versionOf(dest), '1.0.0');
-  const r = mirrorTree(src, dest, join(root, 'rpm'));   // the retry finishes the job
-  assert.equal(versionOf(dest), '2.0.0');
-  assert.ok(!existsSync(join(dest, 'lib', 'extra.mjs')) && r.removed === 1);
-});
-
-test('backupCopy: a dated folder under ~/.claude/backups, unique on a second call, without .in_use', () => {
-  const root = tmp('bk'); const home = join(root, 'home');
-  const copy = join(root, 'copy');
-  plugin(copy, '0.5.11', { 'lib/cli.mjs': 'old' });
-  mkdirSync(join(copy, '.in_use'), { recursive: true });
-  const b1 = backupCopy(copy, '0.5.11', home, Date.UTC(2026, 10, 27));
-  const b2 = backupCopy(copy, '0.5.11', home, Date.UTC(2026, 10, 27));
-  assert.ok(b1.endsWith('rpm-session-sync-0.5.11-2026-11-27'));
-  assert.ok(b2.endsWith('rpm-session-sync-0.5.11-2026-11-27-2'));
-  assert.equal(readFileSync(join(b1, 'lib', 'cli.mjs'), 'utf8'), 'old');
-  assert.ok(!existsSync(join(b1, '.in_use')));
-});
 
 test('resolveTarget: full id, unique prefix, ambiguous, unknown; default is the one other account', () => {
   const accts = [A, B];
@@ -159,12 +107,14 @@ test('ready: an old app copy is backed up and mirrored, the old waiter is replac
     assert.equal(c.action, 'mirrored');
     assert.equal(c.from, '0.5.11');
     assert.ok(existsSync(join(c.backup, 'lib', 'gone.mjs')), 'the backup holds the old copy');
+    assert.ok(c.backup.includes('plugin-backups'), 'one backup location: accounts/plugin-backups');
   }
   for (const root of Object.values(w.rpm)) {
     assert.equal(JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8')).version, '0.5.17');
     assert.equal(readFileSync(join(root, 'lib', 'cli.mjs'), 'utf8'), 'new');
     assert.ok(!existsSync(join(root, 'lib', 'gone.mjs')) && existsSync(join(root, '.in_use')));
   }
+  assert.match(readFileSync(join(w.ctx.acc, 'plugin-mirror.log'), 'utf8'), /"via":"ready"/, 'one log');
   assert.equal(w.calls.replace, 1);
   assert.equal(w.calls.launch.length, 1);
   assert.deepEqual(w.calls.launch[0].args, ['accounts', 'wait', '--reason', 'watch']);
@@ -231,7 +181,7 @@ test('ready: a behind copy on the source side only is a GO; equal rpm versions d
   assert.deepEqual([r.behind.target, r.behind.source], [0, 1]);
   assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
   for (const c of r.copies.filter((x) => x.kind === 'desktop')) { assert.equal(c.action, 'current'); assert.equal(c.backup, undefined); }
-  assert.ok(!existsSync(join(w.home, '.claude', 'backups')), 'an equal copy is never backed up');
+  assert.ok(!existsSync(join(w.home, '.claude', 'backups')) && !existsSync(join(w.ctx.acc, 'plugin-backups')), 'an equal copy is never backed up');
   for (const root of Object.values(w.rpm)) assert.equal(readFileSync(join(root, 'lib', 'cli.mjs'), 'utf8'), 'old', 'and never rewritten');
 });
 
@@ -239,7 +189,7 @@ test('ready: a mirror that fails (source folder unreadable) is reported failed, 
   const w = world({ waiterVersion: '0.5.17' });
   const r = await failing('readdirSync', (p) => norm(p) === norm(join(w.cache, 'lib')), () => w.run({ to: B }));
   const rpm = r.copies.filter((c) => c.kind === 'desktop');
-  assert.ok(rpm.length === 2 && rpm.every((c) => c.action === 'failed' && /cannot list/.test(c.error)), JSON.stringify(rpm));
+  assert.ok(rpm.length === 2 && rpm.every((c) => c.action === 'failed' && /injected readdirSync/.test(c.error)), JSON.stringify(rpm));
   assert.equal(r.verdict, 'NO-GO');
   assert.ok(r.reasons.some((x) => x.code === 'rpm-copy-failed'));
   for (const root of Object.values(w.rpm)) {

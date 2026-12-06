@@ -2,8 +2,9 @@
  * ready.mjs - `accounts ready [--to <acct>] [--json]`: one command that says whether the machine is ready for a claude.ai account switch.
  *
  * 1. lists every installed copy of session-sync (the CLI cache, and each desktop-app rpm copy) with its version;
- * 2. an rpm copy older than the newest cache version is backed up (`~/.claude/backups/rpm-session-sync-<ver>-<date>[-n]`) and mirrored from the
- *    cache with Node fs. `.in_use` (an empty directory the app keeps in its copy) is never copied over and never deleted;
+ * 2. an rpm copy older than the newest cache version is mirrored from the
+ *    cache by pluginmirror.mjs (0.5.27: one mechanism; the old copy is kept in `accounts/plugin-backups`, one line in `accounts/plugin-mirror.log`;
+ *    `.in_use`, the marker the app keeps in its copy, stays);
  * 3. a waiter older than the newest copy is replaced through the existing path (replaceOldWaiter, then ensureWaiter with the newest copy's cli;
  *    or, when this process is not the newest copy, a hidden child `node <newest>/lib/cli.mjs accounts rectify --json`);
  * 4. GO or NO-GO: behind session-record copies in the TARGET account (the source account's are repaired by its next quit: info only),
@@ -13,8 +14,8 @@
  * Everything outside the pure decisions is passed in (`deps`), so the tests run it against a fixture home with no process started.
  */
 
-import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, copyFileSync, rmSync, statSync } from 'node:fs';
-import { join, dirname, resolve, relative, sep } from 'node:path';
+import { readdirSync } from 'node:fs';
+import { join, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -28,6 +29,7 @@ import { inventory, classify, makeSummarizer } from './rectify.mjs';
 import { heldConversations } from './report.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
+import { mirrorRpmCopy } from './pluginmirror.mjs';
 import { rcNameStatus, formatRcNames } from './rcrepair.mjs';
 import { ensureSets, readWaivers, diffSets, restoreInfo, STALE_CAPTURE_MS } from './connsets.mjs';
 import { isRedactedUrl } from './lists.mjs';
@@ -37,7 +39,6 @@ import { webForAccount, webLine } from './webadd.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
-const IN_USE = '.in_use';
 const SELF_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 
 export class ReadyError extends Error {}
@@ -77,78 +78,6 @@ export function newestCopy(cache, self) {
   let best = self;
   for (const c of cache) if (newer(c.version, best.version)) best = c;
   return best;
-}
-
-/* ------------------------------------------------------------------ mirror */
-
-const inside = (parent, child) => { const r = relative(resolve(parent), resolve(child)); return r !== '' && !r.startsWith('..') && !r.includes(':') && !r.startsWith(sep); };
-const kept = (rel) => rel === IN_USE || rel.startsWith(`${IN_USE}/`);
-
-/** All files and folders under `root` (`.in_use` left out). `strict`: a folder that cannot be listed throws (the source side: a short listing would delete good files). */
-function listTree(root, strict = false) {
-  const files = new Map();
-  const dirs = [];
-  const walk = (abs, rel) => {
-    let ents = [];
-    try { ents = readdirSync(abs, { withFileTypes: true }); } catch (e) { if (strict) throw new ReadyError(`cannot list ${abs}: ${e?.code ?? e?.message ?? e}`); return; }
-    for (const e of ents) {
-      const r = rel ? `${rel}/${e.name}` : e.name;
-      if (kept(r)) continue;
-      if (e.isDirectory()) { dirs.push(r); walk(join(abs, e.name), r); } else if (e.isFile()) files.set(r, join(abs, e.name));
-    }
-  };
-  walk(root, '');
-  return { files, dirs };
-}
-
-const sameFile = (a, b) => { try { return readFileSync(a).equals(readFileSync(b)); } catch { return false; } };
-
-const sizeOf = (p) => { try { return statSync(p).size; } catch { return -1; } };
-const LABEL = '.claude-plugin/plugin.json';
-
-/**
- * Make `dest` end with `src`'s file set: copy the files that differ, remove the files and folders `src` does not have, `.in_use` untouched.
- * Order: every other file is copied, the extras are deleted, the result is listed again and must hold exactly the source's files (sizes equal),
- * and only then `.claude-plugin/plugin.json` (the version label) is written. Any failure throws and the label keeps the old version, so a
- * mixed copy is never labelled as the new version. A source folder that cannot be listed aborts before anything is deleted.
- * Refuses a `dest` outside `allowedRoot`.
- * @returns {{copied:number, removed:number}}
- */
-export function mirrorTree(src, dest, allowedRoot) {
-  if (!inside(allowedRoot, dest)) throw new ReadyError(`refusing to write outside ${allowedRoot}`);
-  const s = listTree(src, true);
-  const d = listTree(dest);
-  let copied = 0; let removed = 0;
-  const put = (rel) => {
-    const to = join(dest, ...rel.split('/'));
-    if (d.files.has(rel) && sameFile(s.files.get(rel), to)) return;
-    mkdirSync(dirname(to), { recursive: true });
-    copyFileSync(s.files.get(rel), to);
-    copied++;
-  };
-  for (const rel of s.files.keys()) if (rel !== LABEL) put(rel);
-  for (const [rel, p] of d.files) if (!s.files.has(rel)) { rmSync(p, { force: true }); removed++; }
-  const srcDirs = new Set(s.dirs);
-  for (const rel of d.dirs.filter((r) => !srcDirs.has(r)).sort((a, b) => b.length - a.length)) rmSync(join(dest, ...rel.split('/')), { recursive: true, force: true });
-  const after = listTree(dest, true);
-  for (const [rel, p] of s.files) {
-    if (rel === LABEL) continue;
-    if (!after.files.has(rel) || sizeOf(after.files.get(rel)) !== sizeOf(p)) throw new ReadyError(`the copy is incomplete: ${rel}`);
-  }
-  for (const rel of after.files.keys()) if (rel !== LABEL && !s.files.has(rel)) throw new ReadyError(`the copy still holds a file the cache lacks: ${rel}`);
-  if (s.files.has(LABEL)) put(LABEL);
-  return { copied, removed };
-}
-
-/** Copy an rpm copy aside before it is overwritten: `<home>/.claude/backups/rpm-session-sync-<ver>-<YYYY-MM-DD>[-n]`. `.in_use` is left out. */
-export function backupCopy(path, version, home, now) {
-  const base = join(home, '.claude', 'backups', `rpm-session-sync-${String(version || 'unknown').replace(/[^0-9A-Za-z.+-]/g, '_')}-${new Date(now).toISOString().slice(0, 10)}`);
-  let dir = base;
-  for (let n = 2; existsSync(dir); n++) dir = `${base}-${n}`;
-  mkdirSync(dirname(dir), { recursive: true });
-  cpSync(path, dir, { recursive: true, filter: (p) => !kept(relative(path, p).split(sep).join('/')) });
-  rmSync(join(dir, IN_USE), { recursive: true, force: true });   // some Node versions on Windows still create the filtered-out folder
-  return dir;
 }
 
 /* ------------------------------------------------------------------ the checks */
@@ -301,22 +230,22 @@ export async function runReady(ctx, o = {}) {
   const cacheNewest = cache[0] ?? null;
   const copies = cache.map((c) => ({ kind: 'cache', path: c.path, version: c.version, action: c === cacheNewest ? 'source' : 'old' }));
   const known = accountsOf(folders);
-  const rpmRoot = join(ctx.userData ?? '', 'rpm');
   for (const r of rpmCopies(ctx)) {
     const row = { kind: 'desktop', path: r.path, acct: r.acct, org: r.org, version: r.version, action: 'current' };
     copies.push(row);
     if (!cacheNewest) { row.action = 'no-cache'; continue; }
     const order = compareVersions(r.version, cacheNewest.version);
     if (order !== null && order >= 0) { row.action = order > 0 ? 'newer' : 'current'; continue; }
-    try {
-      row.backup = backupCopy(r.path, r.version, home, now);
-      Object.assign(row, mirrorTree(cacheNewest.path, r.path, rpmRoot));
+    // 0.5.27: the one mirror mechanism (pluginmirror.mjs): built beside the old copy, verified, swapped by rename, the old copy kept in accounts/plugin-backups, one log line
+    const m = mirrorRpmCopy(ctx, { name: 'session-sync', path: r.path, acct: r.acct, org: r.org, version: r.version }, cacheNewest.path, cacheNewest.version, { deps: o.deps?.mirror });
+    if (m.action === 'mirrored') {
       row.action = 'mirrored';
       row.from = r.version;
       row.version = cacheNewest.version;
-    } catch (e) {
+      if (m.backup) row.backup = m.backup;
+    } else {
       row.action = 'failed';
-      row.error = String(e?.message ?? e);
+      row.error = m.action === 'locked' ? `in use: ${m.error}` : m.error;
     }
   }
   const ofTarget = (c) => !c.acct || !known.some((a) => a.toLowerCase().startsWith(String(c.acct).toLowerCase())) || String(target).toLowerCase().startsWith(String(c.acct).toLowerCase());
