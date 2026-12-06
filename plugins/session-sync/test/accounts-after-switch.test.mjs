@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterSwitchStep, readPostSwitch, postSwitchFile, buildReport, FINAL_AFTER_MS } from '../lib/accounts/afterswitch.mjs';
-import { afterSwitchQuiet, claimAfterSwitchNudge, markAfterSwitchDone, afterSwitchToldFile, afterSwitchDoneFile, AFTER_SWITCH_NUDGE_MS, readReconnectMarker } from '../lib/accounts/restore-due.mjs';
+import { afterSwitchQuiet, claimAfterSwitchNudge, markAfterSwitchDone, noteAfterSwitchSkip, nudgedSessionFinished, afterSwitchToldFile, afterSwitchDoneFile, AFTER_SWITCH_NUDGE_MS, readReconnectMarker } from '../lib/accounts/restore-due.mjs';
 import { reconnectCheck, reconnectInstruction } from '../lib/accounts/connrestore.mjs';
 import { makeRoot, uuid, addFolder, putRecord } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB, OB as COB } from './fixtures/cliworld.mjs';
@@ -56,6 +56,8 @@ test('the waiter step writes an early report at the switch, a final one after th
   assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'restore', 'sets', 'stale', 'sweep']);
   assert.ok(early.steps.restore && 'known' in early.steps.restore);
   assert.equal(early.steps.sets.accounts.length, 2);
+  assert.ok(early.steps.sets.accounts.every((a) => Array.isArray(a.names)), 'the connector names are in the report (the skill compares them)');
+  assert.equal('email' in early.steps.restore, false, 'no address is kept');
   assert.equal(await afterSwitchStep(w.ctx, { now: w.now + MIN }), null, 'nothing owed before the settle time');
   assert.equal(await afterSwitchStep(w.ctx, { now: w.sw + FINAL_AFTER_MS + 1 }), 'final');
   assert.equal(readPostSwitch(w.ctx).stage, 'final');
@@ -101,6 +103,20 @@ test('the nudge claim: exactly one caller wins; a done or told switch, an old sw
   // a newer switch re-arms
   writeFileSync(join(acc, 'switch-history.json'), JSON.stringify([{ at: iso(w.sw), acct: B }, { at: iso(w.now - MIN), acct: A }]));
   assert.equal(afterSwitchQuiet(acc, w.now), false);
+});
+
+test('a session that cannot take the nudge leaves a memo; the nudged session is finished once the skill marks the switch done', () => {
+  const w = world({ switchedAgo: 30 * MIN });
+  const acc = w.r.acc;
+  assert.equal(afterSwitchQuiet(acc, w.now, 'sess-1'), false);
+  noteAfterSwitchSkip(acc, 'sess-1', w.now);
+  assert.equal(afterSwitchQuiet(acc, w.now, 'sess-1'), true, 'its own later prompts are quiet');
+  assert.equal(afterSwitchQuiet(acc, w.now, 'sess-2'), false, 'another session is not');
+  assert.equal(claimAfterSwitchNudge(acc, w.now, 'sess-2'), w.sw);
+  assert.equal(nudgedSessionFinished(acc, 'sess-2', w.now), false, 'not before the skill is done');
+  markAfterSwitchDone(acc, undefined, w.now);
+  assert.equal(nudgedSessionFinished(acc, 'sess-2', w.now), true);
+  assert.equal(nudgedSessionFinished(acc, 'sess-3', w.now), false, 'only the nudged session');
 });
 
 test('R4: a fresh, not yet settled set still gets the comparison, saying it is partial', async () => {

@@ -122,29 +122,50 @@ export function pruneReconnectMarkers(acc) {
 export const AFTER_SWITCH_NUDGE_MS = 12 * 3600 * 1000;
 export const afterSwitchToldFile = (acc, sw) => join(acc, `after-switch-told-${sw}`);
 export const afterSwitchDoneFile = (acc, sw) => join(acc, `after-switch-done-${sw}`);
+/** A session that can never take the nudge (not interactive) leaves this memo, so its later prompts stay at level 0 (two stats) for the rest of the switch. */
+export const afterSwitchSkipFile = (acc, sw, sid) => join(acc, `after-switch-skip-${sw}-${String(sid).replace(/[^A-Za-z0-9]/g, '').slice(0, 40)}`);
 
 const exists = (p) => { try { statSync(p); return true; } catch { return false; } };
 
 /** True when there is nothing to nudge: no switch, an old one, or the nudge was already given or the skill already ran. Any doubt is "not quiet"; the claim decides. Never throws. */
-export function afterSwitchQuiet(acc, now = Date.now()) {
+export function afterSwitchQuiet(acc, now = Date.now(), sid = '') {
   try {
     const sw = newestSwitchMs(acc);
     if (!sw) return true;
     if (now - sw > AFTER_SWITCH_NUDGE_MS) return true;
-    return exists(afterSwitchToldFile(acc, sw)) || exists(afterSwitchDoneFile(acc, sw));
+    return exists(afterSwitchToldFile(acc, sw)) || exists(afterSwitchDoneFile(acc, sw)) || (!!sid && exists(afterSwitchSkipFile(acc, sw, sid)));
   } catch { return false; }
 }
 
+/** The session `sid` is not one that can take the nudge for the newest switch: remember it (afterSwitchQuiet). Never throws. */
+export function noteAfterSwitchSkip(acc, sid, now = Date.now()) {
+  try {
+    const sw = newestSwitchMs(acc);
+    if (!sw || !sid) return;
+    mkdirSync(acc, { recursive: true });
+    writeFileSync(afterSwitchSkipFile(acc, sw, sid), JSON.stringify({ v: 1, sw, at: now }));
+  } catch { /* the next prompt looks again */ }
+}
+
 /** Take the nudge for the newest switch: returns the switch ms for exactly one caller (exclusive create), else null. Never throws. */
-export function claimAfterSwitchNudge(acc, now = Date.now()) {
+export function claimAfterSwitchNudge(acc, now = Date.now(), sid = '') {
   try {
     const sw = newestSwitchMs(acc);
     if (!sw || now - sw > AFTER_SWITCH_NUDGE_MS) return null;
     if (exists(afterSwitchDoneFile(acc, sw))) return null;
     mkdirSync(acc, { recursive: true });
-    try { writeFileSync(afterSwitchToldFile(acc, sw), JSON.stringify({ v: 1, sw, at: now }), { flag: 'wx' }); } catch { return null; }
+    try { writeFileSync(afterSwitchToldFile(acc, sw), JSON.stringify({ v: 1, sw, at: now, sid: sid ? String(sid).slice(0, 64) : null }), { flag: 'wx' }); } catch { return null; }
     return sw;
   } catch { return null; }
+}
+
+/** True when the nudge for the newest switch went to session `sid` and the skill has since marked the switch done: the skill did that session's connector check and restore handoff. Never throws. */
+export function nudgedSessionFinished(acc, sid, now = Date.now()) {
+  try {
+    const sw = newestSwitchMs(acc);
+    if (!sw || !sid || !exists(afterSwitchDoneFile(acc, sw))) return false;
+    return JSON.parse(readFileSync(afterSwitchToldFile(acc, sw), 'utf8'))?.sid === String(sid).slice(0, 64);
+  } catch { return false; }
 }
 
 /** The skill ran for the switch `sw` (default: the newest): no more nudges for it. Returns the switch ms, or 0 when there is none. Never throws. */

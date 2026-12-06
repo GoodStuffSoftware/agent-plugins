@@ -5,7 +5,7 @@
 ### Added
 
 * **session-sync:** `after-switch` skill and `accounts after-switch [--json] [--done]`: the whole post-switch check in one go. The waiter writes `accounts/post-switch.json` (an `early` report at the switch, a `final` one after the sign-in settles; names and counts only); the command builds the same report live and adds the Remote Control name check and bus failure count; the skill does the session-only steps and marks the switch done.
-* **session-sync:** one nudge per switch: the first interactive session to submit a prompt takes it (exclusive-create claim), is told to run the skill, and no other session is asked. No nudge for a switch older than 12 hours or one already marked done; no SessionStart nudge.
+* **session-sync:** one nudge per switch: the first interactive session to submit a prompt takes it (exclusive-create claim), is told to run the skill, and no other session is asked. No nudge for a switch older than 12 hours or one already marked done; no SessionStart nudge. The nudged session gets only the nudge on that prompt; its reconnect and restore texts stay unspent until the skill marks the switch done. A session that is not interactive is remembered for the switch so its prompts stay at level 0.
 
 ### Fixed
 

@@ -212,7 +212,11 @@ test('hook: a due session gets one additionalContext once; the second prompt pri
   // 0.5.26: the first interactive session after the switch gets the once-per-switch skill nudge (the skill does the connector check itself), not the per-session text
   assert.match(out.hookSpecificOutput.additionalContext, /after-switch/);
   assert.doesNotMatch(out.hookSpecificOutput.additionalContext, /session_connectors_status/);
+  // the nudge spent only its own claim: a session that does not run the skill still gets its connector check on the next prompt (once)
   r = run({ session_id: sid, prompt: 'again' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /session_connectors_status/);
+  r = run({ session_id: sid, prompt: 'and again' });
   assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
   assert.equal(readdirSync(w.acc).filter((n) => /^reconnect-[0-9a-f]{16}.json$/.test(n)).length, 1, 'one marker for the one session');
   // another session keeps only its per-session check

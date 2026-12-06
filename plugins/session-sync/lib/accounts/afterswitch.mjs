@@ -18,7 +18,9 @@ import { restorePlan, readSets, readStaleMarker, SETTLE_MS } from './connsets.mj
 import { readRecord as readLocal } from './localentries.mjs';
 import { readSweepDone } from './rclinks.mjs';
 import { readConnectorMarker, flagsFile } from './connectors.mjs';
-import { readEntries, QUEUE_DIR } from '../artifacts.mjs';
+import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mjs';
+import { signedInNow } from './appstate.mjs';
+import { loadConfig } from '../config.mjs';
 
 export const postSwitchFile = (ctx) => accPath(ctx, 'post-switch.json');
 /** The final report waits this long past the sign-in's settle time (the connector set of a new sign-in lands in steps). */
@@ -48,14 +50,18 @@ export async function buildReport(ctx, o = {}) {
   } catch { /* unknown */ }
   const steps = {};
   steps.restore = attempt(() => {
-    const p = restorePlan(ctx, { now });
-    return { known: p.known, parity: p.parity, possible: p.possible, browser: p.browser, reason: p.reason, missing: p.items.map((x) => x.name), email: p.email };
+    // the same email and share state as the CLI's restore plan, so `possible`, `browser` and `reason` mean the same here (the address itself is not kept)
+    let email = null; let shareState = null;
+    try { const a = signedInNow(ctx); email = a ? emailOf(loadConfig().artifactShare?.emails ?? {}, a) : null; } catch { email = null; }
+    try { shareState = readShareState(o.queueDir ?? QUEUE_DIR); } catch { shareState = null; }
+    const p = restorePlan(ctx, { now, email, shareState });
+    return { known: p.known, parity: p.parity, possible: p.possible, browser: p.browser, reason: p.reason, missing: p.items.map((x) => x.name) };
   }, { known: false });
-  steps.sets = attempt(() => ({ accounts: Object.entries(readSets(ctx).accounts).map(([a, e]) => ({ acct: id8(a), count: e.connectors.length, settled: !!e.settled, withheld: !!e.withheld, eventAt: e.eventAt ?? null })) }), { accounts: [] });
+  steps.sets = attempt(() => ({ accounts: Object.entries(readSets(ctx).accounts).map(([a, e]) => ({ acct: id8(a), count: e.connectors.length, names: [...new Set(e.connectors.map((x) => x.name).filter(Boolean))].slice(0, 40), settled: !!e.settled, withheld: !!e.withheld, eventAt: e.eventAt ?? null })) }), { accounts: [] });
   steps.stale = attempt(() => {
     const m = readStaleMarker(ctx);
     if (!m) return { marker: false };
-    return { marker: true, computed: !!m.stale, count: m.stale?.count ?? null, known: m.stale?.known ?? null, sessions: (m.stale?.sessions ?? []).map((x) => x.title ?? x.id) };
+    return { marker: true, computed: !!m.stale, count: m.stale?.count ?? null, known: m.stale?.known ?? null, sessionCount: (m.stale?.sessions ?? []).length };
   }, { marker: false });
   steps.localEntries = attempt(() => {
     const r = readLocal(ctx);
@@ -109,7 +115,7 @@ export function formatReport(rep) {
   const out = [`switch at ${new Date(rep.sw).toISOString()}: ${rep.from ?? '?'} -> ${rep.to ?? '?'} (report ${rep.stage}, built ${new Date(rep.builtAt).toISOString()})`];
   if (s.restore) out.push(`restore plan: ${!s.restore.known ? `unknown (${s.restore.reason ?? s.restore.error ?? 'no data'})` : s.restore.parity ? 'level with the other account(s)' : `${s.restore.missing.length} connector(s) to add: ${s.restore.missing.join(', ')} (${s.restore.browser ?? 'no browser'}${s.restore.possible ? '' : ', not possible yet'})`}`);
   if (s.sets) out.push(`connector sets: ${s.sets.accounts.map((a) => `${a.acct} has ${a.count}${a.settled ? '' : ' (not settled)'}`).join('; ') || 'none captured'}`);
-  if (s.stale) out.push(`stale sessions: ${!s.stale.marker ? 'no marker' : !s.stale.computed ? 'not computed yet (the set has not settled)' : `${s.stale.count} out of date${s.stale.sessions.length ? `: ${s.stale.sessions.join(', ')}` : ''}`}`);
+  if (s.stale) out.push(`stale sessions: ${!s.stale.marker ? 'no marker' : !s.stale.computed ? 'not computed yet (the set has not settled)' : `${s.stale.count} out of date`}`);
   if (s.localEntries) out.push(`local connector entries: ${s.localEntries.entries.length ? `${s.localEntries.entries.join(', ')}${s.localEntries.held.length ? `; held: ${s.localEntries.held.join(', ')}` : ''}${s.localEntries.notOk.length ? `; not ok: ${s.localEntries.notOk.join(', ')}` : ''}` : 'none managed'}`);
   if (s.sweep) out.push(`switch sweep (Remote Control links): ${s.sweep.forSwitch ? (s.sweep.firstDoneAt ? 'first pass done' : 'started, not finished') : 'not recorded for this switch'}`);
   if (s.artifacts) out.push(`artifact queue: ${s.artifacts.pending} pending, ${s.artifacts.open} open`);
