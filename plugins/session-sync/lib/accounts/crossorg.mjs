@@ -57,13 +57,16 @@ export function decide(hist, t) {
   if (!Array.isArray(hist) || hist.length < 2 || !t || !Number.isFinite(t.lastAssistantAt)) return null;
   const last = hist[hist.length - 1];
   const sw = last.at;
-  if (!(t.lastAssistantAt < sw)) return null;
+  if (!(t.lastAssistantAt < sw - DETECT_LAG_MS)) return null;
   if (t.compactAfter) return null;
   let prior = null;
   for (const e of hist) { if (e.at <= t.lastAssistantAt) prior = e; else break; }
   if (!prior || prior.acct === last.acct) return null;
   return { sw, from: prior.acct, to: last.acct };
 }
+
+/** switch-history.json stamps the waiter's detection of a sign-in (30 s poll), later than the sign-in itself: a turn that ended within this of the recorded switch is not counted as before it. */
+export const DETECT_LAG_MS = 3 * 60 * 1000;
 
 const p2 = (n) => String(n).padStart(2, '0');
 /** Local time, like 2026-12-06 10:47. */

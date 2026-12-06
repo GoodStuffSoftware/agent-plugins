@@ -87,6 +87,9 @@ export function tailFacts(file, { maxBytes = TAIL_MAX } = {}) {
 }
 
 const SAFE = /^[A-Za-z0-9_-]{8,64}$/;
+/** A marker written up to this long before the session's last assistant turn still counts as newer: the session writes it, then answers with a short reply stamped after it. */
+export const MARKER_GRACE_MS = 10 * 60 * 1000;
+const cleanPath = (f) => f.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
 
 /** The agent-companion checkpoint marker for a session: named by the CLI session id (or the local_ id). {at, newer} or null. */
 export function readMarker(home, ids, lastTurnMs) {
@@ -98,8 +101,8 @@ export function readMarker(home, ids, lastTurnMs) {
     let j = null; try { j = JSON.parse(text.replace(/^﻿/, '')); } catch { /* unreadable marker */ }
     const at = j && typeof j.at === 'string' ? Date.parse(j.at) : NaN;
     // 0.5.28 (crossorg.mjs): the file list the session wrote (paths only, at most 10, each cut at 300 characters)
-    const files = Array.isArray(j?.files) ? j.files.filter((f) => typeof f === 'string' && f.trim()).slice(0, 10).map((f) => f.slice(0, 300)) : [];
-    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs, id, files } : { at: null, newer: false, id, files };
+    const files = Array.isArray(j?.files) ? j.files.filter((f) => typeof f === 'string' && f.trim()).slice(0, 10).map(cleanPath) : [];
+    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs - MARKER_GRACE_MS, id, files } : { at: null, newer: false, id, files };
   }
   return null;
 }
@@ -163,7 +166,7 @@ export function logSends(ctx, sends, { now = ctx.now(), result = 'handed-off' } 
   if (!sends.length) return false;
   try {
     mkdirSync(ctx.acc, { recursive: true });
-    appendFileSync(sendsLog(ctx), sends.map((s) => `${JSON.stringify({ at: new Date(now).toISOString(), session: s.session, result })}\n`).join(''));
+    appendFileSync(sendsLog(ctx), sends.map((s) => `${JSON.stringify({ at: new Date(now).toISOString(), session: String(s.session ?? '').replace(/^local_/, '').slice(0, 8), result })}\n`).join(''));
     return true;
   } catch { return false; }
 }

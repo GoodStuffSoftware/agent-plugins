@@ -1449,7 +1449,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'crossOrg.prompt': v, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'pluginMirror.enabled' ||key === 'pluginMirror.catalog') {
+  if (key === 'pluginMirror.enabled' || key === 'pluginMirror.catalog') {
     if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error(`usage: config ${key} <true|false>   (a value is required)`); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
     saveConfig({ pluginMirror: { [key.split('.')[1]]: on } });

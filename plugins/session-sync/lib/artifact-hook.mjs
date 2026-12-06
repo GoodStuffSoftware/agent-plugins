@@ -121,11 +121,13 @@ try {
     const cfg = prompt && sid && transcript && !prompt.startsWith('/') ? loadConfig() : null;
     if (cfg && cfg.crossOrg.prompt !== 'off') {
       const { crossOrgCheck } = await import('./accounts/crossorg.mjs');
-      const out = await crossOrgCheck({ acc: join(STATE_DIR, 'accounts'), sid, transcript, mode: cfg.crossOrg.prompt, emails: cfg.artifactShare?.emails ?? {}, home: homedir() });
+      // block only a prompt the user can send again: a session the app does not list as interactive (headless, -p, resume) is warned instead
+      let promptMode = cfg.crossOrg.prompt;
+      if (promptMode === 'block') { try { const active = await activeAccount(); if (!active || !(await interactiveSessionFor(active, sid))) promptMode = 'warn'; } catch { promptMode = 'warn'; } }
+      const out = await crossOrgCheck({ acc: join(STATE_DIR, 'accounts'), sid, transcript, mode: promptMode, emails: cfg.artifactShare?.emails ?? {}, home: homedir() });
       if (out) {
         log(`cross-org: ${out.decision === 'block' ? 'blocked' : 'warned'} session ${sid.slice(0, 8)}`);
-        try { writeSync(1, `${JSON.stringify(out)}
-`); } catch { /* no stdout */ }
+        try { writeSync(1, `${JSON.stringify(out)}\n`); } catch { /* no stdout */ }
       }
     }
   } else if (mode === 'wake') {

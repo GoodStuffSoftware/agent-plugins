@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { decide, buildTexts, readHistory, localTime, pruneMarkers, MARKER_MAX_AGE_MS } from '../lib/accounts/crossorg.mjs';
+import { decide, buildTexts, readHistory, localTime, pruneMarkers, crossOrgCheck, MARKER_MAX_AGE_MS } from '../lib/accounts/crossorg.mjs';
 import { crossOrgSettings } from '../lib/config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -109,14 +109,34 @@ test('no warning when the history does not reach back to the last turn', () => {
   assert.equal(run(w), null);
 });
 
-test('block mode blocks the first prompt once, the second try passes', () => {
-  const w = world({ cfg: { crossOrg: { prompt: 'block' } } });
-  const out = run(w);
+test('block mode blocks the first prompt once, the second try passes', async () => {
+  const w = world();
+  const o = { acc: w.acc, sid: SID, transcript: w.transcript, mode: 'block', emails: {}, home: w.home };
+  const out = await crossOrgCheck(o);
   assert.equal(out.decision, 'block');
   assert.match(out.reason, /last ran on account bbbbbbbb before the account switch at/);
   assert.match(out.reason, /Send your message again/);
   assert.equal(out.systemMessage, undefined);
+  assert.equal(await crossOrgCheck(o), null);
+  assert.equal(await crossOrgCheck(o), null);
+  assert.equal(markers(w).length, 1);
+});
+
+test('block mode in the hook: a session the app does not list as interactive is warned, never blocked', () => {
+  const w = world({ cfg: { crossOrg: { prompt: 'block' } } });   // no app record for the session in the fixture
+  const out = run(w);
+  assert.equal(out.decision, undefined);
+  assert.ok(out.systemMessage);
   assert.equal(run(w), null);
+});
+
+test('a marker written shortly before the last turn (the checkpoint reply follows it) still counts as newer', () => {
+  const w = world({ marker: { v: 1, at: iso(SW - 3600000 - 120000), files: ['C:/work/notes/a.md'] } });   // 2 min before the last assistant record
+  assert.match(run(w).hookSpecificOutput.additionalContext, /a\.md/);
+});
+
+test('a turn that ended within the detection lag of the recorded switch is not counted as before it', () => {
+  const w = world({ lines: [asst(SW - 60000), userLine(SW + 60000)] });
   assert.equal(run(w), null);
 });
 
@@ -160,10 +180,10 @@ test('a checkpoint marker older than the last pre-switch turn is not listed', ()
 });
 
 test('decide and buildTexts: the pure parts', () => {
-  const hist = [{ at: SW - 1000, acct: B }, { at: SW, acct: A }];
-  assert.deepEqual(decide(hist, { lastAssistantAt: SW - 500, compactAfter: false }), { sw: SW - 0, from: B, to: A });
+  const hist = [{ at: SW - 3600000, acct: B }, { at: SW, acct: A }];
+  assert.deepEqual(decide(hist, { lastAssistantAt: SW - 300000, compactAfter: false }), { sw: SW - 0, from: B, to: A });
   assert.equal(decide(hist, { lastAssistantAt: SW, compactAfter: false }), null, 'not before the switch');
-  assert.equal(decide(hist, { lastAssistantAt: SW - 500, compactAfter: true }), null);
+  assert.equal(decide(hist, { lastAssistantAt: SW - 300000, compactAfter: true }), null);
   assert.equal(decide(hist, null), null);
   const t = buildTexts({ from: B, sw: SW, ctxTokens: null, emails: {}, marker: null });
   assert.match(t.user, /re-reads its whole context/);

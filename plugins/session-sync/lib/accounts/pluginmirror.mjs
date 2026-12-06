@@ -216,7 +216,7 @@ const connectorsOf = (connectors, acct) => {
   }
   return [];
 };
-const hostOf = (url) => { try { const h = new URL(String(url)).hostname.toLowerCase(); return h && !h.includes('<') ? h : null; } catch { return null; } };
+const hostOf = (url) => { if (String(url).includes('<redacted>')) return null; try { const h = new URL(String(url)).hostname.toLowerCase(); return h && !h.includes('<') ? h : null; } catch { return null; } };
 
 /** The required userConfig option keys of a plugin.json (option field `required: true`), sorted; only key names. */
 function requiredConfig(meta) {
@@ -238,6 +238,8 @@ function mcpServersOf(dir, meta) {
 function connectorMatch(dir, meta, held) {
   const servers = Object.values(mcpServersOf(dir, meta));
   if (!servers.length || !held.length) return null;
+  // a plugin with skills, commands, agents or hooks of its own is more than its connector: installing it still adds those
+  if (['skills', 'commands', 'agents', 'hooks'].some((d) => existsSync(join(dir, d)))) return null;
   const byHost = new Map();
   for (const c of held) { const h = hostOf(c?.url); if (h && c.name && !byHost.has(h)) byHost.set(h, String(c.name)); }
   const out = [];

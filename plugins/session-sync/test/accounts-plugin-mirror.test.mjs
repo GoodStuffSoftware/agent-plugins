@@ -377,6 +377,15 @@ test('gaps: a required userConfig option is named, an http-only plugin the accou
   const g2 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('inl', inl)] }, accts[1]], new Map(), new Map(), {}, conns);
   assert.equal(g2[0].closes, 'connector');
   assert.ok(formatPlugins({ accounts: [{ acct: ACCT_B, org: ORG_B, plugins: [] }], gaps, settings: pluginMirrorSettings({}) }).some((l) => /connector Example Tools: no install needed/.test(l)));
+  // a plugin with its own skills is more than its connector: the install is still advised; a redacted connector url never matches a host
+  const sk = join(root, 'sk');
+  put(join(sk, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'sk', version: '1.0.0' }));
+  put(join(sk, '.mcp.json'), JSON.stringify({ mcpServers: { svc: { type: 'http', url: 'https://mcp.example.test/mcp' } } }));
+  put(join(sk, 'skills', 'one', 'SKILL.md'), 'x');
+  const g3 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('sk', sk)] }, accts[1]], new Map(), new Map([['m1', new Set(['sk'])]]), {}, conns);
+  assert.equal(g3[0].closes, 'cli-marketplace');
+  const g4 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('conn', connDir)] }, accts[1]], new Map(), new Map([['m1', new Set(['conn'])]]), {}, { [ACCT_B]: [{ name: 'Redacted', url: 'https://mcp.example.test/<redacted>' }] });
+  assert.equal(g4[0].closes, 'cli-marketplace');
   assert.equal(JSON.stringify(gaps).includes('—'), false);
 });
 

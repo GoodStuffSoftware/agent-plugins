@@ -164,7 +164,7 @@ test('checkpointFacts: without send nothing is planned or logged; with send the 
   const log = readFileSync(sendsLog(w.ctx), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(log.length, 1);
   assert.deepEqual(Object.keys(log[0]), ['at', 'session', 'result']);
-  assert.equal(log[0].session, recordId(1));
+  assert.equal(log[0].session, recordId(1).replace(/^local_/, '').slice(0, 8), 'the log keeps an 8-character prefix, not the full id');
   assert.ok(!JSON.stringify(go).includes(BODY), 'no transcript text is carried');
 });
 
