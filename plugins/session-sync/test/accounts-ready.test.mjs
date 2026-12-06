@@ -258,6 +258,52 @@ test('ready: an app copy of the target account that cannot be brought up to the 
   assert.equal(r3.verdict, 'GO');   // control: with the cache present the same world is GO
 });
 
+/** 0.5.28: one warm session of the loaded account, with a transcript under the world's home. */
+function warmSession(w, n, { title = 'Warm session', minAgo = 10, cr = 130000 } = {}) {
+  const now = w.ctx.now();
+  putRecord(w.fA.path, n, { title, lastActivityAt: new Date(now - minAgo * 60000).toISOString() }, w.clock.tick());
+  const dir = join(w.home, '.claude', 'projects', `C--synthetic-project-${n}`);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${uuid('d', n)}.jsonl`);
+  const ts = new Date(now - minAgo * 60000).toISOString();
+  writeFileSync(file, `${JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: 'BODY' }], usage: { input_tokens: 2, cache_creation_input_tokens: 10, cache_read_input_tokens: cr } }, type: 'assistant', timestamp: ts })}\n`);
+  const m = (now - minAgo * 60000) / 1000;
+  fs.utimesSync(file, m, m);
+}
+
+test('ready checkpoint (0.5.28): the sessions-active list is in the JSON and text and never changes the verdict; --checkpoint adds the send plan and one log line; without it nothing is logged', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  warmSession(w, 5);
+  const plain = await w.run({ to: B });
+  assert.equal(plain.checkpoint.sessions.length, 1);
+  assert.equal(plain.checkpoint.sessions[0].title, 'Warm session');
+  assert.equal(plain.checkpoint.sessions[0].contextK, 130);
+  assert.equal(plain.checkpoint.send, null);
+  assert.equal(existsSync(accPath(w.ctx, 'checkpoint-sends.log')), false);
+  const text = formatReady(plain).join('\n');
+  assert.match(text, /sessions active in the last 60 min: 1/);
+  assert.match(text, /Warm session .*~130k tokens, no checkpoint; run \/compact after the checkpoint/);
+  assert.ok(!text.includes('BODY'));
+  const sent = await w.run({ to: B, checkpoint: true, selfSessions: ['some-other-session'] });
+  assert.equal(sent.verdict, plain.verdict);
+  assert.deepEqual(sent.reasons, plain.reasons);
+  assert.equal(sent.checkpoint.send.to.length, 1);
+  assert.equal(readFileSync(accPath(w.ctx, 'checkpoint-sends.log'), 'utf8').trim().split('\n').length, 1);
+  const me = await w.run({ to: B, checkpoint: true, selfSessions: [uuid('d', 5)] });
+  assert.equal(me.checkpoint.send.to.length, 0);
+  assert.equal(me.checkpoint.send.skipped[0].reason, 'self');
+  assert.equal(readFileSync(accPath(w.ctx, 'checkpoint-sends.log'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('ready checkpoint (0.5.28): a failing checkpoint read is a note in the JSON, not an error and not a NO-GO', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  const base = await w.run({ to: B });
+  const r = await w.run({ to: B, deps: { checkpoint: () => { throw new Error('boom'); } } });
+  assert.equal(r.verdict, base.verdict);
+  assert.equal(r.checkpoint.checked, false);
+  assert.match(formatReady(r).join('\n'), /not checked \(boom\)/);
+});
+
 test('waiterOlderThanSelf: only a live older claim counts, and nothing else is read', () => {
   const w = world({ waiterVersion: '0.5.16' });
   assert.equal(waiterOlderThanSelf(w.ctx, '0.5.17'), true);
@@ -295,6 +341,7 @@ test('cli: accounts ready exits 2 for an unknown --to and for --to without a val
   assert.equal(j.target, CB.slice(0, 8));
   assert.ok(Array.isArray(j.copies) && typeof j.elapsedMs === 'number' && 'before' in j.waiter && 'after' in j.waiter);
   assert.ok('rc' in j, 'the Remote Control name report is part of the JSON');
+  assert.ok('checkpoint' in j && Array.isArray(j.checkpoint.sessions) && j.checkpoint.send === null, '0.5.28: the sessions-active list is part of the JSON; nothing is planned without --checkpoint');
 });
 
 test('cli: accounts ready exits 2 (not 3) when the desktop store is missing', () => {

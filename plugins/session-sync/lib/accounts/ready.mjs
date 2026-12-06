@@ -37,6 +37,7 @@ import { loadConfig, connectorParitySettings } from '../config.mjs';
 import { localEntriesStatus } from './localentries.mjs';
 import { webForAccount, webLine } from './webadd.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
+import { checkpointFacts, formatCheckpoint } from './checkpoint.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const SELF_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -210,7 +211,7 @@ export async function runReady(ctx, o = {}) {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
-    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
+    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -316,8 +317,13 @@ export async function runReady(ctx, o = {}) {
   let web = null;
   try { web = await deps.web(ctx, target); } catch { web = null; }
 
+  // 9 (0.5.28): the sessions of the loaded account that ended a turn in the last 60 minutes, their context size and checkpoint state; with
+  // `--checkpoint` also the send plan. Info only: never a NO-GO, and it never waits on a checkpoint marker.
+  let checkpoint = null;
+  try { checkpoint = deps.checkpoint(ctx, loaded, { home, now, send: !!o.checkpoint, self: o.selfSessions ?? [], midTurnIds: midTurn.map((m) => m.id) }); } catch (e) { checkpoint = { windowMin: 60, checked: false, reason: String(e?.message ?? e).slice(0, 160), sessions: [], send: null }; }
+
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
@@ -401,6 +407,7 @@ export function formatReady(r) {
   out.push(...formatRcNames(r.rc));
   for (const l of r.localEntries?.lines ?? []) out.push(l);
   if (r.web) out.push(webLine(r.web));
+  out.push(...formatCheckpoint(r.checkpoint));
   out.push(`${r.elapsedMs} ms`);
   return out;
 }

@@ -1108,7 +1108,8 @@ async function accountsCommand(sub, args) {
       else if (ti >= 0) to = args[ti + 1] ?? '';
       if (to !== null && (!to || to.startsWith('--'))) throw new ReadyError('--to needs an account id (or the start of one)');
       const rcs = rcRestoreNow();
-      const r = await runReady(ctx, { to, live: has('--live'), rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
+      const selfSessions = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_CODE_HOST_SESSION_ID];   // 0.5.28: the session running this command is never sent a checkpoint
+      const r = await runReady(ctx, { to, live: has('--live'), checkpoint: has('--checkpoint'), selfSessions, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
       emit(r, formatReady(r));
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
