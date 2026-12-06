@@ -7,7 +7,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildReport, formatReport } from '../lib/accounts/afterswitch.mjs';
@@ -230,6 +230,35 @@ test('a swap that fails after the old copy moved aside puts the old copy back', 
   assert.equal(r.rows[0].action, 'locked');
   assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
   assert.deepEqual(readdirSync(join(w.userData, 'rpm', ACCT_A, ORG_A)).sort(), ['manifest.json', 'plugin_AAA', 'plugin_BBB', 'plugin_CCC']);
+});
+
+test('a failed (not locked) copy waits like a locked one; a failed rollback names the old copy and the next run does not delete it', () => {
+  const w = world(both());
+  const real = renameSyncReal;
+  let n = 0;
+  // 1: old aside ok, 2: new into place fails, 3: putting the old copy back fails too
+  const rename = (a, b) => { n++; if (n === 2 || n === 3) { const e = new Error('denied'); e.code = 'EPERM'; throw e; } return real(a, b); };
+  const lockedUntil = new Map();
+  const r1 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
+  assert.equal(r1.rows[0].action, 'failed');
+  assert.equal(r1.failed, 1);
+  assert.match(r1.rows[0].error, /old copy is at .*\.session-sync-old-/);
+  assert.ok(lockedUntil.get(`${ACCT_A}/session-sync`) > w.ctx.now(), 'a failed copy waits before the next try');
+  // the folder is gone and the old copy sits beside it; a later run does not delete it
+  const aside = join(dirname(w.rpmDir(ACCT_A, 'plugin_AAA')), '.session-sync-old-plugin_AAA');
+  assert.ok(existsSync(aside), 'the old copy is kept beside the missing folder');
+  assert.equal(existsSync(w.rpmDir(ACCT_A, 'plugin_AAA')), false);
+  runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' } });
+  assert.ok(existsSync(aside), 'the only old copy is not deleted');
+});
+
+test('the waiter watch does not log a copy it leaves for the CLI (skipped-self) every minute', () => {
+  const w = world(both());
+  const lines = [];
+  let t = 1_000_000;
+  const watch = createMirrorWatch(w.ctx, { home: w.home, settings: () => pluginMirrorSettings({}), clock: () => t, log: (l) => lines.push(l), deps: { selfRoot: w.rpmDir(ACCT_A, 'plugin_AAA') } });
+  watch.tick();
+  assert.equal(lines.some((l) => /skipped-self/.test(l)), false);
 });
 
 test('restore puts the replaced copy back, holds it, and a newer CLI install lifts the hold', () => {

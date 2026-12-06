@@ -82,7 +82,7 @@ export async function buildReport(ctx, o = {}) {
     return { marker: !!m, forSwitch: !!m && Math.abs(Date.parse(m.switchAt) - sw) < 5 * 60 * 1000, checkedTasks: Object.keys(m?.checked ?? {}).length, flagged };
   }, { marker: false });
   steps.plugins = attempt(() => {   // 0.5.27: plugins one account has and another lacks, and app copies that lag the CLI install (read only; `accounts plugins mirror` fixes the lag)
-    const plan = planPlugins(ctx, { emails: loadConfig().artifactShare?.emails ?? {} });
+    const plan = planPlugins(ctx, {});   // no addresses: the report holds names and counts only (the CLI view adds the address)
     return { accounts: plan.accounts.length, behind: plan.accounts.flatMap((a) => a.plugins.filter((p) => p.state === 'behind').map((p) => `${p.plugin} in ${id8(a.acct)}`)), mirror: plan.settings.enabled, gaps: plan.gaps.map((g) => ({ plugin: g.plugin, haveIn: g.haveIn.map(id8), missingIn: id8(g.missingIn), closes: g.closes, text: g.text })) };
   }, { accounts: 0, behind: [], gaps: [] });
   if (o.live) {

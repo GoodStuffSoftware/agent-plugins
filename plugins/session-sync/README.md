@@ -302,6 +302,7 @@ The desktop app loads its own copy of each claude.ai plugin per account (`%APPDA
 * **One mechanism.** `accounts ready` mirrors session-sync's own app copy through the same code (same backup folder, same log; not switched off by `pluginMirror.enabled`). Backups of older versions under `~/.claude/backups/rpm-session-sync-*` are left alone.
 * **Undo.** `accounts plugins restore <plugin> [--account <id>]` puts the replaced copy back and holds that plugin in that account until the CLI install is newer than the version you restored from. `config pluginMirror.enabled false` stops all mirroring (the waiter and the command).
 
+* **Limits.** The source is the user-scope CLI install of that name, else a project-scope one, so a project-only install is mirrored into every account. The waiter mirrors only while it runs (it exits when nothing is owed, for example with no account link). A copy that fails to swap waits 5 minutes before the next try, like a locked one. `accounts ready` ignores a restore hold on session-sync's own copy and clears it when it mirrors. The after-switch report names accounts by the first 8 characters only, never an address.
 * **A manual alternative (reported, not re-verified).** The agent-companion lead reports that turning a plugin off and on again in the desktop app's plugin manager made the app load the CLI install instead of its own copy (seen once, 2026-10-02). That is a change in the app's plugin manager, so it needs Mike's yes before anyone does it; the mirror needs none.
 
 ### Automatic connector restore (0.5.22)

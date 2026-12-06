@@ -177,7 +177,7 @@ export function computeGaps(accounts, cliMap, marketplaces, emails = {}) {
         if (mp) Object.assign(gap, { closes: 'cli-marketplace', command: `claude plugin install ${name}@${mp}`, text: `run: claude plugin install ${name}@${mp}` });
         else {
           const email = emailFor(emails, a.acct);
-          Object.assign(gap, { closes: 'claude-ai', needsApproval: true, email, text: `add it on claude.ai for ${email ?? a.acct} (an account change: needs the owner's yes)` });
+          Object.assign(gap, { closes: 'claude-ai', needsApproval: true, email, text: `add it on claude.ai for ${email ?? id8(a.acct)} (an account change: needs the owner's yes)` });
         }
       }
       gaps.push(gap);
@@ -281,12 +281,14 @@ function swapIn(ctx, row, srcDir, version, rpmRoot, deps, extraMeta = {}) {
   const aside = join(parent, `.session-sync-old-${row.id}`);
   const stage = `${backupDir(ctx, row.acct, row.name)}.incoming`;
   try {
-    rmSync(aside, { recursive: true, force: true });   // our own leftovers of a run that was cut short
+    // our own leftovers of a run that was cut short; but if the copy folder is gone, the aside folder is the only copy of the plugin: keep it
+    if (existsSync(row.dir)) rmSync(aside, { recursive: true, force: true });
+    else if (existsSync(aside)) return { action: 'failed', error: `the app copy is missing and the old copy is at ${aside}: not touched` };
     buildCopy(srcDir, tmp, version);
     for (const m of appMarkers(row.dir, tmp)) { try { cpSync(join(row.dir, m), join(tmp, m), { recursive: true }); } catch (e) { throw asLocked(e); } }
     try { rename(row.dir, aside); } catch (e) { throw asLocked(e); }
     try { rename(tmp, row.dir); } catch (e) {
-      try { rename(aside, row.dir); } catch { /* the old copy stays beside it: reported below */ }
+      try { rename(aside, row.dir); } catch (e2) { throw new Error(`could not put the new copy in place (${e?.message ?? e}) and could not put the old copy back (${e2?.message ?? e2}); the old copy is at ${aside}`); }
       throw asLocked(e);
     }
   } catch (e) {
@@ -358,7 +360,7 @@ export function runMirror(ctx, o = {}) {
         if (holds[key]) { delete holds[key]; writeJsonAtomic(holdsFile(ctx), holds); }   // the CLI install moved on: a restore no longer holds this copy back
         if (p.plugin === 'session-sync') out.selfCopyMirrored = true;
         o.lockedUntil?.delete(key);
-      } else if (r.action === 'locked') { out.locked++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); } else out.failed++;
+      } else if (r.action === 'locked') { out.locked++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); } else { out.failed++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); }   // a failed copy waits too: no full copy and verify every minute
       logMirror(ctx, { event: r.action, acct: p.acct, org: p.org, plugin: p.plugin, from: p.rpmVersion, to: p.cliVersion, match: p.match, ...(r.error ? { error: r.error } : {}), ...(r.backupError ? { backupError: r.backupError } : {}) });
     }
   }
@@ -423,7 +425,7 @@ export function createMirrorWatch(ctx, o = {}) {
         const settings = o.settings ? o.settings() : pluginMirrorSettings(loadConfig());
         if (!settings.enabled) return null;
         const r = runMirror(ctx, { home, settings, skipSelf: true, lockedUntil, deps: o.deps });
-        for (const row of r.rows) if (row.action && row.action !== 'waiting') o.log?.(`waiter: plugin mirror ${row.plugin} in ${id8(row.acct)}: ${row.action} (${row.from ?? '?'} -> ${row.to ?? '?'})${row.error ? `: ${row.error}` : ''}`);
+        for (const row of r.rows) if (row.action && row.action !== 'waiting' && row.action !== 'skipped-self') o.log?.(`waiter: plugin mirror ${row.plugin} in ${id8(row.acct)}: ${row.action} (${row.from ?? '?'} -> ${row.to ?? '?'})${row.error ? `: ${row.error}` : ''}`);
         return r;
       } catch (e) { o.log?.(`waiter: plugin mirror failed: ${e?.message ?? e}`); return null; }
     },
