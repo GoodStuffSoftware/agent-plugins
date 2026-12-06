@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.28 - 2026-12-06
+
+### Added
+
+* **session-sync:** `accounts ready` lists the loaded account's sessions active in the last 60 minutes, each with its context size and whether a checkpoint marker is newer than its last turn. `accounts ready --checkpoint` builds a send plan for the line "CHECKPOINT: account switch (session-sync)" that the calling agent sends to those sessions (the command sends nothing itself). Only transcript tails are read, for type, timestamp, token counts and compact markers; no message text.
+* **session-sync:** first-prompt notice after an account switch (UserPromptSubmit hook, `artifact-hook.mjs crossorg`). A session whose last assistant turn before the newest switch ran under the other account, with no compaction since, gets one warning with its next prompt: its earlier thinking is not carried over and the turn re-reads its whole context uncached. Once per session per switch (exclusive-create marker), so block mode blocks a prompt at most once and the second try passes. Config `crossOrg.prompt warn|block|off` (default warn; `off` exits before any file is read). A prompt that is not due costs one small history read and one stat. Markers under `accounts/` (`crossorg-<hash>.json`) older than 30 days are removed whenever a new one is made.
+
+### Changed
+
+* **session-sync:** `accounts plugins` gap advice is more exact. A plugin that needs a config option names it ("needs config: <key>") instead of a bare install line, and an http-only plugin the account already has as a connector says "the account already has this as connector <name>: no install needed".
+* **session-sync:** the `test` script includes `accounts-checkpoint` and `crossorg`.
+
 ## 0.5.27 - 2026-12-06
 
 ### Changed

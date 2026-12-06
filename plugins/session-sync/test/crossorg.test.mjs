@@ -5,12 +5,12 @@
 
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, utimesSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { decide, buildTexts, readHistory, localTime } from '../lib/accounts/crossorg.mjs';
+import { decide, buildTexts, readHistory, localTime, pruneMarkers, MARKER_MAX_AGE_MS } from '../lib/accounts/crossorg.mjs';
 import { crossOrgSettings } from '../lib/config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -191,4 +191,20 @@ test('the hooks file registers crossorg on UserPromptSubmit with a short timeout
   const h = hooks.UserPromptSubmit.flatMap((g) => g.hooks).find((x) => x.args.includes('crossorg') && /artifact-hook\.mjs$/.test(x.args[0]));
   assert.ok(h);
   assert.ok(h.timeout <= 10);
+});
+
+test('markers older than 30 days are pruned when a new marker is made; recent and unrelated files stay', () => {
+  const w = world();
+  const old = join(w.acc, 'crossorg-0123456789abcdef.json');
+  const fresh = join(w.acc, 'crossorg-fedcba9876543210.json');
+  const other = join(w.acc, 'state.json');
+  for (const f of [old, fresh, other]) writeFileSync(f, '{}');
+  const past = new Date(Date.now() - MARKER_MAX_AGE_MS - 86400000);
+  utimesSync(old, past, past);
+  utimesSync(other, past, past);
+  run(w);   // a due session: makes its own marker, which prunes
+  assert.equal(existsSync(old), false);
+  assert.equal(existsSync(fresh), true);
+  assert.equal(existsSync(other), true);
+  pruneMarkers(join(w.acc, 'does-not-exist'));   // never throws
 });

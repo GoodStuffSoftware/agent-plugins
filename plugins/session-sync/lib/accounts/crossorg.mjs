@@ -17,10 +17,23 @@
  * switch-history.json is only read. Any error: no output.
  */
 
-import { readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, statSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { emailOf } from '../artifacts.mjs';
+
+/** Markers older than this are removed (one is made per session per switch; a switch older than a month has no session worth warning). */
+export const MARKER_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
+
+/** Remove crossorg-*.json markers older than MARKER_MAX_AGE_MS. Called only when a new marker is made (once per session per switch), never on a prompt that is already decided. Never throws. */
+export function pruneMarkers(acc, now = Date.now()) {
+  try {
+    for (const f of readdirSync(acc)) {
+      if (!/^crossorg-[0-9a-f]{16}\.json$/.test(f)) continue;
+      try { const p = join(acc, f); if (now - statSync(p).mtimeMs > MARKER_MAX_AGE_MS) unlinkSync(p); } catch { /* gone or locked */ }
+    }
+  } catch { /* no folder */ }
+}
 
 export const crossOrgMarkerFile = (acc, sid, sw) => join(acc, `crossorg-${createHash('sha256').update(`${sid}:${sw}`).digest('hex').slice(0, 16)}.json`);
 
@@ -93,6 +106,7 @@ export async function crossOrgCheck(o) {
       try {
         mkdirSync(acc, { recursive: true });
         writeFileSync(markerFile, JSON.stringify({ v: 1, sw, d: state, at: o.now ?? Date.now() }), { flag: 'wx' });
+        pruneMarkers(acc, o.now ?? Date.now());
         return true;
       } catch { return false; }
     };
