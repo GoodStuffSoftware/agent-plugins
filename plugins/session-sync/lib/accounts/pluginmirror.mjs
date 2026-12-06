@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { compareVersions } from './version.mjs';
+import { readSets } from './connsets.mjs';
 import { loadConfig, PLUGIN_MIRROR_DEFAULTS, pluginMirrorSettings } from '../config.mjs';
 
 const SELF_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -159,7 +160,7 @@ export function rowState(row, cli, settings, holds = {}) {
  * `cli-install` (no rpm copy there and a CLI install exists: that account already loads the CLI install), `cli-marketplace` (print
  * `claude plugin install <name>@<marketplace>`), else `claude-ai` (an account change: it needs the owner's yes). Commands are printed, never run.
  */
-export function computeGaps(accounts, cliMap, marketplaces, emails = {}) {
+export function computeGaps(accounts, cliMap, marketplaces, emails = {}, connectors = {}) {
   const gaps = [];
   const names = [...new Set(accounts.flatMap((a) => a.plugins.map((p) => p.name)))].sort();
   for (const name of names) {
@@ -180,10 +181,74 @@ export function computeGaps(accounts, cliMap, marketplaces, emails = {}) {
           Object.assign(gap, { closes: 'claude-ai', needsApproval: true, email, text: `add it on claude.ai for ${email ?? id8(a.acct)} (an account change: needs the owner's yes)` });
         }
       }
+      advise(gap, src, cli, connectorsOf(connectors, a.acct));
       gaps.push(gap);
     }
   }
   return gaps;
+}
+
+/**
+ * 0.5.28: what else the source copy says about closing a gap. A plugin whose servers are all http and whose hosts the account already holds
+ * as connectors needs no install (closes `connector`); a plugin with a required userConfig option says which keys ("needs config: <key>").
+ * Only names and hosts go into the text: never a full url, query, id or token.
+ */
+function advise(gap, src, cli, held) {
+  const dir = [src?.dir, cli?.path].find((d) => d && existsSync(d));
+  if (!dir) return;
+  const meta = pluginJson(dir);
+  const match = connectorMatch(dir, meta, held);
+  if (match) {
+    Object.assign(gap, { closes: 'connector', connectors: match, text: `the account already has this as connector ${match.map((m) => m.name).join(', ')}: no install needed` });
+    delete gap.command; delete gap.needsApproval; delete gap.email;
+    return;
+  }
+  const keys = requiredConfig(meta);
+  if (keys.length) { gap.needsConfig = keys; gap.text = `${gap.text}; needs config: ${keys.join(', ')}`; }
+}
+
+const isObjOf = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const connectorsOf = (connectors, acct) => {
+  const id = String(acct ?? '').toLowerCase();
+  for (const [k, v] of Object.entries(connectors ?? {})) {
+    const key = String(k).toLowerCase();
+    if (key === id || (id.length >= 8 && key.length >= 8 && (key.startsWith(id) || id.startsWith(key)))) return Array.isArray(v) ? v : (v?.connectors ?? []);
+  }
+  return [];
+};
+const hostOf = (url) => { try { const h = new URL(String(url)).hostname.toLowerCase(); return h && !h.includes('<') ? h : null; } catch { return null; } };
+
+/** The required userConfig option keys of a plugin.json (option field `required: true`), sorted; only key names. */
+function requiredConfig(meta) {
+  const uc = meta?.userConfig;
+  if (!isObjOf(uc)) return [];
+  return Object.entries(uc).filter(([, o]) => isObjOf(o) && o.required === true).map(([k]) => String(k).slice(0, 60)).sort();
+}
+
+/** The MCP servers a plugin copy declares: .mcp.json (wrapped in `mcpServers` or not) and an inline plugin.json `mcpServers` object. */
+function mcpServersOf(dir, meta) {
+  const out = {};
+  const raw = readJson(join(dir, '.mcp.json'), null);
+  if (isObjOf(raw)) Object.assign(out, isObjOf(raw.mcpServers) ? raw.mcpServers : raw);
+  if (isObjOf(meta?.mcpServers)) Object.assign(out, meta.mcpServers);
+  return out;
+}
+
+/** [{name, host}] when the plugin has servers, every one is http with a url, and each host is held by one of the account's connectors; else null. */
+function connectorMatch(dir, meta, held) {
+  const servers = Object.values(mcpServersOf(dir, meta));
+  if (!servers.length || !held.length) return null;
+  const byHost = new Map();
+  for (const c of held) { const h = hostOf(c?.url); if (h && c.name && !byHost.has(h)) byHost.set(h, String(c.name)); }
+  const out = [];
+  for (const s of servers) {
+    if (!isObjOf(s) || s.type !== 'http' || s.command) return null;
+    const host = hostOf(s.url);
+    const name = host ? byHost.get(host) : null;
+    if (!name) return null;
+    if (!out.some((m) => m.host === host)) out.push({ name, host });
+  }
+  return out;
 }
 
 function emailFor(emails, acct) {
@@ -192,9 +257,12 @@ function emailFor(emails, acct) {
   return null;
 }
 
+/** The captured connector sets (names and redacted urls) per account; none when the store cannot be read. */
+function capturedConnectors(ctx) { try { return readSets(ctx).accounts; } catch { return {}; } }
+
 /**
  * Read both sides and say what is what.
- * o: { home, settings, emails }. Returns {accounts:[{acct, org, email, plugins:[{plugin, id, marketplace, kind, dir, rpmVersion, cliVersion, cliMarketplace, cliPath, match, state}]}], gaps}.
+ * o: { home, settings, emails, connectors }. Returns {accounts:[{acct, org, email, plugins:[{plugin, id, marketplace, kind, dir, rpmVersion, cliVersion, cliMarketplace, cliPath, match, state}]}], gaps}.
  */
 export function planPlugins(ctx, o = {}) {
   const home = o.home ?? ctx.home ?? homedir();
@@ -214,7 +282,7 @@ export function planPlugins(ctx, o = {}) {
       state: rowState(r, cli, settings, holds),
     });
   }
-  return { accounts, gaps: computeGaps(accounts, cliMap, o.marketplaces ?? readCliMarketplaces(home), emails), settings };
+  return { accounts, gaps: computeGaps(accounts, cliMap, o.marketplaces ?? readCliMarketplaces(home), emails, o.connectors ?? capturedConnectors(ctx)), settings };
 }
 
 /* ------------------------------------------------------------------ the copy */
