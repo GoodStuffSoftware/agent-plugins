@@ -39,6 +39,7 @@ import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog
 import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
+import { afterSwitchStep } from './afterswitch.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
 /** How long the watcher looks for the app's own launch-restore lines after a start (they come within a minute or two). */
@@ -462,6 +463,12 @@ export async function runWaiter(ctx, o = {}) {
     const go = (f) => applyLocalEntries(ctx, { signedIn, force: f }).catch((e) => { o.log?.(`waiter: local entries failed: ${e?.message ?? e}`); }).then(() => { if (w.entriesForce) { w.entriesForce = false; return go(true); } w.entriesBusy = false; });
     try { go(!!force).catch(() => { w.entriesBusy = false; }); } catch (e) { w.entriesBusy = false; o.log?.(`waiter: local entries failed: ${e?.message ?? e}`); }
   };
+  /** 0.5.26: the post-switch report (accounts/post-switch.json): early when the switch is first seen, final once the sign-in has settled. One at a time, in the background. */
+  const afterSwitchLook = () => {
+    if (w.afterSwitching) return;
+    w.afterSwitching = true;
+    afterSwitchStep(ctx).then((st) => { if (st) o.log?.(`waiter: post-switch report written (${st})`); }).catch(() => {}).then(() => { w.afterSwitching = false; });
+  };
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
@@ -612,7 +619,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running) { sweepLook(); turnEndLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
+      if (app.running) { sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 
