@@ -66,7 +66,9 @@ export async function buildReport(ctx, o = {}) {
   }, { marker: false });
   steps.localEntries = attempt(() => {
     const r = readLocal(ctx);
-    return { entries: Object.keys(r.entries), held: Object.entries(r.entries).filter(([, e]) => e.held).map(([k]) => k), checkedAt: r.last?.at || null, error: r.last?.error ?? null, notOk: (r.last?.entries ?? []).filter((x) => /fail|error|unreach|auth/i.test(`${x.state} ${x.auth ?? ''}`)).map((x) => x.name) };
+    // held = turned off because the account has a connector at the same url: not a fault, so never listed as needing sign-in
+    const held = [...new Set([...Object.entries(r.entries).filter(([, e]) => e.held).map(([k]) => k), ...(r.last?.entries ?? []).filter((x) => x.state === 'held').map((x) => x.name)])];
+    return { entries: Object.keys(r.entries), held, checkedAt: r.last?.at || null, error: r.last?.error ?? null, notOk: (r.last?.entries ?? []).filter((x) => !held.includes(x.name) && /fail|error|unreach|auth/i.test(`${x.state} ${x.auth ?? ''}`)).map((x) => x.name) };
   }, { entries: [] });
   steps.sweep = attempt(() => { const d = readSweepDone(ctx); return { recorded: !!d, forSwitch: !!d && Math.abs(d.at - sw) < 5 * 60 * 1000, firstDoneAt: d?.firstDoneAt ?? null, secondDoneAt: d?.secondDoneAt ?? null }; }, { recorded: false });
   steps.artifacts = attempt(() => {
@@ -121,7 +123,7 @@ export function formatReport(rep) {
   if (s.restore) out.push(`restore plan: ${!s.restore.known ? `unknown (${s.restore.reason ?? s.restore.error ?? 'no data'})` : s.restore.parity ? 'level with the other account(s)' : `${s.restore.missing.length} connector(s) to add: ${s.restore.missing.join(', ')} (${s.restore.browser ?? 'no browser'}${s.restore.possible ? '' : ', not possible yet'})`}`);
   if (s.sets) out.push(`connector sets: ${s.sets.accounts.map((a) => `${a.acct} has ${a.count}${a.settled ? '' : ' (not settled)'}`).join('; ') || 'none captured'}`);
   if (s.stale) out.push(`stale sessions: ${!s.stale.marker ? 'no marker' : !s.stale.computed ? 'not computed yet (the set has not settled)' : `${s.stale.count} out of date`}`);
-  if (s.localEntries) out.push(`local connector entries: ${s.localEntries.entries.length ? `${s.localEntries.entries.join(', ')}${s.localEntries.held.length ? `; held: ${s.localEntries.held.join(', ')}` : ''}${s.localEntries.notOk.length ? `; not ok: ${s.localEntries.notOk.join(', ')}` : ''}` : 'none managed'}`);
+  if (s.localEntries) out.push(`local connector entries: ${s.localEntries.entries.length ? `${s.localEntries.entries.join(', ')}${s.localEntries.held.length ? `; held (account connector in use): ${s.localEntries.held.join(', ')}` : ''}${s.localEntries.notOk.length ? `; needs sign-in or not ok: ${s.localEntries.notOk.join(', ')}` : ''}` : 'none managed'}`);
   if (s.sweep) out.push(`switch sweep (Remote Control links): ${s.sweep.forSwitch ? (s.sweep.firstDoneAt ? 'first pass done' : 'started, not finished') : 'not recorded for this switch'}`);
   if (s.artifacts) out.push(`artifact queue: ${s.artifacts.pending} pending, ${s.artifacts.open} open`);
   if (s.connectorCheck) out.push(`scheduled-task connector check: ${s.connectorCheck.forSwitch ? `${s.connectorCheck.checkedTasks} task(s) checked${s.connectorCheck.flagged.length ? `; flagged: ${s.connectorCheck.flagged.join(', ')}` : ''}` : 'not recorded for this switch'}`);

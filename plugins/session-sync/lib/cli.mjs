@@ -912,7 +912,8 @@ async function afterSwitchCommand(ctx, args) {
   const mark = !!rep && args.includes('--done');
   if (mark) markAfterSwitchDone(ctx.acc, sw);
   const s = rep?.steps ?? {};
-  const sessionSteps = !rep ? [] : [
+  const done = !!doneBefore || mark;   // a switch marked done has no session steps left
+  const sessionSteps = !rep || done ? [] : [
     'Connector check of this session: ToolSearch select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector; call session_connectors_status; reconnect_session_connector for each failed row of kind connector or plugin; for a failed user row named in localEntries, one ToolSearch whose query holds the name; never set_session_connector_enabled.',
     ...(s.restore?.known && s.restore.parity === false ? ['The connector restore plan is not level: hand off to the restore-connectors skill (accounts connectors --restore-plan).'] : []),
     ...(s.rcNames?.checked && (s.rcNames.randomNamed > 0 || s.rcNames.queued > 0 || s.rcNames.attention) ? ['Remote Control: names need attention; follow `accounts ready` guidance for interactive sessions active in the last 7 days.'] : []),
@@ -923,7 +924,7 @@ async function afterSwitchCommand(ctx, args) {
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   if (mark) lines.push('marked done: no more nudges for this switch');
   sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done: !!doneBefore || mark, doneAt: doneBefore, sessionSteps }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps }, lines);
   return 0;
 }
 
