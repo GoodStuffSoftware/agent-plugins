@@ -14,18 +14,20 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts after-switch --json
 
 ## Steps
 
-1. Run the command above. `report` is the plugin's part: restore plan, connector sets per account, stale sessions, local connector entries, switch sweep, artifact queue, scheduled-task connector check, Remote Control names and bus failures. `report: null` means no switch is recorded: tell the user so in one line and stop. `sessionSteps` lists what is left for this session.
+1. Run the command above. `report` is the plugin's part: restore plan, connector sets per account, stale sessions, local connector entries, switch sweep, artifact queue, scheduled-task connector check, Plugins across accounts, Remote Control names and bus failures. `report: null` means no switch is recorded: tell the user so in one line and stop. `sessionSteps` lists what is left for this session.
 2. **Connector check of this session.** Load the tools with ToolSearch `select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector`, call `session_connectors_status`, and call `reconnect_session_connector` with the name of each row with status `failed` and kind `connector` or `plugin`, once, silently. For a failed row of kind `user` whose name is in `report.steps.localEntries.entries`, run one ToolSearch whose query contains that name (the session harness connects it again). Ignore every other failed row. Never call `set_session_connector_enabled`. Name needs_auth rows and say "type /mcp to sign in". Compare with the account's expected connectors in `report.steps.sets` (the `names` list of the account the app is signed in to) (a row with the name, or tools named `mcp__<name>__*`, counts as present); a set that is "not settled" may be short.
 3. **Connectors still missing on the account.** When `report.steps.restore.parity` is false, hand off to the `restore-connectors` skill (it asks the user once). When it is true or unknown, say nothing about it.
 4. **Remote Control.** When `report.steps.rcNames` reports random-named or queued sessions, or an attention flag, tell the user in one line which. Interactive sessions active in the last 7 days get their reconnect through the plugin's own repair (`accounts ready` shows the state); do not rename anything by hand.
-5. **Artifacts.** When `report.steps.artifacts.pending` is above 0, hand off to the `share-artifacts` skill.
-6. Mark the switch done: `node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts after-switch --done`. Do this last, also when a step handed something to the user.
+5. **Plugins across accounts.** When `report.steps.plugins.gaps` is not empty, tell the user in one line per gap which plugin one account lacks and the fix text (`claude plugin install ...` is printed for the user, never run; "add it on claude.ai" is an account change that needs the owner's yes). When `report.steps.plugins.behind` is not empty and mirroring is on, the waiter fixes it within a minute (`accounts plugins mirror` does it now); say nothing when both are empty.
+6. **Artifacts.** When `report.steps.artifacts.pending` is above 0, hand off to the `share-artifacts` skill.
+7. Mark the switch done: `node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts after-switch --done`. Do this last, also when a step handed something to the user.
 
 ## Final report (one block, at most six lines)
 
 - Switch: `<from> -> <to>`, when.
 - Connectors: this session's check result, and `restore parity` (level, or N to add).
 - Needs the user: sign-ins (`/mcp`), a browser step, flagged scheduled tasks, held local entries. Say "nothing" when there is none.
+- Plugins: one line when a plugin is missing from an account or a copy lags; nothing otherwise.
 - Remote Control and artifacts: one line each, only when not clean.
 
 No connector urls, ids, tokens or headers in the report. The command prints names and counts only.

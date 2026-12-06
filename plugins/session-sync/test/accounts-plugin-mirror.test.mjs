@@ -1,0 +1,457 @@
+/**
+ * 0.5.27 plugin mirror: the CLI install is mirrored into every lagging app copy, per account. Fixture trees only (a fake app data folder with
+ * `rpm/<acct>/<org>/manifest.json`, a fake home with `installed_plugins.json` and a cache); nothing real is read or written.
+ */
+
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, statSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { buildReport, formatReport } from '../lib/accounts/afterswitch.mjs';
+import { loadConfig, saveConfig, describeConfig } from '../lib/config.mjs';
+import {
+  readRpm, readCliInstalls, pickCli, planPlugins, runMirror, restorePlugin, createMirrorWatch, computeGaps, readCliMarketplaces,
+  pluginMirrorSettings, pluginsCommand, afterSelfMirror, formatPlugins,
+} from '../lib/accounts/pluginmirror.mjs';
+
+import { cpSync } from 'node:fs';
+import { CONFIG_FILE as CONFIG_PATH } from '../lib/config.mjs';
+const readFileSyncSafe = (f) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
+
+const tmps = [];
+const tmp = (l) => { const d = mkdtempSync(join(tmpdir(), `ss-pm-${l}-`)); tmps.push(d); return d; };
+afterEach(() => { for (const d of tmps.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+
+const put = (p, text) => { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, text); };
+const mkPlugin = (root, name, version, files = {}) => {
+  put(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name, version }));
+  for (const [k, v] of Object.entries(files)) put(join(root, ...k.split('/')), v);
+};
+
+const ACCT_A = '9697bf57'; const ORG_A = '337397ec';
+const ACCT_B = 'f237a702'; const ORG_B = '2ffc5480';
+
+/**
+ * plugins: { acctKey: [{id, name, mp, kind, version, files}] } (version null: no folder); cli: [{name, mp, scope, version, files}].
+ * Returns { ctx, home, userData, rpmDir(acct, id), manifest(acct) }.
+ */
+function world({ rpm, cli = [], marketplaces = {} }) {
+  const userData = tmp('app'); const home = tmp('home'); const acc = tmp('acc');
+  const ctx = { userData, acc, home, now: () => Date.parse('2026-12-06T12:00:00Z') };
+  const orgOf = { [ACCT_A]: ORG_A, [ACCT_B]: ORG_B };
+  const manifests = {};
+  for (const [acct, list] of Object.entries(rpm)) {
+    const base = join(userData, 'rpm', acct, orgOf[acct]);
+    mkdirSync(base, { recursive: true });
+    manifests[acct] = { lastUpdated: 1, plugins: list.map((p) => ({ id: p.id, name: p.name, marketplaceName: p.mp, marketplaceKind: p.kind ?? 'account_marketplace', updatedAt: 'x' })) };
+    writeFileSync(join(base, 'manifest.json'), JSON.stringify(manifests[acct], null, 2));
+    for (const p of list) if (p.version) mkPlugin(join(base, p.id), p.name, p.version, p.files ?? { 'lib/old.mjs': `old ${p.version}` });
+  }
+  const installed = { version: 2, plugins: {} };
+  for (const c of cli) {
+    const path = join(home, '.claude', 'plugins', 'cache', c.mp, c.name, c.version);
+    mkPlugin(path, c.name, c.version, c.files ?? { 'lib/new.mjs': `new ${c.version}` });
+    put(join(path, '.in_use', '4242'), '');
+    (installed.plugins[`${c.name}@${c.mp}`] ??= []).push({ scope: c.scope ?? 'user', installPath: path, version: c.version });
+  }
+  put(join(home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify(installed));
+  const known = {};
+  for (const [mp, names] of Object.entries(marketplaces)) {
+    const loc = join(home, '.claude', 'plugins', 'marketplaces', mp);
+    put(join(loc, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: mp, plugins: names.map((n) => ({ name: n })) }));
+    known[mp] = { source: {}, installLocation: loc };
+  }
+  put(join(home, '.claude', 'plugins', 'known_marketplaces.json'), JSON.stringify(known));
+  return {
+    ctx, home, userData,
+    rpmDir: (acct, id) => join(userData, 'rpm', acct, orgOf[acct], id),
+    manifestFile: (acct) => join(userData, 'rpm', acct, orgOf[acct], 'manifest.json'),
+  };
+}
+
+const both = () => ({
+  rpm: {
+    [ACCT_A]: [
+      { id: 'plugin_AAA', name: 'session-sync', mp: 'agent-plugins', version: '0.5.24' },
+      { id: 'plugin_BBB', name: 'agent-companion', mp: 'agent-templates', version: '0.31.95' },
+      { id: 'plugin_CCC', name: 'workspace-bridge', mp: 'agent-plugins', version: '0.1.0' },
+    ],
+    [ACCT_B]: [
+      { id: 'plugin_DDD', name: 'deckhand', mp: 'deckhand', version: '2.2.7' },
+      { id: 'plugin_EEE', name: 'cowork-plugin-management', mp: 'knowledge-work-plugins', kind: 'anthropic_catalog', version: '0.2.2' },
+    ],
+  },
+  cli: [
+    { name: 'session-sync', mp: 'goodstuff', version: '0.5.25' },
+    { name: 'agent-companion', mp: 'agent-templates', version: '0.31.95' },
+    { name: 'deckhand', mp: 'deckhand', version: '2.3.0' },
+    { name: 'deckhand', mp: 'deckhand', scope: 'project', version: '2.2.11' },
+  ],
+  marketplaces: { goodstuff: ['discord', 'session-sync', 'workspace-bridge'], 'agent-templates': ['agent-companion'], deckhand: ['deckhand'] },
+});
+
+const treeOf = (root) => {
+  const out = [];
+  const walk = (d, rel) => { for (const e of readdirSync(d, { withFileTypes: true })) { const r = rel ? `${rel}/${e.name}` : e.name; if (e.isDirectory()) walk(join(d, e.name), r); else out.push(r); } };
+  walk(root, '');
+  return out.sort();
+};
+const state = (plan, plugin, acct) => plan.accounts.find((a) => a.acct === acct).plugins.find((p) => p.plugin === plugin).state;
+
+test('plan: each copy is current, behind, ahead, without a CLI install, or a catalog plugin; the CLI marketplace name need not match', () => {
+  const w = world(both());
+  const plan = planPlugins(w.ctx, { home: w.home, settings: pluginMirrorSettings({}) });
+  assert.equal(state(plan, 'session-sync', ACCT_A), 'behind');          // marketplace agent-plugins vs goodstuff: matched by plugin name
+  assert.equal(plan.accounts.find((a) => a.acct === ACCT_A).plugins[0].match, 'name');
+  assert.equal(state(plan, 'agent-companion', ACCT_A), 'current');
+  assert.equal(state(plan, 'workspace-bridge', ACCT_A), 'no-cli');
+  assert.equal(state(plan, 'deckhand', ACCT_B), 'behind');
+  assert.equal(plan.accounts.find((a) => a.acct === ACCT_B).plugins.find((p) => p.plugin === 'deckhand').cliVersion, '2.3.0');   // the user-scope install, not the project one
+  assert.equal(state(plan, 'cowork-plugin-management', ACCT_B), 'no-cli');
+  // a newer app copy is never touched, an equal one neither
+  const w2 = world({ ...both(), rpm: { [ACCT_A]: [{ id: 'plugin_AAA', name: 'session-sync', mp: 'agent-plugins', version: '0.5.30' }, { id: 'plugin_BBB', name: 'agent-companion', mp: 'agent-templates', version: '0.31.95' }] } });
+  const p2 = planPlugins(w2.ctx, { home: w2.home, settings: pluginMirrorSettings({}) });
+  assert.equal(state(p2, 'session-sync', ACCT_A), 'ahead');
+  assert.equal(state(p2, 'agent-companion', ACCT_A), 'current');
+});
+
+test('pickCli: same marketplace first, user scope before project scope, highest version', () => {
+  const list = [
+    { marketplace: 'a', scope: 'project', version: '3.0.0', path: 'p1' }, { marketplace: 'a', scope: 'user', version: '1.0.0', path: 'p2' },
+    { marketplace: 'b', scope: 'user', version: '9.0.0', path: 'p3' }, { marketplace: 'a', scope: 'user', version: '1.2.0', path: 'p4' },
+  ];
+  assert.equal(pickCli(list, 'a').path, 'p4');
+  assert.equal(pickCli(list, 'a').match, 'marketplace');
+  assert.equal(pickCli(list, 'zzz').path, 'p3');
+  assert.equal(pickCli(list, 'zzz').match, 'name');
+  assert.equal(pickCli([], 'a'), null);
+});
+
+test('mirror: the copy becomes the CLI install, app-owned markers stay, manifest.json is untouched, other accounts and equal copies are not touched', () => {
+  const w = world(both());
+  put(join(w.rpmDir(ACCT_A, 'plugin_AAA'), '.in_use', '777'), '');
+  put(join(w.rpmDir(ACCT_A, 'plugin_AAA'), '.app-marker'), 'keep');
+  const manifestBefore = readFileSync(w.manifestFile(ACCT_A), 'utf8');
+  const bBefore = treeOf(w.rpmDir(ACCT_B, 'plugin_DDD'));
+  const eqFile = join(w.rpmDir(ACCT_A, 'plugin_BBB'), 'lib', 'old.mjs');
+  const eqTime = new Date('2026-01-01T00:00:00Z');
+  utimesSync(eqFile, eqTime, eqTime);
+  const res = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { acct: ACCT_A } });
+  assert.equal(res.mirrored, 1);
+  assert.equal(res.selfCopyMirrored, true);
+  const dir = w.rpmDir(ACCT_A, 'plugin_AAA');
+  assert.deepEqual(treeOf(dir), ['.app-marker', '.claude-plugin/plugin.json', '.in_use/777', 'lib/new.mjs']);
+  assert.equal(JSON.parse(readFileSync(join(dir, '.claude-plugin', 'plugin.json'), 'utf8')).version, '0.5.25');
+  assert.equal(readFileSync(w.manifestFile(ACCT_A), 'utf8'), manifestBefore);
+  assert.equal(statSync(eqFile).mtimeMs, eqTime.getTime());
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_B, 'plugin_DDD')), bBefore);   // the other account was filtered out
+  assert.deepEqual(readdirSync(join(w.userData, 'rpm', ACCT_A, ORG_A)).sort(), ['manifest.json', 'plugin_AAA', 'plugin_BBB', 'plugin_CCC']);   // no temp sibling left
+  // the replaced copy is kept as the last backup, and the log has one line
+  const bak = join(w.ctx.acc, 'plugin-backups', ACCT_A, 'session-sync');
+  assert.ok(existsSync(join(bak, 'lib', 'old.mjs')));
+  assert.equal(JSON.parse(readFileSync(`${bak}.json`, 'utf8')).version, '0.5.24');
+  const log = readFileSync(join(w.ctx.acc, 'plugin-mirror.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(log.length, 1);
+  assert.deepEqual([log[0].event, log[0].plugin, log[0].from, log[0].to], ['mirrored', 'session-sync', '0.5.24', '0.5.25']);
+  // a second run has nothing to do
+  assert.equal(runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { acct: ACCT_A } }).rows.length, 0);
+});
+
+test('mirror: every account is covered, and only the last replaced copy per plugin per account is kept', () => {
+  const w = world(both());
+  const s = pluginMirrorSettings({});
+  const res = runMirror(w.ctx, { home: w.home, settings: s });
+  assert.deepEqual(res.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['deckhand:mirrored', 'session-sync:mirrored']);
+  assert.equal(JSON.parse(readFileSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), '.claude-plugin', 'plugin.json'), 'utf8')).version, '2.3.0');
+  runMirror(w.ctx, { home: w.home, settings: s });   // nothing behind now: the backup stays the one replaced copy
+  assert.deepEqual(readdirSync(join(w.ctx.acc, 'plugin-backups', ACCT_B)).sort(), ['deckhand', 'deckhand.json']);
+});
+
+test('never a downgrade, never an equal copy: a newer app copy keeps its files', () => {
+  const w = world({ rpm: { [ACCT_A]: [{ id: 'plugin_AAA', name: 'session-sync', mp: 'agent-plugins', version: '0.9.0', files: { 'lib/mine.mjs': 'newer' } }] }, cli: [{ name: 'session-sync', mp: 'goodstuff', version: '0.5.25' }] });
+  const res = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}) });
+  assert.equal(res.rows.length, 0);
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), ['.claude-plugin/plugin.json', 'lib/mine.mjs']);
+  assert.equal(existsSync(join(w.ctx.acc, 'plugin-backups')), false);
+});
+
+test('dry run changes nothing; the off switch mirrors nothing', () => {
+  const w = world(both());
+  const before = treeOf(w.rpmDir(ACCT_A, 'plugin_AAA'));
+  const dry = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), dryRun: true });
+  assert.deepEqual(dry.rows.map((r) => r.action), ['would-mirror', 'would-mirror']);
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
+  const off = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({ pluginMirror: { enabled: false } }) });
+  assert.equal(off.enabled, false);
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
+  assert.equal(existsSync(join(w.ctx.acc, 'plugin-mirror.log')), false);
+});
+
+test('catalog plugins are mirrored only with the opt-in', () => {
+  const cfg = { rpm: { [ACCT_B]: [{ id: 'plugin_EEE', name: 'cowork-plugin-management', mp: 'knowledge-work-plugins', kind: 'anthropic_catalog', version: '0.2.2' }] }, cli: [{ name: 'cowork-plugin-management', mp: 'knowledge-work-plugins', version: '0.3.0' }] };
+  const w = world(cfg);
+  const plan = planPlugins(w.ctx, { home: w.home, settings: pluginMirrorSettings({}) });
+  assert.equal(state(plan, 'cowork-plugin-management', ACCT_B), 'catalog-skip');
+  assert.equal(runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}) }).rows.length, 0);
+  const on = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({ pluginMirror: { catalog: true } }) });
+  assert.equal(on.mirrored, 1);
+});
+
+test('a locked copy is left whole (no temp, no half copy), recorded, and retried after the wait', () => {
+  const w = world(both());
+  let locks = 1;
+  const rename = (a, b) => { if (locks-- > 0) { const e = new Error('resource busy'); e.code = 'EBUSY'; throw e; } return renameSyncReal(a, b); };
+  const before = treeOf(w.rpmDir(ACCT_A, 'plugin_AAA'));
+  const lockedUntil = new Map();
+  const r1 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
+  assert.equal(r1.locked, 1);
+  assert.equal(r1.rows[0].action, 'locked');
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
+  assert.deepEqual(readdirSync(join(w.userData, 'rpm', ACCT_A, ORG_A)).sort(), ['manifest.json', 'plugin_AAA', 'plugin_BBB', 'plugin_CCC']);
+  assert.ok(JSON.parse(readFileSync(join(w.ctx.acc, 'plugin-mirror.log'), 'utf8').trim()).event === 'locked');
+  // inside the wait the copy is not tried; after it, it is
+  const r2 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
+  assert.equal(r2.rows[0].action, 'waiting');
+  lockedUntil.set(`${ACCT_A}/session-sync`, 0);
+  const r3 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
+  assert.equal(r3.mirrored, 1);
+  assert.ok(existsSync(join(w.rpmDir(ACCT_A, 'plugin_AAA'), 'lib', 'new.mjs')));
+});
+
+test('a swap that fails after the old copy moved aside puts the old copy back', () => {
+  const w = world(both());
+  let n = 0;
+  const rename = (a, b) => { n++; if (n === 2) { const e = new Error('denied'); e.code = 'EPERM'; throw e; } return renameSyncReal(a, b); };   // 1: old aside, 2: new into place
+  const before = treeOf(w.rpmDir(ACCT_A, 'plugin_AAA'));
+  const r = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename } });
+  assert.equal(r.rows[0].action, 'locked');
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
+  assert.deepEqual(readdirSync(join(w.userData, 'rpm', ACCT_A, ORG_A)).sort(), ['manifest.json', 'plugin_AAA', 'plugin_BBB', 'plugin_CCC']);
+});
+
+test('a failed (not locked) copy waits like a locked one; a failed rollback names the old copy and the next run does not delete it', () => {
+  const w = world(both());
+  const real = renameSyncReal;
+  let n = 0;
+  // 1: old aside ok, 2: new into place fails, 3: putting the old copy back fails too
+  const rename = (a, b) => { n++; if (n === 2 || n === 3) { const e = new Error('denied'); e.code = 'EPERM'; throw e; } return real(a, b); };
+  const lockedUntil = new Map();
+  const r1 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
+  assert.equal(r1.rows[0].action, 'failed');
+  assert.equal(r1.failed, 1);
+  assert.match(r1.rows[0].error, /old copy is at .*\.session-sync-old-/);
+  assert.ok(lockedUntil.get(`${ACCT_A}/session-sync`) > w.ctx.now(), 'a failed copy waits before the next try');
+  // the folder is gone and the old copy sits beside it; a later run does not delete it
+  const aside = join(dirname(w.rpmDir(ACCT_A, 'plugin_AAA')), '.session-sync-old-plugin_AAA');
+  assert.ok(existsSync(aside), 'the old copy is kept beside the missing folder');
+  assert.equal(existsSync(w.rpmDir(ACCT_A, 'plugin_AAA')), false);
+  runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' } });
+  assert.ok(existsSync(aside), 'the only old copy is not deleted');
+});
+
+test('the waiter watch does not log a copy it leaves for the CLI (skipped-self) every minute', () => {
+  const w = world(both());
+  const lines = [];
+  let t = 1_000_000;
+  const watch = createMirrorWatch(w.ctx, { home: w.home, settings: () => pluginMirrorSettings({}), clock: () => t, log: (l) => lines.push(l), deps: { selfRoot: w.rpmDir(ACCT_A, 'plugin_AAA') } });
+  watch.tick();
+  assert.equal(lines.some((l) => /skipped-self/.test(l)), false);
+});
+
+test('restore puts the replaced copy back, holds it, and a newer CLI install lifts the hold', () => {
+  const w = world(both());
+  const s = pluginMirrorSettings({});
+  runMirror(w.ctx, { home: w.home, settings: s, only: { plugin: 'session-sync' } });
+  assert.ok(existsSync(join(w.rpmDir(ACCT_A, 'plugin_AAA'), 'lib', 'new.mjs')));
+  put(join(w.rpmDir(ACCT_A, 'plugin_AAA'), '.in_use', '1'), '');
+  const r = restorePlugin(w.ctx, 'session-sync', { home: w.home });
+  assert.equal(r.restored, 1);
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), ['.claude-plugin/plugin.json', '.in_use/1', 'lib/old.mjs']);
+  const plan = planPlugins(w.ctx, { home: w.home, settings: s });
+  assert.equal(state(plan, 'session-sync', ACCT_A), 'held');
+  assert.equal(runMirror(w.ctx, { home: w.home, settings: s }).rows.filter((x) => x.plugin === 'session-sync').length, 0);
+  // the mirrored copy is now the backup: a second restore undoes the first
+  assert.ok(existsSync(join(w.ctx.acc, 'plugin-backups', ACCT_A, 'session-sync', 'lib', 'new.mjs')));
+  // a newer CLI install lifts the hold
+  const cache = join(w.home, '.claude', 'plugins', 'cache', 'goodstuff', 'session-sync', '0.5.26');
+  mkPlugin(cache, 'session-sync', '0.5.26', { 'lib/newer.mjs': 'x' });
+  const inst = JSON.parse(readFileSync(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8'));
+  inst.plugins['session-sync@goodstuff'][0].installPath = cache;
+  writeFileSync(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify(inst));
+  assert.equal(state(planPlugins(w.ctx, { home: w.home, settings: s }), 'session-sync', ACCT_A), 'behind');
+  assert.equal(runMirror(w.ctx, { home: w.home, settings: s, only: { plugin: 'session-sync' } }).mirrored, 1);
+  assert.equal(restorePlugin(w.ctx, 'nothing-here', { home: w.home }).rows.length, 0);
+});
+
+test('the waiter watch: re-mirrors a copy an hourly re-sync brought back older, at most once a minute, and leaves the copy it runs from', () => {
+  const w = world(both());
+  const lines = [];
+  let t = 1_000_000;
+  const watch = createMirrorWatch(w.ctx, { home: w.home, clock: () => t, settings: () => pluginMirrorSettings({}), log: (l) => lines.push(l), deps: { selfRoot: w.rpmDir(ACCT_A, 'plugin_AAA') } });
+  const r1 = watch.tick();
+  assert.deepEqual(r1.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['deckhand:mirrored', 'session-sync:skipped-self']);
+  assert.ok(lines.some((l) => /deckhand in f237a702: mirrored/.test(l)));
+  // the re-sync puts the old deckhand back; inside the minute nothing happens
+  mkPlugin(w.rpmDir(ACCT_B, 'plugin_DDD'), 'deckhand', '2.2.7', { 'lib/resynced.mjs': 'x' });
+  rmSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), 'lib', 'new.mjs'), { force: true });
+  t += 20_000;
+  assert.equal(watch.tick(), null);
+  t += 61_000;
+  const r2 = watch.tick();
+  assert.equal(r2.rows.find((r) => r.plugin === 'deckhand').action, 'mirrored');
+  assert.equal(JSON.parse(readFileSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), '.claude-plugin', 'plugin.json'), 'utf8')).version, '2.3.0');
+});
+
+test('the waiter watch: a changed installed_plugins.json is looked at at once; a switch turned off does nothing', () => {
+  const w = world(both());
+  let t = 5_000_000;
+  const watch = createMirrorWatch(w.ctx, { home: w.home, clock: () => t, settings: () => pluginMirrorSettings({}) });
+  watch.tick();
+  t += 1000;
+  assert.equal(watch.tick(), null);
+  const f = join(w.home, '.claude', 'plugins', 'installed_plugins.json');
+  const later = new Date(Date.now() + 5000);
+  utimesSync(f, later, later);
+  assert.notEqual(watch.tick(), null);
+  const off = createMirrorWatch(w.ctx, { home: w.home, clock: () => t, settings: () => pluginMirrorSettings({ pluginMirror: { enabled: false } }) });
+  assert.equal(off.tick(), null);
+});
+
+test('gaps: no copy and a CLI install exists, a CLI marketplace offers it (command printed), else claude.ai for the account email', () => {
+  const w = world(both());
+  const plan = planPlugins(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), emails: { f237a702: 'b@example.test', '9697bf57': 'a@example.test' } });
+  const g = (plugin, missingIn) => plan.gaps.find((x) => x.plugin === plugin && x.missingIn === missingIn);
+  assert.equal(g('session-sync', ACCT_B).closes, 'cli-install');
+  assert.equal(g('agent-companion', ACCT_B).closes, 'cli-install');
+  assert.equal(g('workspace-bridge', ACCT_B).closes, 'cli-marketplace');
+  assert.equal(g('workspace-bridge', ACCT_B).command, 'claude plugin install workspace-bridge@goodstuff');
+  assert.equal(g('deckhand', ACCT_A).closes, 'cli-install');
+  const cw = g('cowork-plugin-management', ACCT_A);
+  assert.equal(cw.closes, 'claude-ai');
+  assert.equal(cw.needsApproval, true);
+  assert.match(cw.text, /add it on claude\.ai for a@example\.test/);
+  assert.equal(JSON.stringify(plan).includes('—'), false);
+  assert.ok(formatPlugins(plan).some((l) => /claude plugin install workspace-bridge@goodstuff/.test(l)));
+  // computeGaps alone: a marketplace that is the source's own wins over another offering the name
+  const accts = [{ acct: 'a', org: 'o', plugins: [{ name: 'x', marketplace: 'm2', kind: 'account_marketplace' }] }, { acct: 'b', org: 'o', plugins: [] }];
+  const gaps = computeGaps(accts, new Map(), new Map([['m1', new Set(['x'])], ['m2', new Set(['x'])]]), {});
+  assert.equal(gaps[0].command, 'claude plugin install x@m2');
+});
+
+test('readers: a manifest entry with an unsafe id or name is ignored; a missing folder is reported, not created', () => {
+  const w = world({ rpm: { [ACCT_A]: [{ id: 'plugin_OK', name: 'fine', mp: 'm', version: '1.0.0' }, { id: 'plugin_GONE', name: 'gone', mp: 'm', version: null }] }, cli: [{ name: 'gone', mp: 'm', version: '2.0.0' }] });
+  const m = JSON.parse(readFileSync(w.manifestFile(ACCT_A), 'utf8'));
+  m.plugins.push({ id: '../escape', name: 'evil', marketplaceName: 'm', marketplaceKind: 'account_marketplace' }, { id: 'plugin_X', name: '..\\evil', marketplaceName: 'm', marketplaceKind: 'account_marketplace' });
+  writeFileSync(w.manifestFile(ACCT_A), JSON.stringify(m));
+  const rows = readRpm(w.ctx).filter((r) => r.name);
+  assert.deepEqual(rows.map((r) => r.name), ['fine', 'gone']);
+  assert.equal(rows[1].exists, false);
+  const res = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}) });
+  assert.equal(res.rows.length, 0);
+  assert.equal(existsSync(w.rpmDir(ACCT_A, 'plugin_GONE')), false);
+  assert.equal(readCliInstalls(w.home).get('gone')[0].version, '2.0.0');
+  assert.deepEqual([...readCliMarketplaces(w.home).keys()], []);
+});
+
+test('the command: list --json, mirror --dry-run, mirror, restore, usage', async () => {
+  const w = world(both());
+  const deps = { home: w.home, settings: pluginMirrorSettings({}), emails: {}, after: { waiter: { waiterStatus: () => ({ alive: false }) } } };
+  const list = await pluginsCommand(w.ctx, [], deps);
+  assert.equal(list.code, 0);
+  assert.equal(list.json.accounts.length, 2);
+  assert.ok(list.json.gaps.length > 0);
+  const dry = await pluginsCommand(w.ctx, ['mirror', '--dry-run'], deps);
+  assert.equal(dry.json.dryRun, true);
+  assert.equal(dry.json.rows.length, 2);
+  const real = await pluginsCommand(w.ctx, ['mirror'], deps);
+  assert.equal(real.code, 0);
+  assert.equal(real.json.mirrored, 2);
+  assert.equal(real.json.waiter.action, 'no-waiter');
+  const back = await pluginsCommand(w.ctx, ['restore', 'deckhand', '--account', 'f237'], deps);
+  assert.equal(back.json.restored, 1);
+  assert.equal((await pluginsCommand(w.ctx, ['restore'], deps)).code, 3);
+  assert.equal((await pluginsCommand(w.ctx, ['bogus'], deps)).code, 3);
+  for (const out of [list, dry, real, back]) assert.equal(out.lines.join('\n').includes('—'), false);
+});
+
+test('session-sync mirroring its own app copy: an older waiter is replaced and restarted from the CLI copy, only when one runs', async () => {
+  const calls = [];
+  const waiter = { waiterStatus: () => ({ alive: true }), replaceOldWaiter: () => ({ replaced: true }), ensureWaiter: (ctx, reason, spawn) => { calls.push(['ensure', reason, spawn('watch')]); return { action: 'spawned' }; } };
+  const launch = (args, o) => { calls.push(['launch', args.join(' '), o.cli]); return { ok: true, pid: 5 }; };
+  const r = await afterSelfMirror({}, '/cli/lib/cli.mjs', { waiter, launch });
+  assert.equal(r.action, 'restarted');
+  assert.deepEqual(calls[0], ['launch', 'accounts wait --reason watch', '/cli/lib/cli.mjs']);
+  const kept = await afterSelfMirror({}, 'x', { waiter: { ...waiter, replaceOldWaiter: () => ({ replaced: false, reason: 'current' }) }, launch });
+  assert.deepEqual(kept, { action: 'kept', reason: 'current' });
+  assert.equal((await afterSelfMirror({}, 'x', { waiter: { ...waiter, waiterStatus: () => ({ alive: false }) } })).action, 'no-waiter');
+});
+
+test('settings: defaults on, catalog off; bad values fall back', () => {
+  assert.deepEqual(pluginMirrorSettings({}), { enabled: true, catalog: false });
+  assert.deepEqual(pluginMirrorSettings({ pluginMirror: { enabled: false, catalog: true } }), { enabled: false, catalog: true });
+  assert.deepEqual(pluginMirrorSettings({ pluginMirror: 'x' }), { enabled: true, catalog: false });
+  assert.deepEqual(pluginMirrorSettings({ pluginMirror: { catalog: 'yes' } }), { enabled: true, catalog: false });
+});
+
+import { renameSync as renameSyncReal } from 'node:fs';
+
+test('config: pluginMirror merges key by key and describeConfig shows it', () => {
+  const before = readFileSyncSafe(CONFIG_PATH);
+  try {
+    saveConfig({ pluginMirror: { catalog: true } });
+    saveConfig({ pluginMirror: { enabled: false } });
+    assert.deepEqual(loadConfig().pluginMirror, { enabled: false, catalog: true });
+    assert.deepEqual(describeConfig().pluginMirror, { enabled: false, catalog: true });
+  } finally {
+    if (before === null) rmSync(CONFIG_PATH, { force: true }); else writeFileSync(CONFIG_PATH, before);
+  }
+});
+
+test('after-switch report: a plugins step lists the gaps and the lagging copies, and formatReport prints them', async () => {
+  const w = world(both());
+  const sw = Date.parse('2026-12-06T11:00:00Z');
+  put(join(w.ctx.acc, 'switch-history.json'), JSON.stringify([{ at: new Date(sw - 3600000).toISOString(), acct: ACCT_B }, { at: new Date(sw).toISOString(), acct: ACCT_A }]));
+  const rep = await buildReport(w.ctx, { queueDir: tmp('queue') });
+  assert.ok(rep.steps.plugins.gaps.length > 0);
+  assert.ok(rep.steps.plugins.behind.includes(`session-sync in ${ACCT_A}`));
+  assert.ok(rep.steps.plugins.gaps.every((g) => g.plugin && g.missingIn && g.text));
+  const text = formatReport(rep).join('\n');
+  assert.match(text, /plugins across accounts: .*is in .* but not in /);
+  assert.match(text, /app copies behind the CLI install: session-sync in /);
+  assert.equal(text.includes('\u2014'), false);
+});
+
+test('CLI: accounts plugins --json, mirror --dry-run, and config pluginMirror.enabled through the real entry point (temp home, fixture app data)', () => {
+  const w = world(both());
+  const home = w.home;
+  // the fixture app data lives where the CLI under this temp home looks for it (lib/paths.mjs desktopDataRoots, per platform)
+  const appData = process.platform === 'win32' ? join(home, 'AppData', 'Roaming', 'Claude')
+    : process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'Claude')
+      : join(home, '.config', 'Claude');
+  put(join(appData, 'claude-code-sessions', 'x', 'y', 'local_s.json'), '{}');
+  for (const acct of [ACCT_A, ACCT_B]) {
+    const from = join(w.userData, 'rpm', acct);
+    if (existsSync(from)) cpSync(from, join(appData, 'rpm', acct), { recursive: true });
+  }
+  const env = { ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config') };
+  const cli = fileURLToPath(new URL('../lib/cli.mjs', import.meta.url));
+  const run = (...a) => spawnSync(process.execPath, [cli, ...a], { encoding: 'utf8', timeout: 60000, windowsHide: true, env });
+  let r = run('accounts', 'plugins', '--json');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout);
+  assert.equal(j.command, 'plugins'); assert.equal(j.enabled, true); assert.equal(j.accounts.length, 2);
+  r = run('accounts', 'plugins', 'mirror', '--dry-run', '--json');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).dryRun, true);
+  assert.equal(readFileSync(join(appData, 'rpm', ACCT_A, ORG_A, 'plugin_AAA', '.claude-plugin', 'plugin.json'), 'utf8').includes('0.5.24'), true, 'a dry run changes nothing');
+  r = run('config', 'pluginMirror.enabled', 'false');
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  r = run('accounts', 'plugins', 'mirror', '--json');
+  assert.equal(JSON.parse(r.stdout).enabled, false);
+  assert.equal(readFileSync(join(appData, 'rpm', ACCT_A, ORG_A, 'plugin_AAA', '.claude-plugin', 'plugin.json'), 'utf8').includes('0.5.24'), true, 'off: nothing mirrored');
+  r = run('config', 'pluginMirror.enabled');
+  assert.equal(r.status, 2, 'a value is required');
+});

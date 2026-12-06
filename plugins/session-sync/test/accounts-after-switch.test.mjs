@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { afterSwitchStep, readPostSwitch, postSwitchFile, buildReport, FINAL_AFTER_MS } from '../lib/accounts/afterswitch.mjs';
+import { afterSwitchStep, readPostSwitch, postSwitchFile, buildReport, formatReport, FINAL_AFTER_MS } from '../lib/accounts/afterswitch.mjs';
 import { afterSwitchQuiet, claimAfterSwitchNudge, markAfterSwitchDone, noteAfterSwitchSkip, nudgedSessionFinished, afterSwitchToldFile, afterSwitchDoneFile, AFTER_SWITCH_NUDGE_MS, readReconnectMarker } from '../lib/accounts/restore-due.mjs';
 import { reconnectCheck, reconnectInstruction } from '../lib/accounts/connrestore.mjs';
 import { makeRoot, uuid, addFolder, putRecord } from './fixtures/store.mjs';
@@ -53,7 +53,7 @@ test('the waiter step writes an early report at the switch, a final one after th
   const early = readPostSwitch(w.ctx);
   assert.equal(early.v, 1); assert.equal(early.sw, w.sw); assert.equal(early.stage, 'early');
   assert.equal(early.to, B.slice(0, 8)); assert.equal(early.from, A.slice(0, 8));
-  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'restore', 'sets', 'stale', 'sweep']);
+  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'plugins', 'restore', 'sets', 'stale', 'sweep']);
   assert.ok(early.steps.restore && 'known' in early.steps.restore);
   assert.equal(early.steps.sets.accounts.length, 2);
   assert.ok(early.steps.sets.accounts.every((a) => Array.isArray(a.names)), 'the connector names are in the report (the skill compares them)');
@@ -64,6 +64,24 @@ test('the waiter step writes an early report at the switch, a final one after th
   assert.equal(await afterSwitchStep(w.ctx, { now: w.sw + FINAL_AFTER_MS + 5 * MIN }), null, 'final is written once');
   assert.equal(readFileSync(join(w.r.acc, 'switch-history.json'), 'utf8'), hist, 'switch-history.json is only read');
   assert.equal(JSON.stringify(Object.keys(readPostSwitch(w.ctx))), JSON.stringify(['v', 'sw', 'to', 'from', 'builtAt', 'stage', 'steps']));
+});
+
+test('0.5.27: a local entry held for an account connector is "held (account connector in use)", never listed as needing sign-in; an un-held one that needs sign-in is', async () => {
+  const w = world({ switchedAgo: 2 * MIN });
+  const row = (name, state, auth) => ({ name, url: `https://${name}.example.test/mcp`, action: 'present', state, auth, note: null });
+  writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({
+    v: 1,
+    entries: { gmail: { url: 'https://gmail.example.test/mcp', origin: 'added', auth: 'needs-auth', held: true }, drive: { url: 'https://drive.example.test/mcp', origin: 'added', auth: 'needs-auth', held: false } },
+    denied: ['gmail'],
+    last: { at: w.now, listedAt: w.now, error: null, entries: [row('gmail', 'held', 'needs-auth'), row('drive', 'loaded', 'needs-auth')] },
+  }));
+  const rep = await buildReport(w.ctx, { now: w.now });
+  assert.deepEqual(rep.steps.localEntries.held, ['gmail']);
+  assert.deepEqual(rep.steps.localEntries.notOk, ['drive'], 'only the un-held entry needs sign-in');
+  const line = formatReport(rep).find((l) => l.startsWith('local connector entries'));
+  assert.match(line, /held \(account connector in use\): gmail/);
+  assert.match(line, /needs sign-in or not ok: drive/);
+  assert.doesNotMatch(line, /not ok: [^;]*gmail/);
 });
 
 test('a newer switch gets a new report; no switch recorded gives no report and no file', async () => {
@@ -190,7 +208,14 @@ test('CLI from a copy of the plugin in a temp folder (no rpm path): the report, 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /marked done/); assert.match(r.stdout, /switch at /);
   assert.ok(existsSync(afterSwitchDoneFile(w.acc, sw)), 'done mark written');
+  assert.doesNotMatch(r.stdout, /^\d+\. /m, '--done on a switch just marked: no session steps printed');
   assert.equal(claimAfterSwitchNudge(w.acc, Date.now()), null, 'no nudge after done');
+  r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /already marked done/); assert.doesNotMatch(r.stdout, /^\d+\. /m, 'a done switch prints no session steps');
+  r = run('--json');
+  const jd = JSON.parse(r.stdout);
+  assert.equal(jd.done, true); assert.deepEqual(jd.sessionSteps, []);
   const skill = readFileSync(join(here, 'skills', 'after-switch', 'SKILL.md'), 'utf8');
   assert.match(skill, /\$\{CLAUDE_PLUGIN_ROOT\}\/lib\/cli\.mjs" accounts after-switch/);
   assert.doesNotMatch(skill, /rpm[\\/]/);

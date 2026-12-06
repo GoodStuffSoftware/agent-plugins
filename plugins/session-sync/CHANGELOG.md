@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.27 - 2026-12-06
+
+### Changed
+
+* **session-sync:** one mirror mechanism. `accounts ready` used its own in-place copy and its own backup under `~/.claude/backups/rpm-session-sync-<version>-<date>`; it now calls the plugin mirror (`mirrorRpmCopy`): the same build, verify and swap by rename, the old copy kept in `accounts/plugin-backups/<account>/session-sync` (so `accounts plugins restore session-sync` undoes it), one line in `accounts/plugin-mirror.log` (`"via":"ready"`). It is not gated by `pluginMirror.enabled`. An app copy the running process itself sits in can be locked by the swap: `accounts ready` then reports it failed (run it from the CLI install). Backups made by older versions stay where they are.
+
+* **session-sync:** `accounts after-switch` prints no session steps once the switch is marked done (with or without `--done`); a local entry held because the account has a connector at the same url shows as "held (account connector in use)" and is never listed as needing sign-in.
+
+### Added
+
+* **session-sync:** plugin mirroring across desktop accounts. The desktop app keeps its own copy of each claude.ai plugin per account and loads it in place of the CLI install, re-syncing it only about hourly, so an account lagged a `claude plugin update` by up to an hour. When a plugin's CLI install is newer than a matching app copy in any account folder, the copy is replaced by the CLI install. Copies match by plugin name (the app's marketplace name for ours is `agent-plugins`, the CLI's is `goodstuff`). Never a downgrade, never an equal or newer copy, never `manifest.json` or any app config; the app's own markers (`.in_use`) stay. The new copy is built beside the old one, verified file by file, then swapped by rename; a copy a running process holds is left whole and retried after 5 minutes.
+* **session-sync:** `accounts plugins [--json]` (per account: app version, CLI version, state; plus the plugins one account has and another lacks, each with the command or step that closes it), `accounts plugins mirror [--dry-run] [--json]`, `accounts plugins restore <plugin> [--account <id>]` (puts the replaced copy back and holds that plugin until the CLI install moves on). The replaced copy is kept, the last one per plugin per account, under `accounts/plugin-backups/`; each mirror, restore, lock and failure is one line in the new `accounts/plugin-mirror.log` (`state.json` and `switch-history.json` are not touched).
+* **session-sync:** the background waiter re-mirrors at most once a minute, and at once when `installed_plugins.json` changes, so an hourly re-sync that brought an older copy back is undone within a minute. Its own app copy is left to `accounts plugins mirror`, which then replaces the old waiter.
+* **session-sync:** config `pluginMirror.enabled` (default true) and `pluginMirror.catalog` (default false: `anthropic_catalog` plugins are left alone unless you opt in).
+* **session-sync:** the after-switch report has a `plugins` step: plugins missing from an account, and app copies behind the CLI install.
+
 ## 0.5.26 - 2026-12-06
 
 ### Added

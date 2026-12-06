@@ -40,6 +40,7 @@ import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_
 import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
+import { createMirrorWatch } from './pluginmirror.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
 /** How long the watcher looks for the app's own launch-restore lines after a start (they come within a minute or two). */
@@ -469,6 +470,8 @@ export async function runWaiter(ctx, o = {}) {
     w.afterSwitching = true;
     afterSwitchStep(ctx).then((st) => { if (st) o.log?.(`waiter: post-switch report written (${st})`); }).catch(() => {}).then(() => { w.afterSwitching = false; });
   };
+  /** 0.5.27: mirror a newer CLI plugin install over older app copies (at most once a minute, at once when installed_plugins.json changes). o.pluginMirror: false in tests, or a stand-in {tick()}. */
+  const mirror = watching && o.pluginMirror !== false ? (o.pluginMirror ?? createMirrorWatch(ctx, { log: (l) => o.log?.(l) })) : null;
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
@@ -605,6 +608,7 @@ export async function runWaiter(ctx, o = {}) {
       for (let i = 0; !held && i < 3; i++) { sleepSync(30); held = readJson(claimFile(ctx), null); }
       if (!held || held.pid !== process.pid) return { exit: 'lost-claim' };
       reasons = beat();
+      mirror?.tick();
       const now = clock();
       // S4: settled = the pass for this stop is done (or none was owed) and nothing new is asked. The app is closed and the lock
       // marker is gone, so the stop watch would start a hidden PowerShell every poll just to learn the same thing again. While

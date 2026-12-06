@@ -95,6 +95,19 @@ export function connectorParitySettings(cfg = {}) {
   };
 }
 
+/**
+ * Plugin mirror (0.5.27, accounts/pluginmirror.mjs): `enabled` (default true) copies a newer CLI plugin install over an older desktop-app copy in every
+ * account; `catalog` (default false) also does it for anthropic_catalog plugins. `config pluginMirror.enabled|catalog`.
+ */
+export const PLUGIN_MIRROR_DEFAULTS = Object.freeze({ enabled: true, catalog: false });
+export function pluginMirrorSettings(cfg = {}) {
+  const raw = cfg?.pluginMirror && typeof cfg.pluginMirror === 'object' ? cfg.pluginMirror : {};
+  return {
+    enabled: raw.enabled === undefined ? PLUGIN_MIRROR_DEFAULTS.enabled : raw.enabled !== false,
+    catalog: raw.catalog === undefined ? PLUGIN_MIRROR_DEFAULTS.catalog : raw.catalog === true,
+  };
+}
+
 export const DEFAULTS = Object.freeze({
   // <rclone remote>:<path>. The path is yours — put it wherever you keep things.
   remote: 'gdrive:Claude/live',
@@ -147,6 +160,8 @@ export const DEFAULTS = Object.freeze({
   artifactShare: Object.freeze({ enabled: true, emails: Object.freeze({}) }),
   // Connector parity at an account switch (see connectorParitySettings; `config connectorParity.enabled|staleDays|busUrls`).
   connectorParity: CONNECTOR_PARITY_DEFAULTS,
+  // Mirror a newer CLI plugin install over older desktop-app copies in every account (see pluginMirrorSettings; `config pluginMirror.enabled|catalog`).
+  pluginMirror: PLUGIN_MIRROR_DEFAULTS,
 });
 
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
@@ -157,6 +172,7 @@ export function loadConfig() {
   const cfg = { ...DEFAULTS, ...file };
   cfg.artifactShare = artifactShareSettings(file);
   cfg.connectorParity = connectorParitySettings(file);
+  cfg.pluginMirror = pluginMirrorSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
@@ -184,6 +200,7 @@ export function saveConfig(patch) {
     if (patch.artifactShare.emails) next.artifactShare.emails = { ...(cur.emails && typeof cur.emails === 'object' ? cur.emails : {}), ...patch.artifactShare.emails };
   }
   if (patch.connectorParity && typeof patch.connectorParity === 'object') next.connectorParity = { ...(current.connectorParity && typeof current.connectorParity === 'object' ? current.connectorParity : {}), ...patch.connectorParity };
+  if (patch.pluginMirror && typeof patch.pluginMirror === 'object') next.pluginMirror = { ...(current.pluginMirror && typeof current.pluginMirror === 'object' ? current.pluginMirror : {}), ...patch.pluginMirror };
   // Never persist derived fields
   delete next.remoteFrom;
   mkdirSync(dirname(CONFIG_FILE), { recursive: true });
@@ -240,6 +257,7 @@ export function describeConfig(cfg = loadConfig()) {
     rcRestore: rcSettings(cfg),
     artifactShare: artifactShareSettings(cfg),
     connectorParity: connectorParitySettings(cfg),
+    pluginMirror: pluginMirrorSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),

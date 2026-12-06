@@ -53,6 +53,7 @@ import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
 import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
+import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
@@ -911,7 +912,8 @@ async function afterSwitchCommand(ctx, args) {
   const mark = !!rep && args.includes('--done');
   if (mark) markAfterSwitchDone(ctx.acc, sw);
   const s = rep?.steps ?? {};
-  const sessionSteps = !rep ? [] : [
+  const done = !!doneBefore || mark;   // a switch marked done has no session steps left
+  const sessionSteps = !rep || done ? [] : [
     'Connector check of this session: ToolSearch select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector; call session_connectors_status; reconnect_session_connector for each failed row of kind connector or plugin; for a failed user row named in localEntries, one ToolSearch whose query holds the name; never set_session_connector_enabled.',
     ...(s.restore?.known && s.restore.parity === false ? ['The connector restore plan is not level: hand off to the restore-connectors skill (accounts connectors --restore-plan).'] : []),
     ...(s.rcNames?.checked && (s.rcNames.randomNamed > 0 || s.rcNames.queued > 0 || s.rcNames.attention) ? ['Remote Control: names need attention; follow `accounts ready` guidance for interactive sessions active in the last 7 days.'] : []),
@@ -922,7 +924,7 @@ async function afterSwitchCommand(ctx, args) {
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   if (mark) lines.push('marked done: no more nudges for this switch');
   sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done: !!doneBefore || mark, doneAt: doneBefore, sessionSteps }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps }, lines);
   return 0;
 }
 
@@ -1283,6 +1285,7 @@ async function accountsCommand(sub, args) {
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
   if (sub === 'after-switch') return await afterSwitchCommand(ctx, args);
   if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
+  if (sub === 'plugins') { const r = await pluginsCommand(ctx, args, {}); emit(r.json, r.lines); return r.code; }   // 0.5.27: plugin mirror (accounts plugins [mirror [--dry-run] | restore <plugin> [--account <id>]])
   if (sub === 'local-entry') return await localEntryCommand(ctx, args);
 
   // 0.5.10: the helper the Stop hook starts (rc-turn-end): waits about 2 s, stops that session's CLI, clears its stale link, deletes the request.
@@ -1341,7 +1344,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1437,6 +1440,14 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'artifactShare.email': { [acct.toLowerCase()]: mail }, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'pluginMirror.enabled' || key === 'pluginMirror.catalog') {
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error(`usage: config ${key} <true|false>   (a value is required)`); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ pluginMirror: { [key.split('.')[1]]: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.enabled') {
     if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.enabled <true|false>   (a value is required: leaving it out would turn the check off)'); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
@@ -1511,7 +1522,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog');
   process.exit(2);
 }
 
