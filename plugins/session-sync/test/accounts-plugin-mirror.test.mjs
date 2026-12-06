@@ -427,9 +427,11 @@ test('after-switch report: a plugins step lists the gaps and the lagging copies,
 test('CLI: accounts plugins --json, mirror --dry-run, and config pluginMirror.enabled through the real entry point (temp home, fixture app data)', () => {
   const w = world(both());
   const home = w.home;
-  put(join(home, 'AppData', 'Roaming', 'Claude', 'claude-code-sessions', 'x', 'y', 'local_s.json'), '{}');
-  // the fixture app data lives where the CLI under this temp home looks for it
-  const appData = join(home, 'AppData', 'Roaming', 'Claude');
+  // the fixture app data lives where the CLI under this temp home looks for it (lib/paths.mjs desktopDataRoots, per platform)
+  const appData = process.platform === 'win32' ? join(home, 'AppData', 'Roaming', 'Claude')
+    : process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'Claude')
+      : join(home, '.config', 'Claude');
+  put(join(appData, 'claude-code-sessions', 'x', 'y', 'local_s.json'), '{}');
   for (const acct of [ACCT_A, ACCT_B]) {
     const from = join(w.userData, 'rpm', acct);
     if (existsSync(from)) cpSync(from, join(appData, 'rpm', acct), { recursive: true });
