@@ -20,6 +20,7 @@
 
 import { appendFileSync, mkdirSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { STATE_DIR, loadConfig } from './config.mjs';
 import { restoreQuiet, reconnectQuiet, afterSwitchQuiet, claimAfterSwitchNudge, nudgedSessionFinished, noteAfterSwitchSkip, afterSwitchInstruction } from './accounts/restore-due.mjs';
 import { QUEUE_DIR, entryFromHook, isNewArtifact, enqueue, wake, featureOn, activeAccount, interactiveSessionFor } from './artifacts.mjs';
@@ -110,6 +111,23 @@ try {
           text = rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '';
         }
         if (text) { try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } })}\n`); } catch { /* no stdout */ } }
+      }
+    }
+  } else if (mode === 'crossorg') {
+    // 0.5.28: first prompt after an account switch. 'off' exits before any file is read.
+    const prompt = String(input.prompt ?? '').trim();
+    const sid = typeof input.session_id === 'string' ? input.session_id : '';
+    const transcript = typeof input.transcript_path === 'string' ? input.transcript_path : '';
+    const cfg = prompt && sid && transcript && !prompt.startsWith('/') ? loadConfig() : null;
+    if (cfg && cfg.crossOrg.prompt !== 'off') {
+      const { crossOrgCheck } = await import('./accounts/crossorg.mjs');
+      // block only a prompt the user can send again: a session the app does not list as interactive (headless, -p, resume) is warned instead
+      let promptMode = cfg.crossOrg.prompt;
+      if (promptMode === 'block') { try { const active = await activeAccount(); if (!active || !(await interactiveSessionFor(active, sid))) promptMode = 'warn'; } catch { promptMode = 'warn'; } }
+      const out = await crossOrgCheck({ acc: join(STATE_DIR, 'accounts'), sid, transcript, mode: promptMode, emails: cfg.artifactShare?.emails ?? {}, home: homedir() });
+      if (out) {
+        log(`cross-org: ${out.decision === 'block' ? 'blocked' : 'warned'} session ${sid.slice(0, 8)}`);
+        try { writeSync(1, `${JSON.stringify(out)}\n`); } catch { /* no stdout */ }
       }
     }
   } else if (mode === 'wake') {

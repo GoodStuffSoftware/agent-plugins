@@ -1108,7 +1108,8 @@ async function accountsCommand(sub, args) {
       else if (ti >= 0) to = args[ti + 1] ?? '';
       if (to !== null && (!to || to.startsWith('--'))) throw new ReadyError('--to needs an account id (or the start of one)');
       const rcs = rcRestoreNow();
-      const r = await runReady(ctx, { to, live: has('--live'), rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
+      const selfSessions = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_CODE_HOST_SESSION_ID];   // 0.5.28: the session running this command is never sent a checkpoint
+      const r = await runReady(ctx, { to, live: has('--live'), checkpoint: has('--checkpoint'), selfSessions, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
       emit(r, formatReady(r));
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -1344,7 +1345,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1440,6 +1441,14 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'artifactShare.email': { [acct.toLowerCase()]: mail }, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'crossOrg.prompt') {
+    const v = String(value ?? '').trim().toLowerCase();
+    if (!['warn', 'block', 'off'].includes(v)) { console.error('usage: config crossOrg.prompt <warn|block|off>'); process.exit(2); }
+    saveConfig({ crossOrg: { prompt: v } });
+    log(`config: crossOrg.prompt -> ${v}`);
+    console.log(JSON.stringify({ ok: true, 'crossOrg.prompt': v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'pluginMirror.enabled' || key === 'pluginMirror.catalog') {
     if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error(`usage: config ${key} <true|false>   (a value is required)`); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
@@ -1522,7 +1531,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
   process.exit(2);
 }
 

@@ -341,6 +341,54 @@ test('gaps: no copy and a CLI install exists, a CLI marketplace offers it (comma
   assert.equal(gaps[0].command, 'claude plugin install x@m2');
 });
 
+test('gaps: a required userConfig option is named, an http-only plugin the account holds as a connector needs no install, nothing secret is printed', () => {
+  const root = tmp('adv');
+  const cfgDir = join(root, 'cfg'); const connDir = join(root, 'conn'); const mixedDir = join(root, 'mixed'); const optDir = join(root, 'opt');
+  put(join(cfgDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'cfg', version: '1.0.0', userConfig: { api_token: { type: 'string', required: true }, region: { type: 'string', required: false }, alpha: { required: true } } }));
+  put(join(connDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'conn', version: '1.0.0', userConfig: { key: { required: true } } }));
+  put(join(connDir, '.mcp.json'), JSON.stringify({ mcpServers: { svc: { type: 'http', url: 'https://mcp.example.test/v1/mcp?token=SECRETVALUE123' } } }));
+  put(join(mixedDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'mixed', version: '1.0.0' }));
+  put(join(mixedDir, '.mcp.json'), JSON.stringify({ svc: { type: 'http', url: 'https://mcp.example.test/mcp' }, local: { command: 'node', args: ['x.js'] } }));
+  put(join(optDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'opt', version: '1.0.0', userConfig: { region: { required: false } } }));
+  const mk = (name, dir) => ({ name, marketplace: 'm1', kind: 'account_marketplace', dir });
+  const accts = [
+    { acct: ACCT_A, org: ORG_A, plugins: [mk('cfg', cfgDir), mk('conn', connDir), mk('mixed', mixedDir), mk('opt', optDir)] },
+    { acct: ACCT_B, org: ORG_B, plugins: [] },
+  ];
+  const conns = { [ACCT_B]: [{ name: 'Example Tools', url: 'https://mcp.example.test/mcp' }, { name: 'Other', url: 'https://<redacted>' }] };
+  const gaps = computeGaps(accts, new Map(), new Map([['m1', new Set(['cfg', 'conn', 'mixed', 'opt'])]]), {}, conns);
+  const g = (p) => gaps.find((x) => x.plugin === p);
+  assert.equal(g('cfg').text, 'run: claude plugin install cfg@m1; needs config: alpha, api_token');
+  assert.deepEqual(g('cfg').needsConfig, ['alpha', 'api_token']);
+  assert.equal(g('conn').closes, 'connector');
+  assert.equal(g('conn').text, 'the account already has this as connector Example Tools: no install needed');
+  assert.deepEqual(g('conn').connectors, [{ name: 'Example Tools', host: 'mcp.example.test' }]);
+  assert.equal(g('mixed').text, 'run: claude plugin install mixed@m1');   // a stdio server means an install is still needed
+  assert.equal(g('opt').text, 'run: claude plugin install opt@m1');       // an optional option adds nothing
+  assert.equal(JSON.stringify(gaps).includes('SECRETVALUE'), false);
+  // the account that does not hold the connector keeps the install advice; no captured sets at all changes nothing
+  assert.equal(computeGaps(accts, new Map(), new Map([['m1', new Set(['conn'])]]), {}, { [ACCT_A]: conns[ACCT_B] }).find((x) => x.plugin === 'conn').closes, 'cli-marketplace');
+  assert.equal(computeGaps(accts, new Map(), new Map([['m1', new Set(['conn'])]]), {}).find((x) => x.plugin === 'conn').closes, 'cli-marketplace');
+  // the config note also rides on a gap closed by the CLI install, and an inline plugin.json mcpServers object counts
+  const cli = new Map([['cfg', [{ marketplace: 'm1', scope: 'user', version: '1.0.0', path: cfgDir }]]]);
+  assert.match(computeGaps(accts, cli, new Map(), {}).find((x) => x.plugin === 'cfg').text, /loads the CLI install \(1\.0\.0\); needs config: alpha, api_token$/);
+  const inl = join(root, 'inl');
+  put(join(inl, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'inl', version: '1.0.0', mcpServers: { s: { type: 'http', url: 'https://mcp.example.test/x' } } }));
+  const g2 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('inl', inl)] }, accts[1]], new Map(), new Map(), {}, conns);
+  assert.equal(g2[0].closes, 'connector');
+  assert.ok(formatPlugins({ accounts: [{ acct: ACCT_B, org: ORG_B, plugins: [] }], gaps, settings: pluginMirrorSettings({}) }).some((l) => /connector Example Tools: no install needed/.test(l)));
+  // a plugin with its own skills is more than its connector: the install is still advised; a redacted connector url never matches a host
+  const sk = join(root, 'sk');
+  put(join(sk, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'sk', version: '1.0.0' }));
+  put(join(sk, '.mcp.json'), JSON.stringify({ mcpServers: { svc: { type: 'http', url: 'https://mcp.example.test/mcp' } } }));
+  put(join(sk, 'skills', 'one', 'SKILL.md'), 'x');
+  const g3 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('sk', sk)] }, accts[1]], new Map(), new Map([['m1', new Set(['sk'])]]), {}, conns);
+  assert.equal(g3[0].closes, 'cli-marketplace');
+  const g4 = computeGaps([{ acct: ACCT_A, org: ORG_A, plugins: [mk('conn', connDir)] }, accts[1]], new Map(), new Map([['m1', new Set(['conn'])]]), {}, { [ACCT_B]: [{ name: 'Redacted', url: 'https://mcp.example.test/<redacted>' }] });
+  assert.equal(g4[0].closes, 'cli-marketplace');
+  assert.equal(JSON.stringify(gaps).includes('—'), false);
+});
+
 test('readers: a manifest entry with an unsafe id or name is ignored; a missing folder is reported, not created', () => {
   const w = world({ rpm: { [ACCT_A]: [{ id: 'plugin_OK', name: 'fine', mp: 'm', version: '1.0.0' }, { id: 'plugin_GONE', name: 'gone', mp: 'm', version: null }] }, cli: [{ name: 'gone', mp: 'm', version: '2.0.0' }] });
   const m = JSON.parse(readFileSync(w.manifestFile(ACCT_A), 'utf8'));
