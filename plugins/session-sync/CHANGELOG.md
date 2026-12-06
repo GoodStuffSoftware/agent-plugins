@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.29 - 2026-12-06
+
+### Fixed
+
+* **session-sync:** `accounts ready --checkpoint` no longer skips a session whose only checkpoint marker has reason `pre-compact` (written by agent-companion at every compaction, not an offload by the session). Such a session is still sent the checkpoint message. The marker's `reason` is read, shown in the `accounts ready` text ("pre-compact, not an offload") and carried in the JSON checkpoint object. Markers with another reason, or none, behave as before.
+
 ## 0.5.28 - 2026-12-06
 
 ### Added

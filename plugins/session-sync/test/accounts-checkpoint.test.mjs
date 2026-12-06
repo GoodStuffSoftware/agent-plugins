@@ -132,7 +132,7 @@ test('checkpoint marker: named by the CLI id or the local_ id; a marker older th
   assert.equal(by['Cli id'].newerThanLastTurn, true);
   assert.equal(by['Local id'].newerThanLastTurn, true);
   assert.equal(by.Stale.newerThanLastTurn, false);
-  assert.deepEqual(by.Broken, { at: null, newerThanLastTurn: false });
+  assert.deepEqual(by.Broken, { at: null, newerThanLastTurn: false, reason: null });
   assert.equal(readMarker(w.home, ['../x', 'a'], 0), null);   // an id that is not a safe file name is never opened
 });
 
@@ -189,4 +189,28 @@ test('checkpointFacts: an unknown loaded account is reported, never thrown', () 
   assert.equal(c.checked, false);
   assert.match(formatCheckpoint(c)[0], /not checked/);
   assert.equal(checkpointMessage().split('\n')[0], CHECKPOINT_LINE);
+});
+
+test('0.5.29 marker reason: a pre-compact marker newer than the last turn is still sent; a model marker or one without a reason is skipped; JSON and text carry the reason', () => {
+  const w = build([
+    { title: 'Auto compacted', lines: (n) => [asst(n - 10 * 60000)] },
+    { title: 'Offloaded', lines: (n) => [asst(n - 10 * 60000)] },
+    { title: 'Old marker', lines: (n) => [asst(n - 10 * 60000)] },
+  ]);
+  w.marker(uuid('d', 1), { v: 1, at: iso(w.now - 5 * 60000), reason: 'pre-compact' });
+  w.marker(uuid('d', 2), { v: 1, at: iso(w.now - 5 * 60000), reason: 'account switch' });
+  w.marker(uuid('d', 3), { v: 1, at: iso(w.now - 5 * 60000) });
+  assert.equal(readMarker(w.home, [uuid('d', 1)], w.now).reason, 'pre-compact');
+  assert.equal(readMarker(w.home, [uuid('d', 3)], w.now).reason, null);
+  const cp = checkpointFacts(w.ctx, A, { home: w.home, now: w.now, send: true });
+  const by = Object.fromEntries(cp.sessions.map((r) => [r.title, r.checkpoint]));
+  assert.equal(by['Auto compacted'].reason, 'pre-compact');
+  assert.equal(by['Auto compacted'].newerThanLastTurn, true);
+  assert.equal(by.Offloaded.reason, 'account switch');
+  assert.equal(by['Old marker'].reason, null);
+  assert.deepEqual(cp.send.to.map((t) => t.title), ['Auto compacted']);
+  assert.deepEqual(cp.send.skipped.map((s) => s.reason), ['checkpoint-current', 'checkpoint-current']);
+  const text = formatCheckpoint(cp).join('\n');
+  assert.match(text, /Auto compacted .*checkpoint \S+ \(pre-compact, not an offload\)/);
+  assert.match(text, /Offloaded .*checkpoint \S+ \(newer than the last turn\)/);
 });

@@ -88,6 +88,8 @@ export function tailFacts(file, { maxBytes = TAIL_MAX } = {}) {
 
 const SAFE = /^[A-Za-z0-9_-]{8,64}$/;
 /** A marker written up to this long before the session's last assistant turn still counts as newer: the session writes it, then answers with a short reply stamped after it. */
+/** 0.5.29: agent-companion writes this reason at every compaction; the session never saved its own decisions, so it still gets the checkpoint message. */
+export const PRE_COMPACT = 'pre-compact';
 export const MARKER_GRACE_MS = 10 * 60 * 1000;
 const cleanPath = (f) => f.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
 
@@ -102,7 +104,8 @@ export function readMarker(home, ids, lastTurnMs) {
     const at = j && typeof j.at === 'string' ? Date.parse(j.at) : NaN;
     // 0.5.28 (crossorg.mjs): the file list the session wrote (paths only, at most 10, each cut at 300 characters)
     const files = Array.isArray(j?.files) ? j.files.filter((f) => typeof f === 'string' && f.trim()).slice(0, 10).map(cleanPath) : [];
-    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs - MARKER_GRACE_MS, id, files } : { at: null, newer: false, id, files };
+    const reason = typeof j?.reason === 'string' ? j.reason : null;
+    return Number.isFinite(at) ? { at: new Date(at).toISOString(), newer: at >= lastTurnMs - MARKER_GRACE_MS, id, files, reason } : { at: null, newer: false, id, files, reason };
   }
   return null;
 }
@@ -143,7 +146,7 @@ export function activeSessions(ctx, acct, o = {}) {
       lastTurnAt: new Date(t.lastAssistantAt).toISOString(),
       contextTokens: tokens, contextK: tokens === null ? null : Math.round(tokens / 1000),
       compacted: t.compactAfter, big: tokens !== null && tokens > BIG_CONTEXT,
-      midTurn, self: isSelf, checkpoint: marker ? { at: marker.at, newerThanLastTurn: marker.newer } : null,
+      midTurn, self: isSelf, checkpoint: marker ? { at: marker.at, newerThanLastTurn: marker.newer, reason: marker.reason } : null,
     });
   }
   return rows.sort((a, b) => (a.lastTurnAt < b.lastTurnAt ? 1 : a.lastTurnAt > b.lastTurnAt ? -1 : 0));
@@ -153,7 +156,7 @@ export function activeSessions(ctx, acct, o = {}) {
 export function planSends(rows, { max = MAX_SENDS } = {}) {
   const send = []; const skipped = [];
   for (const r of rows) {
-    const why = r.self ? 'self' : r.midTurn ? 'mid-turn' : r.checkpoint?.newerThanLastTurn ? 'checkpoint-current' : send.length >= max ? 'over-cap' : null;
+    const why = r.self ? 'self' : r.midTurn ? 'mid-turn' : r.checkpoint?.newerThanLastTurn && r.checkpoint.reason !== PRE_COMPACT ? 'checkpoint-current' : send.length >= max ? 'over-cap' : null;
     if (why) skipped.push({ session: r.session, reason: why }); else send.push({ session: r.session, cliSessionId: r.cliSessionId, title: r.title });
   }
   return { send, skipped };
@@ -195,7 +198,7 @@ export function formatCheckpoint(cp) {
   const out = [`sessions active in the last ${cp.windowMin} min: ${cp.sessions.length}`];
   for (const r of cp.sessions) {
     const size = r.contextK === null ? (r.compacted ? 'just compacted' : 'size unknown') : `~${r.contextK}k tokens`;
-    const ck = r.checkpoint ? (r.checkpoint.at ? `checkpoint ${r.checkpoint.at}${r.checkpoint.newerThanLastTurn ? ' (newer than the last turn)' : ' (older than the last turn)'}` : 'checkpoint marker unreadable') : 'no checkpoint';
+    const ck = r.checkpoint ? (r.checkpoint.at ? `checkpoint ${r.checkpoint.at}${r.checkpoint.reason === PRE_COMPACT ? ' (pre-compact, not an offload)' : r.checkpoint.newerThanLastTurn ? ' (newer than the last turn)' : ' (older than the last turn)'}` : 'checkpoint marker unreadable') : 'no checkpoint';
     out.push(`  ${clip(r.title)} (${String(r.session).replace(/^local_/, '').slice(0, 8)}): ${size}, ${ck}${r.midTurn ? ', mid-turn' : ''}${r.self ? ', this session' : ''}${r.big ? '; run /compact after the checkpoint' : ''}`);
   }
   const s = cp.send;
