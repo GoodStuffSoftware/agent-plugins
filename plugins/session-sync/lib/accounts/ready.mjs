@@ -465,7 +465,7 @@ export function formatReady(r) {
   out.push(`mid-turn: ${r.midTurn.length ? r.midTurn.map((m) => m.id).join(', ') : 'none'}`);
   const cp = r.connectors;
   if (cp?.source?.count !== null && cp?.target?.count !== null && cp) {
-    out.push(`connectors: target ${cp.target.acct} has ${cp.target.count} of ${cp.source.count} (missing ${cp.missing.length}, waived ${cp.waived.length})`);
+    out.push(`connectors: target ${cp.target.acct} has ${cp.target.count}, loaded ${cp.source.acct} has ${cp.source.count} (missing ${cp.missing.length}, waived ${cp.waived.length})`);
     for (const m of cp.missing) out.push(`  add ${cname(m)}: ${m.add.where}, signed in as ${m.add.email ?? `the ${cp.target.acct} account's email`}${m.add.org ? `, org ${m.add.org}` : ''}`);
   }
   if (r.restore) out.push(`restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);

@@ -50,7 +50,8 @@ import { quitSupport } from './accounts/appquit.mjs';
 import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
 import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntriesStatus, rememberClaude, readRecord as readLocalRecord } from './accounts/localentries.mjs';
 import { localEntryProblem } from './config.mjs';
-import { newestSwitchMs, reconnectAskedCount } from './accounts/restore-due.mjs';
+import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
+import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
@@ -898,6 +899,33 @@ async function connectorAddWebCommand(ctx, args) {
   return res.outcome === 'connected' || res.outcome === 'exited-after-link' ? 0 : 1;
 }
 
+/**
+ * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
+ * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
+ * --done marks the switch done: no more nudges for it.
+ */
+async function afterSwitchCommand(ctx, args) {
+  const rep = await buildReport(ctx, { live: true, busUrls: loadConfig().connectorParity.busUrls });
+  const sw = rep?.sw ?? 0;
+  const doneBefore = sw ? afterSwitchDoneAt(ctx.acc, sw) : null;
+  const mark = !!rep && args.includes('--done');
+  if (mark) markAfterSwitchDone(ctx.acc, sw);
+  const s = rep?.steps ?? {};
+  const sessionSteps = !rep ? [] : [
+    'Connector check of this session: ToolSearch select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector; call session_connectors_status; reconnect_session_connector for each failed row of kind connector or plugin; for a failed user row named in localEntries, one ToolSearch whose query holds the name; never set_session_connector_enabled.',
+    ...(s.restore?.known && s.restore.parity === false ? ['The connector restore plan is not level: hand off to the restore-connectors skill (accounts connectors --restore-plan).'] : []),
+    ...(s.rcNames?.checked && (s.rcNames.randomNamed > 0 || s.rcNames.queued > 0 || s.rcNames.attention) ? ['Remote Control: names need attention; follow `accounts ready` guidance for interactive sessions active in the last 7 days.'] : []),
+    ...(s.artifacts?.pending > 0 ? ['The artifact queue has pending entries: hand off to the share-artifacts skill.'] : []),
+    'When done, run `accounts after-switch --done` to mark this switch done.',
+  ];
+  const lines = [...formatReport(rep)];
+  if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
+  if (mark) lines.push('marked done: no more nudges for this switch');
+  sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done: !!doneBefore || mark, doneAt: doneBefore, sessionSteps }, lines);
+  return 0;
+}
+
 /** `accounts connector-stale [--days n] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set. */
 function connectorStaleCommand(ctx, args) {
   const i = args.indexOf('--days');
@@ -1253,6 +1281,7 @@ async function accountsCommand(sub, args) {
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
   if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
+  if (sub === 'after-switch') return await afterSwitchCommand(ctx, args);
   if (sub === 'bus-failures') return busFailuresCommand(ctx, args);
   if (sub === 'local-entry') return await localEntryCommand(ctx, args);
 
