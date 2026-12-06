@@ -417,7 +417,7 @@ test('ready connectors: a target that lacks connectors the loaded account has is
   assert.equal(r.connectors.target.count, 2);
   assert.equal(r.connectors.missing[0].add.email, 'second@example.test');
   const text = formatReady(r);
-  assert.ok(text.includes('connectors: target bbbbbbbb has 2 of 4 (missing 2, waived 0)'), text.join('\n'));
+  assert.ok(text.includes('connectors: target bbbbbbbb has 2, loaded aaaaaaaa has 4 (missing 2, waived 0)'), text.join('\n'));
   const add = text.filter((l) => l.startsWith('  add '));
   assert.equal(add.length, 2);
   assert.match(add[0], /^  add Calendar https:\/\/cal\.example\.test\/mcp: claude\.ai Settings > Connectors, signed in as second@example\.test/);
@@ -477,7 +477,7 @@ test('ready connectors: a waiver turns the NO-GO into a GO with a WARN naming it
   assert.match(r.warnings[0].text, /1 connector\(s\) waived for account bbbbbbbb: Notes/);
   assert.deepEqual(r.connectors.waived.map((x) => x.name), ['Notes']);
   assert.deepEqual(r.connectors.missing, []);
-  assert.ok(formatReady(r).includes('connectors: target bbbbbbbb has 3 of 4 (missing 0, waived 1)'));
+  assert.ok(formatReady(r).includes('connectors: target bbbbbbbb has 3, loaded aaaaaaaa has 4 (missing 0, waived 1)'));
   assert.deepEqual(removeWaiver(w.ctx, 'Notes', { account: A }), { removed: 1 });
   assert.deepEqual(removeWaiver(w.ctx, 'https://notes.example.test/mcp', { account: B }), { removed: 1 });
   r = await w.run({ to: 'bbbb' });

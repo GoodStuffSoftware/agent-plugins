@@ -19,7 +19,7 @@
 import { appendFileSync, mkdirSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { STATE_DIR, loadConfig } from './config.mjs';
-import { restoreQuiet, reconnectQuiet } from './accounts/restore-due.mjs';
+import { restoreQuiet, reconnectQuiet, afterSwitchQuiet, claimAfterSwitchNudge, afterSwitchInstruction } from './accounts/restore-due.mjs';
 import { QUEUE_DIR, entryFromHook, isNewArtifact, enqueue, wake, featureOn, activeAccount, interactiveSessionFor } from './artifacts.mjs';
 
 const mode = process.argv[2];
@@ -75,18 +75,28 @@ try {
     if (cp && cp.enabled !== false) {
       const restoreDue = !restoreQuiet(acc);
       const reconnectDue = cp.reconnectAfterSwitch !== false && !reconnectQuiet(acc, sid);
-      if (restoreDue || reconnectDue) {
+      // 0.5.26: the once-per-switch nudge to run the after-switch skill. Level 0: switch-history.json and two stats. Only an interactive session takes the claim.
+      const nudgeDue = cp.reconnectAfterSwitch !== false && !afterSwitchQuiet(acc);
+      if (restoreDue || reconnectDue || nudgeDue) {
         const { makeCtx } = await import('./accounts/state.mjs');
         const { restoreWake, reconnectCheck, combineInstructions } = await import('./accounts/connrestore.mjs');
         const ctx = makeCtx();
         const cfg = loadConfig();
+        let nudge = '';
+        if (nudgeDue) {
+          try {
+            const active = await activeAccount();
+            if (active && await interactiveSessionFor(active, sid) && claimAfterSwitchNudge(acc)) { nudge = afterSwitchInstruction(); log(`after-switch: skill nudge given to session ${sid.slice(0, 8)}`); }
+          } catch (e) { log(`after-switch nudge failed: ${e?.message || e}`); }
+        }
         const rc = reconnectDue ? await reconnectCheck({ ctx, cfg, sessionKey: sid }) : { act: false };
         let d = { act: false };
         // a restore failure must not swallow the connector check whose marker is already spent
         if (restoreDue) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }
         if (rc.act) log(`connector-reconnect: instruction given to session ${sid.slice(0, 8)}`);
         if (d.act) log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
-        const text = rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '';
+        // the nudged session runs the skill, which does the connector check and the restore handoff itself: their markers are spent above, their text is not repeated
+        const text = nudge || (rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '');
         if (text) { try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } })}\n`); } catch { /* no stdout */ } }
       }
     }

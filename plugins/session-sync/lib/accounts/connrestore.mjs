@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { accPath } from './state.mjs';
 import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { switchHistory } from './rclinks.mjs';
-import { dueKey, writeRestoreQuiet, newestSwitchMs, writeReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
+import { dueKey, writeRestoreQuiet, newestSwitchMs, writeReconnectMarker, readReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
 import { CLAIM_MS, QUEUE_DIR, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
 
 /** A session the app does not list as interactive is not asked again for this long (the artifacts rule). */
@@ -312,6 +312,17 @@ export async function reconnectCheck(o = {}) {
   const active = lower(o.active !== undefined ? o.active : await activeAccount());
   const sw = newestSwitchMs(ctx.acc);
   if (!sw) return { act: false, reason: 'no-switch' };
+  // 0.5.26: a session told "the list is not known" (marker asked + nolist) is asked once more when the list exists. Before the session checks, so their skip writes cannot overwrite it.
+  const prior = readReconnectMarker(ctx.acc, sid, sw);
+  if (prior?.d === 'asked' && prior.nolist) {
+    const exp = active ? expectedFor(ctx, active, o.sets) : { names: [], partial: false };
+    if (exp.names.length) {
+      writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, false);
+      return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: exp.names, partial: exp.partial }) };
+    }
+    writeReconnectMarker(ctx.acc, sid, sw, 'asked', now > sw + NOLIST_GIVE_UP_MS ? null : now + RECONNECT_RETRY_MS, now, false, { nolist: true });
+    return { act: false, reason: 'no-list-yet' };
+  }
   // a "not due yet" answer leaves a skip marker that holds for RECONNECT_RETRY_MS, so level 0 goes quiet and the full path runs at most every 5 minutes
   if (!active) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'no-active' }; }
   const sh = latestSwitchTo(ctx, active);
@@ -329,15 +340,29 @@ export async function reconnectCheck(o = {}) {
   if (!Number.isFinite(started)) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'start-unknown' }; }
   if (started > sw + RECONNECT_WINDOW_MS) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'started-later' }; }
   pruneReconnectMarkers(ctx.acc);
-  if (!writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, true)) return { act: false, reason: 'already-asked' };
-  let expected = [];
-  try {
-    const set = (o.sets ?? readSets(ctx)).accounts[active];
-    if (set && set.settled && !set.withheld) expected = [...new Set(set.connectors.map((x) => x.name).filter(Boolean))];
-  } catch { /* the comparison is left out */ }
+  // 0.5.26: the list is computed BEFORE the marker is written (0.5.24 wrote "asked" first and a short-lived gate then left the comparison out for good).
+  // With no list yet the marker says so (nolist) and is re-asked once the list exists; it holds 5 minutes at a time, and for good an hour after the switch.
+  const exp = expectedFor(ctx, active, o.sets);
+  const nolist = exp.names.length === 0;
+  if (!writeReconnectMarker(ctx.acc, sid, sw, 'asked', nolist && now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now, true, nolist ? { nolist: true } : null)) return { act: false, reason: 'already-asked' };
   let local = [];
   try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* no local entries known: the rule is left out */ }
-  return { act: true, reason: 'asked', text: reconnectInstruction({ expected, local }) };
+  return { act: true, reason: 'asked', text: reconnectInstruction({ expected: exp.names, partial: exp.partial, local }) };
+}
+
+/** After this long past the switch a session that was told "no list" is not asked again. */
+const NOLIST_GIVE_UP_MS = 60 * 60 * 1000;
+
+/**
+ * The connector names the app's account is captured with. A set that is not settled yet may be short (the app announces 4, then 8, then 9 right after a
+ * sign-in): it is still listed, with `partial` true; a set with connectors withheld by the app is not trusted. No set or no connectors: names empty.
+ */
+function expectedFor(ctx, active, sets) {
+  try {
+    const set = (sets ?? readSets(ctx)).accounts[active];
+    if (!set || set.withheld || !Array.isArray(set.connectors)) return { names: [], partial: false };
+    return { names: [...new Set(set.connectors.map((x) => x.name).filter(Boolean))], partial: !set.settled };
+  } catch { return { names: [], partial: false }; }
 }
 
 /**
@@ -345,7 +370,7 @@ export async function reconnectCheck(o = {}) {
  * `local` = the plugin-managed local entries (localentries.mjs record keys): reconnect_session_connector refuses user-scope rows, so a failed row of
  * kind "user" with one of these names is re-dialed with one ToolSearch whose query holds the name (the session harness connects a failed server again).
  */
-export function reconnectInstruction({ expected = [], local = [] } = {}) {
+export function reconnectInstruction({ expected = [], local = [], partial = false } = {}) {
   const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
   const locRule = loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (silent too; reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : '';
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
@@ -353,8 +378,18 @@ export function reconnectInstruction({ expected = [], local = [] } = {}) {
     'session-sync: the app just switched accounts, so this session may hold the old account\'s connector ids or a partial connector set. Before anything else, check its connectors once:',
     `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
     '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user.' + locRule + ' Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
-    expected.length ? `3. Compare with the connectors this account should have: ${names}. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known, so skip the comparison.)',
+    expected.length ? `3. Compare with the connectors this account should have${partial ? ' (a partial list so far: the app has not finished loading this account\'s connectors, so more may be expected later)' : ''}: ${names}. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known yet, so skip the comparison; you will be asked once more when it is.)',
     'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or expected connectors missing from this session ("one click on this session in the sidebar, or a new session"); otherwise say nothing about the check. Then carry on with the user\'s request.',
+  ].join('\n');
+}
+
+/** The second, shorter instruction for a session that was told "the list is not known": the list exists now, so only the comparison is left (no status call needed beyond the one it already made). */
+export function reconnectFollowUp({ expected = [], partial = false } = {}) {
+  const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
+  return [
+    `session-sync: follow-up to the connector check at the switch (the expected list was not known then). The connectors this account should have${partial ? ' (a partial list so far, more may be expected later)' : ''}: ${names}.`,
+    'Call session_connectors_status again (load it with ToolSearch if needed), and compare. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, silently. Never call set_session_connector_enabled.',
+    'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or expected connectors missing from this session ("one click on this session in the sidebar, or a new session"); otherwise say nothing. Then carry on with the user\'s request.',
   ].join('\n');
 }
 

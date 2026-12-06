@@ -66,11 +66,11 @@ export function reconnectQuiet(acc, sid, now = Date.now()) {
 }
 
 /** Write the marker. `exclusive` (the asked case) uses an exclusive create and returns false when it already exists, so two prompts of one session cannot both be told. */
-export function writeReconnectMarker(acc, sid, sw, d, until, now, exclusive = false) {
+export function writeReconnectMarker(acc, sid, sw, d, until, now, exclusive = false, extra = null) {
   try {
     mkdirSync(acc, { recursive: true });
     const file = reconnectMarkerFile(acc, sid, sw);
-    const body = JSON.stringify({ v: 1, sw, d, until: until ?? null, at: now });
+    const body = JSON.stringify({ v: 1, sw, d, until: until ?? null, at: now, ...(extra ?? {}) });
     try { writeFileSync(file, body, exclusive ? { flag: 'wx' } : undefined); return true; } catch (e) {
       if (!exclusive || e?.code !== 'EEXIST') return false;
       // an earlier "not due yet" (skip) marker never blocks the asked write; an asked marker does
@@ -81,6 +81,11 @@ export function writeReconnectMarker(acc, sid, sw, d, until, now, exclusive = fa
       return true;
     }
   } catch { return false; }
+}
+
+/** The session's marker for the switch `sw`, or null (missing, unreadable, another switch). Never throws. */
+export function readReconnectMarker(acc, sid, sw) {
+  try { const m = JSON.parse(readFileSync(reconnectMarkerFile(acc, sid, sw), 'utf8')); return m && m.v === 1 && m.sw === sw ? m : null; } catch { return null; }
 }
 
 /** Sessions asked for the switch `sw`: the count of 'asked' markers. Never throws. */
@@ -100,10 +105,69 @@ export function pruneReconnectMarkers(acc) {
   const now = Date.now();
   try {
     for (const f of readdirSync(acc)) {
-      if (!/^reconnect-[0-9a-f]{16}\.json$/.test(f)) continue;
+      if (!/^(reconnect-[0-9a-f]{16}\.json|after-switch-(told|done)-\d+)$/.test(f)) continue;
       try { if (now - statSync(join(acc, f)).mtimeMs > 30 * 86400000) unlinkSync(join(acc, f)); } catch { /* gone */ }
     }
   } catch { /* none */ }
+}
+
+/* ------------------------------------------------------------------ 0.5.26: the once-per-switch nudge to run the after-switch skill */
+
+/**
+ * The first interactive session that gets a prompt after a switch is told once to run the `after-switch` skill (artifact-hook.mjs restore).
+ * Two small files per switch (sw = the newest switch-history.json entry, ms): accounts/after-switch-told-<sw> (the claim, created exclusively so two
+ * sessions cannot both take it) and accounts/after-switch-done-<sw> (the skill ran: `accounts after-switch --done`). No nudge for a switch older than
+ * AFTER_SWITCH_NUDGE_MS (a switch nobody acted on for half a day is not announced to a fresh session). No SessionStart nudge: headless sessions would take the claim.
+ */
+export const AFTER_SWITCH_NUDGE_MS = 12 * 3600 * 1000;
+export const afterSwitchToldFile = (acc, sw) => join(acc, `after-switch-told-${sw}`);
+export const afterSwitchDoneFile = (acc, sw) => join(acc, `after-switch-done-${sw}`);
+
+const exists = (p) => { try { statSync(p); return true; } catch { return false; } };
+
+/** True when there is nothing to nudge: no switch, an old one, or the nudge was already given or the skill already ran. Any doubt is "not quiet"; the claim decides. Never throws. */
+export function afterSwitchQuiet(acc, now = Date.now()) {
+  try {
+    const sw = newestSwitchMs(acc);
+    if (!sw) return true;
+    if (now - sw > AFTER_SWITCH_NUDGE_MS) return true;
+    return exists(afterSwitchToldFile(acc, sw)) || exists(afterSwitchDoneFile(acc, sw));
+  } catch { return false; }
+}
+
+/** Take the nudge for the newest switch: returns the switch ms for exactly one caller (exclusive create), else null. Never throws. */
+export function claimAfterSwitchNudge(acc, now = Date.now()) {
+  try {
+    const sw = newestSwitchMs(acc);
+    if (!sw || now - sw > AFTER_SWITCH_NUDGE_MS) return null;
+    if (exists(afterSwitchDoneFile(acc, sw))) return null;
+    mkdirSync(acc, { recursive: true });
+    try { writeFileSync(afterSwitchToldFile(acc, sw), JSON.stringify({ v: 1, sw, at: now }), { flag: 'wx' }); } catch { return null; }
+    return sw;
+  } catch { return null; }
+}
+
+/** The skill ran for the switch `sw` (default: the newest): no more nudges for it. Returns the switch ms, or 0 when there is none. Never throws. */
+export function markAfterSwitchDone(acc, sw = newestSwitchMs(acc), now = Date.now()) {
+  try {
+    if (!sw) return 0;
+    mkdirSync(acc, { recursive: true });
+    writeFileSync(afterSwitchDoneFile(acc, sw), JSON.stringify({ v: 1, sw, at: now }));
+    return sw;
+  } catch { return 0; }
+}
+
+/** When the skill marked the switch done (ms), or null. */
+export function afterSwitchDoneAt(acc, sw) {
+  try { const m = JSON.parse(readFileSync(afterSwitchDoneFile(acc, sw), 'utf8')); return Number.isFinite(m?.at) ? m.at : null; } catch { return null; }
+}
+
+/** The nudge text: names the skill, no account detail. */
+export function afterSwitchInstruction() {
+  return [
+    'session-sync: the app just switched accounts and nobody has run the post-switch check yet. Before anything else, run the `after-switch` skill once (Skill tool, `session-sync:after-switch`; it runs the plugin\'s `accounts after-switch` command and the few steps only a session can do). The plugin already did the rest and wrote its report.',
+    'Tell the user one short line with the result; if it needs them (a sign-in, a browser step), say what. If the user is busy, mention it in one line and carry on with their request first. Other sessions are not asked, only this one.',
+  ].join('\n');
 }
 
 /** Record "nothing to do until `until` (ms) or null for until a watched file changes". `key` is the signature taken BEFORE the decision read the files. */
