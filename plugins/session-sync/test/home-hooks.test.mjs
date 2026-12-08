@@ -186,7 +186,7 @@ test('config home.routing, home.pollSec, home.waitMaxMin and connectorParity.aut
   assert.equal(c.connectorParity.autoRestore, true);
   assert.equal(c.remote, 'nas:backup/live', 'other keys kept');
   assert.equal(JSON.parse(w.run(['config']).stdout).home.pollSec, 15);
-  for (const [k, v] of [['home.routing', 'maybe'], ['home.pollSec', '0'], ['home.pollSec', '3601'], ['home.waitMaxMin', '1.5'], ['home.waitMaxMin', '1441'], ['connectorParity.autoRestore', 'x']]) {
+  for (const [k, v] of [['home.routing', 'maybe'], ['home.pollSec', '0'], ['home.pollSec', '601'], ['home.waitMaxMin', '1.5'], ['home.waitMaxMin', '1441'], ['connectorParity.autoRestore', 'x']]) {
     assert.equal(w.run(['config', k, v]).status, 2, `${k} ${v} is refused`);
   }
   assert.deepEqual(read().home, { routing: false, pollSec: 15, waitMaxMin: 30 }, 'a refused value saves nothing');

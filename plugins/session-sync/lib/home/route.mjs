@@ -20,6 +20,10 @@ import { pidAlive } from '../lock.mjs';
 import { modeFor, readAlive } from './state.mjs';
 
 export const ALIVE_MS = 3 * 60 * 1000;
+/** Longest poll interval of `home wait` (and of config home.pollSec): with the 3-poll window that is 30 minutes of staleness at most. */
+export const MAX_POLL_SEC = 600;
+/** The heartbeat is written once per poll, so it counts as fresh for at least 3 polls (and never less than ALIVE_MS). */
+export const aliveWindowMs = (pollSec) => Math.max(ALIVE_MS, 3 * 1000 * (Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 0));
 
 const isLive = (rec) => !!rec && rec.isArchived !== true && !rec.movedToCloud && !(rec.backend && rec.backend.kind && rec.backend.kind !== 'local');
 
@@ -60,7 +64,8 @@ export function homeRunning(ctx, home, now = ctx.now()) {
   if (!home) return false;
   const a = readAlive(ctx);
   if (!a || a.cliSessionId !== home.cliSessionId) return false;
-  if (!Number.isFinite(a.at) || now - a.at > ALIVE_MS || a.at - now > ALIVE_MS) return false;
+  const win = aliveWindowMs(a.pollSec);
+  if (!Number.isFinite(a.at) || now - a.at > win || a.at - now > win) return false;
   return Number.isInteger(a.pid) && a.pid > 0 && pidAlive(a.pid);
 }
 

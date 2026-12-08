@@ -20,7 +20,7 @@ import { signedInNow } from '../accounts/appstate.mjs';
 import { recordForCliSession, interactiveSession } from '../accounts/rcrestore.mjs';
 import { collectItems, fingerprint } from './items.mjs';
 import { routeFor } from './route.mjs';
-import { readAck } from './state.mjs';
+import { readAck, claimRelay, pruneHomeFiles } from './state.mjs';
 
 export const EVAL_MS = 5 * 60 * 1000;
 export const OFFER_MS = 24 * 3600 * 1000;
@@ -47,6 +47,7 @@ function stampedRecently(ctx, sid, now) {
       if (!n.startsWith('home-hook-')) continue;
       try { if (now - statSync(join(ctx.acc, n)).mtimeMs > STAMP_KEEP_MS) unlinkSync(join(ctx.acc, n)); } catch { /* gone */ }
     }
+    pruneHomeFiles(ctx, now);
   } catch { /* an unwritable stamp only means no rate limit */ }
   return false;
 }
@@ -62,7 +63,7 @@ export function relayText(home, kinds) {
 
 export function offerText(kinds) {
   return [
-    `session-sync has items waiting (${kinds}) and no session-sync chat is open. Offer one: ToolSearch \`select:mcp__ccd_session__start_session\`, then call start_session once with initiation own_initiative, context fresh, title "Session-sync" and brief "Run the session-sync home skill: become this machine's session-sync chat and handle the open items". Add at most one sentence to the user saying a card offers a chat for the items.`,
+    `session-sync has items waiting (${kinds}) and no session-sync chat is open. Offer one: ToolSearch \`select:mcp__ccd_session__start_session\`, then call start_session once with initiation "own_initiative", context "fresh", title "Session-sync", prompt "Run the session-sync home skill: become this machine's session-sync chat and handle the open items" and background "session-sync keeps one chat per machine for its notices (account switches, artifacts, connectors); this new chat becomes that home chat and handles what is open". Add at most one sentence to the user saying a card offers a chat for the items.`,
     'If that tool is not available, tell the user in one line: say "make this the session-sync chat" in a chat you keep.',
     'Then continue with the user\'s request.',
   ].join(' ');
@@ -92,7 +93,7 @@ export function homeHookText(ctx, input, { cfg = {}, now = ctx.now() } = {}) {
   if (d.live && d.running) return '';
   if (d.live) {
     if (!d.home.localId) return '';
-    return claim(join(ctx.acc, `home-relay-${fp}`)) ? relayText(d.home, kinds) : '';
+    return claimRelay(ctx, fp) ? relayText(d.home, kinds) : '';
   }
   const last = join(ctx.acc, 'home-offer-last');
   try { if (now - statSync(last).mtimeMs < OFFER_MS) return ''; } catch { /* never offered */ }

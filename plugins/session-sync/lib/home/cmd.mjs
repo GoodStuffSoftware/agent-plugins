@@ -15,10 +15,13 @@ import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint } from './items.mjs';
-import { routeFor, homeLive, homeRunning } from './route.mjs';
-import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, writeAlive, clearAlive, readReports, writeReport } from './state.mjs';
+import { routeFor, homeLive, homeRunning, MAX_POLL_SEC } from './route.mjs';
+import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay } from './state.mjs';
 
-export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth a,b] [--failed c] [--missing d] | wait --session <cliId> [--poll-sec 60] [--max-min 480]   (add --json for one JSON object)';
+export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min 480] [--gap-sec 60]   (add --json for one JSON object)';
+
+/** Least time between two `home wait` exits with reason `new` (a different item set inside it waits for the gap to pass). */
+export const NEW_GAP_MS = 60 * 1000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const NAME_BAD = /^https?:|:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -37,7 +40,11 @@ function lookupRecord(ctx, cliSessionId) {
   return best ? { localId: best.rec.sessionId ?? null, title: best.rec.title ?? null } : { localId: null, title: null };
 }
 
-export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (s) => console.log(s) }) {
+/**
+ * `deps` (optional, from cli.mjs, which owns the link question and the restart notice): { takeLinkAsk(ctx) -> text|null, takeRestart(ctx) -> text|null }.
+ * They are the same claims, counters and toast as the home's SessionStart, so a running home handles both through `check`.
+ */
+export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (s) => console.log(s), deps = {} }) {
   const has = (f) => args.includes(f);
   const flag = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--') ? args[i + 1] : undefined; };
   const json = has('--json');
@@ -46,6 +53,17 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
   const sidOf = () => String(flag('session') ?? process.env.CLAUDE_CODE_SESSION_ID ?? process.env.CLAUDE_SESSION_ID ?? '').trim().toLowerCase();
   const now = () => ctx.now();
   const list = (name) => (flag(name) ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  /** A name list flag: every occurrence counts, and the words after one up to the next `--flag` are one value (so an unquoted "Google Drive,Gmail" still works); each value is a comma list. */
+  const listAll = (name) => {
+    const out = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] !== `--${name}`) continue;
+      const words = [];
+      for (let j = i + 1; j < args.length && !args[j].startsWith('--'); j++) words.push(args[j]);
+      out.push(...words.join(' ').split(',').map((x) => x.trim()).filter(Boolean));
+    }
+    return [...new Set(out)];
+  };
 
   if (sub === 'set') {
     const sid = sidOf();
@@ -87,7 +105,9 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const its = items(ctx, cfg, now());          // before the takes: a take claims, and the claim would hide its item
     const texts = [];
     if (route.mode === 'home') {
-      for (const t of [takeGoLiveReport, takeConnectorReport, takeLocalEntryNotice]) { try { const s = t(ctx); if (s) texts.push(s); } catch { /* one source never blocks */ } }
+      for (const t of [takeGoLiveReport, takeConnectorReport, takeLocalEntryNotice, deps.takeLinkAsk, deps.takeRestart]) { try { const s = typeof t === 'function' ? t(ctx) : null; if (s) texts.push(s); } catch { /* one source never blocks */ } }
+      // the home is handling this set now: no other session relays it again (the same claim hook.mjs takes before it relays)
+      try { const acked = new Set(readAck(ctx).keys); const fresh = its.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); } catch { /* the claim is a courtesy */ }
     }
     const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
     emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: its, text: texts, ...(note ? { note } : {}) },
@@ -113,7 +133,7 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const sid = sidOf();
     if (!SID_RE.test(sid)) return fail('home report: --session <cliSessionId> is required.');
     const clean = (l) => l.filter((n) => !NAME_BAD.test(n));
-    const needsAuth = clean(list('needs-auth')); const failed = clean(list('failed')); const missing = clean(list('missing'));
+    const needsAuth = clean(listAll('needs-auth')); const failed = clean(listAll('failed')); const missing = clean(listAll('missing'));
     const title = (() => { try { return lookupRecord(ctx, sid).title; } catch { return null; } })();
     const r = writeReport(ctx, sid, { title, needsAuth, failed, missing }, now());
     log(`home report: ${sid.slice(0, 8)} ${r ? 'written' : 'cleared'}`);
@@ -125,21 +145,38 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const sid = sidOf();
     if (!SID_RE.test(sid)) return fail('home wait: --session <cliSessionId> is required.');
     const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
-    const pollMs = num(flag('poll-sec') ?? cfg.home?.pollSec, 60) * 1000;
+    const pollSec = Math.min(num(flag('poll-sec') ?? cfg.home?.pollSec, 60), MAX_POLL_SEC);   // the heartbeat window is 3 polls; see route.mjs
+    const pollMs = pollSec * 1000;
     const maxMs = num(flag('max-min') ?? cfg.home?.waitMaxMin, 480) * 60 * 1000;
+    const gapMs = flag('gap-sec') !== undefined ? num(flag('gap-sec'), NEW_GAP_MS / 1000) * 1000 : NEW_GAP_MS;
     const started = now();
     const finish = (obj) => { clearAlive(ctx); log(`home wait: exit ${obj.reason}`); out(JSON.stringify(obj)); return 0; };
     const onSignal = () => { clearAlive(ctx); process.exit(0); };
     process.once('SIGTERM', onSignal); process.once('SIGINT', onSignal);
     try {
-      for (;;) {
-        writeAlive(ctx, sid, now());
+      for (let first = true; ; first = false) {
         try {
+          // the home first (a waiter of a session that is not the home never touches the real heartbeat), then another live waiter
           const home = readHome(ctx);
           if (!home || home.cliSessionId !== sid) return finish({ reason: 'moved', home: home ? home.cliSessionId : null });
+          if (first) { const a = readAlive(ctx); if (a && a.pid !== process.pid && homeRunning(ctx, home, now())) return finish({ reason: 'already-running', pid: a.pid }); }
+        } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
+        writeAlive(ctx, sid, now(), pollSec);
+        try {
           const acked = new Set(readAck(ctx).keys);
           const fresh = items(ctx, cfg, now()).filter((i) => !acked.has(i.key));
-          if (fresh.length) return finish({ reason: 'new', fp: fingerprint(fresh), items: fresh });
+          if (!fresh.length) clearLastNew(ctx);
+          else {
+            // one `new` exit per item set: the same set again (the home skipped or failed `ack`) does not wake it, and any set waits out the gap
+            const fp = fingerprint(fresh);
+            const last = readLastNew(ctx);
+            const age = last ? now() - last.at : Infinity;
+            if (!last || (last.fp !== fp && (age < 0 || age >= gapMs))) {
+              writeLastNew(ctx, fp, now());
+              claimRelay(ctx, fp);   // the home is handling this set: no other session relays it
+              return finish({ reason: 'new', fp, items: fresh });
+            }
+          }
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
         if (now() - started >= maxMs) return finish({ reason: 'timeout' });
         await sleep(Math.min(pollMs, Math.max(1, maxMs - (now() - started))));

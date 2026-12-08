@@ -70,7 +70,7 @@ export function artifactShareSettings(cfg = {}) {
  * back `accounts connector-stale` looks for sessions. reconnectAfterSwitch (0.5.24): false stops the post-switch connector check the hook asks sessions for.
  */
 // autoRestore (0.6.0, default false): only the boolean true turns it on.
-export const CONNECTOR_PARITY_DEFAULTS =Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true, autoRestore: false });
+export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true, autoRestore: false });
 
 /** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
 export function localEntryProblem(name, url) {
@@ -125,7 +125,7 @@ export function crossOrgSettings(cfg = {}) {
 
 /**
  * The home chat (0.6.0, lib/home/*): `routing` (default true; false = legacy, every session is told what is waiting as before), `pollSec` (default 60,
- * 1-3600: how often `home wait` looks) and `waitMaxMin` (default 480, 1-1440: how long one `home wait` runs). A bad value falls back to the default.
+ * 1-600: how often `home wait` looks; the waiter counts as running for 3 polls, at least 3 minutes) and `waitMaxMin` (default 480, 1-1440: how long one `home wait` runs). A bad value falls back to the default.
  */
 export const HOME_DEFAULTS = Object.freeze({ routing: true, pollSec: 60, waitMaxMin: 480 });
 export function homeSettings(cfg = {}) {
@@ -133,7 +133,7 @@ export function homeSettings(cfg = {}) {
   const int = (v, lo, hi, d) => { const n = typeof v === 'number' ? v : NaN; return Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
   return {
     routing: raw.routing === undefined ? HOME_DEFAULTS.routing : raw.routing !== false,
-    pollSec: int(raw.pollSec, 1, 3600, HOME_DEFAULTS.pollSec),
+    pollSec: int(raw.pollSec, 1, 600, HOME_DEFAULTS.pollSec),
     waitMaxMin: int(raw.waitMaxMin, 1, 1440, HOME_DEFAULTS.waitMaxMin),
   };
 }

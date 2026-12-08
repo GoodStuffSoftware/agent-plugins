@@ -61,7 +61,7 @@ import { askDue, askPairHash, askDayStamp, restartPending, collectItems } from '
 import { routeFor, homeRunning } from './home/route.mjs';
 import { readAck } from './home/state.mjs';
 import { homeCommand } from './home/cmd.mjs';
-import { homeHookText, readHookInput } from './home/hook.mjs';
+import { readHookInput } from './home/hook.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -530,25 +530,8 @@ function claimRestartNotice(ctx, state, group) {
  * `enabled` and rclone checks, and must stay fast: no PowerShell, no store walk
  * beyond one directory listing. It writes at most ONE JSON object to stdout.
  */
-/**
- * The session id of a hook payload on stdin (0.6.0: the SessionStart step needs it to know whether this is the session-sync chat). Read as a stream
- * with a timer so an empty, missing or never-closed stdin gives '' instead of a throw or a hang. Never throws.
- */
-async function hookSessionId() {
-  try {
-    if (process.stdin.isTTY) return '';
-    const text = await new Promise((resolve) => {
-      const chunks = [];
-      const done = () => resolve(Buffer.concat(chunks).toString('utf8'));
-      const timer = setTimeout(done, 2000);
-      process.stdin.on('data', (c) => chunks.push(c));
-      process.stdin.on('end', () => { clearTimeout(timer); done(); });
-      process.stdin.on('error', () => { clearTimeout(timer); done(); });
-    });
-    const j = JSON.parse(text || '{}');
-    return j && typeof j.session_id === 'string' ? j.session_id : '';
-  } catch { return ''; }
-}
+/** The session id of a hook payload on stdin (0.6.0: the SessionStart step needs it to know whether this is the session-sync chat); '' when unknown. Never throws. */
+async function hookSessionId() { const j = await readHookInput(); return typeof j.session_id === 'string' ? j.session_id : ''; }
 
 /** 0.6.0: the opening lines of the session-sync chat: what is open, and how to start the waiter that wakes it. null when there is nothing to say. */
 function homeBanner(ctx, route, sid) {
@@ -593,6 +576,50 @@ async function accountsHookStep() {
   }
 }
 
+/**
+ * The link question, taken: the day's claim, the ask counters and the text (null when it is not due or another session took it). Shared by the home's
+ * SessionStart (accountsHookStepInner) and `home check` (homeTakeLinkAsk), so a running home asks it too.
+ */
+function takeLinkAskText(ctx, state, accts, pend) {
+  const now = ctx.now();
+  if (!askDue(state, pend, now) || !claimAsk(ctx, pend)) return null;
+  state.pairs ||= {};
+  for (const k of pend) { const p = (state.pairs[k] ||= {}); p.askedAt = new Date(now).toISOString(); p.askCount = (p.askCount ?? 0) + 1; }
+  saveState(ctx, state);
+  log(`accounts: asked about ${pend.length} pending pair(s)`);
+  return askText(accts.length, accts.map((a) => a.slice(0, 8)));
+}
+
+/** The restart notice, taken: one claim per new account, the Restart Claude toast, the text (null when nothing is pending). Shared like takeLinkAskText. */
+function takeRestartText(ctx, state, group) {
+  const told = claimRestartNotice(ctx, state, group);
+  if (!told.length) return null;
+  accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');
+  log(`accounts: restart notice for ${told.length} new account(s)`);
+  return `session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`;
+}
+
+/** `home check` take path for the link question (only when the session-sync chat runs it): null unless a question is due and unclaimed. */
+function homeTakeLinkAsk(ctx) {
+  if (CFG.accountLink === 'off' || CFG.accountLink === 'auto' || !ctx.store) return null;
+  const accts = accountsOf(listFolders(ctx.store));
+  if (accts.length < 2) return null;
+  const state = loadState(ctx);
+  const pend = pendingPairs(state, accts);
+  return pend.length ? takeLinkAskText(ctx, state, accts, pend) : null;
+}
+
+/** `home check` take path for the restart notice. */
+function homeTakeRestart(ctx) {
+  if (CFG.accountLink === 'off' || !ctx.store) return null;
+  const folders = listFolders(ctx.store);
+  if (accountsOf(folders).length < 2) return null;
+  const state = loadState(ctx);
+  if (!state.linked || !lockfilePresent(ctx)) return null;
+  const group = groupOf(state, folders);
+  return group.length < 2 ? null : takeRestartText(ctx, state, group);
+}
+
 async function accountsHookStepInner(parts, say = true) {
   if (CFG.accountLink === 'off') return;
   const ctx = makeCtx();
@@ -610,16 +637,8 @@ async function accountsHookStepInner(parts, say = true) {
       saveState(ctx, state);
       log(`accounts: accountLink=auto, ${pend.length} pair(s) answered yes`);
     } else if (say) {   // 0.6.0: the link question is the session-sync chat's to ask; another session leaves it (no claim, no count)
-      const now = ctx.now();
-      const due = askDue(state, pend, now);
-      if (due && claimAsk(ctx, pend)) {
-        state.pairs ||= {};
-        for (const k of pend) { const p = (state.pairs[k] ||= {}); p.askedAt = new Date(now).toISOString(); p.askCount = (p.askCount ?? 0) + 1; }
-        saveState(ctx, state);
-        parts.push(askText(accts.length, accts.map((a) => a.slice(0, 8))));
-        log(`accounts: asked about ${pend.length} pending pair(s)`);
-        return;
-      }
+      const t = takeLinkAskText(ctx, state, accts, pend);
+      if (t) { parts.push(t); return; }
     }
   }
   const group = groupOf(state, folders);
@@ -640,11 +659,9 @@ async function accountsHookStepInner(parts, say = true) {
   }
   if (state.linked && lockfilePresent(ctx)) {
     armWaiter(ctx, 'watch');
-    const told = say ? claimRestartNotice(ctx, state, group) : [];   // 0.6.0: not claimed by another session: the notice stays for the session-sync chat (and its toast with it)
-    if (told.length) {
-      parts.push(`session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`);
-      accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');
-      log(`accounts: restart notice for ${told.length} new account(s)`);
+    if (say) {   // 0.6.0: not claimed by another session: the notice stays for the session-sync chat (and its toast with it)
+      const t = takeRestartText(ctx, state, group);
+      if (t) parts.push(t);
     }
   }
   if (!state.linked) {
@@ -1564,7 +1581,7 @@ if (cmd === 'config') {
     process.exit(0);
   }
   if (key === 'home.pollSec' || key === 'home.waitMaxMin') {
-    const max = key === 'home.pollSec' ? 3600 : 1440;
+    const max = key === 'home.pollSec' ? 600 : 1440;
     const n = Number(value);
     if (!Number.isInteger(n) || n < 1 || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from 1 to ${max}.`); process.exit(2); }
     saveConfig({ home: { [key.slice(5)]: n } });
@@ -1745,26 +1762,14 @@ if (cmd === 'rc-turn-end') {
   process.exit(0);
 }
 
-// The UserPromptSubmit hook of the home chat (0.6.0, home/hook.mjs): a session other than the session-sync chat is told, once per item set, to wake the
-// chat silently or to offer one. Needs neither rclone nor `enabled`; never throws, never blocks the prompt; prints at most one JSON object.
-if (cmd === 'home-hook') {
-  try {
-    const text = homeHookText(makeCtx(), await readHookInput(), { cfg: loadConfig() });
-    if (text) {
-      log('home-hook: instruction given');
-      writeStdout(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } })}
-`);
-    }
-  } catch (e) { try { log(`home-hook failed: ${e?.message || e}`); } catch { /* ignore */ } }
-  process.exit(0);
-}
+// The UserPromptSubmit relay of the home chat (0.6.0) is lib/home-hook.mjs, its own small entry point (not this file: it runs on every prompt of every session).
 
 // `home <set|show|clear|check|ack|report|wait>` (0.6.0): the one session-sync chat of this machine. Needs neither rclone nor `enabled`;
 // `wait` runs for minutes, the rest returns at once. Usage: see HOME_USAGE in home/cmd.mjs (printed on an unknown subcommand).
 if (cmd === 'home') {
   let code = 0;
   try {
-    code = await homeCommand(process.argv[3] || 'show', process.argv.slice(4), { ctx: makeCtx(), cfg: loadConfig(), log });
+    code = await homeCommand(process.argv[3] || 'show', process.argv.slice(4), { ctx: makeCtx(), cfg: loadConfig(), log, deps: { takeLinkAsk: homeTakeLinkAsk, takeRestart: homeTakeRestart } });
   } catch (e) {
     log(`home ${process.argv[3]} failed: ${e?.stack || e}`);
     console.error(`home ${process.argv[3]} failed: ${e?.message || e}`);

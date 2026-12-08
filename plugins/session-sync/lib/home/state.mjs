@@ -2,16 +2,17 @@
  * home/state.mjs - the small per-machine files of the home chat (0.6.0). All live under ACC (`~/.claude/session-sync/accounts`), never synced.
  *
  *   home.json            {v:1, cliSessionId, localId|null, title|null, setAt}   the one session-sync chat of this machine
- *   home-alive.json      {cliSessionId, pid, at}                               heartbeat of `home wait`
+ *   home-alive.json      {cliSessionId, pid, at, pollSec}                      heartbeat of `home wait` (written atomically: temp file + rename)
+ *   home-wait.json       {fp, at}                                              the item set the last `home wait` exited `new` for
  *   home-ack.json        {keys:[...], at}                                      item keys the home has handled
  *   session-reports/<cliSessionId>.json  {at, title, needsAuth[], failed[], missing[]}   from `home report`
  *
  * Node built-ins and state.mjs only. Every reader swallows its errors (missing or unreadable means "not set").
  */
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
-import { accPath, readJson, writeJsonAtomic } from '../accounts/state.mjs';
+import { accPath, readJson, writeJsonAtomic, renameRetry } from '../accounts/state.mjs';
 
 export const SID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const homeFile = (ctx) => accPath(ctx, 'home.json');
@@ -37,11 +38,45 @@ export function writeHome(ctx, h) { writeJsonAtomic(homeFile(ctx), { v: 1, cliSe
 export function clearHome(ctx) { try { unlinkSync(homeFile(ctx)); return true; } catch { return false; } }
 
 export function readAlive(ctx) { return readJson(aliveFile(ctx), null); }
-export function writeAlive(ctx, cliSessionId, now = ctx.now()) {
-  try { mkdirSync(ctx.acc, { recursive: true }); writeFileSync(aliveFile(ctx), JSON.stringify({ cliSessionId, pid: process.pid, at: now })); } catch { /* the next beat retries */ }
+export function writeAlive(ctx, cliSessionId, now = ctx.now(), pollSec = 0) {
+  const file = aliveFile(ctx);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(ctx.acc, { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ cliSessionId, pid: process.pid, at: now, pollSec }));
+    renameRetry(tmp, file);
+  } catch { try { unlinkSync(tmp); } catch { /* none */ } /* the next beat retries */ }
 }
 export function clearAlive(ctx, pid = process.pid) {
   try { if (readAlive(ctx)?.pid === pid) unlinkSync(aliveFile(ctx)); } catch { /* gone */ }
+}
+
+export const waitFile = (ctx) => accPath(ctx, 'home-wait.json');
+/** The item set (fingerprint) and time of the last `home wait` exit with reason `new`: {fp, at} or null. */
+export function readLastNew(ctx) { const a = readJson(waitFile(ctx), null); return a && typeof a.fp === 'string' && Number.isFinite(a.at) ? { fp: a.fp, at: a.at } : null; }
+export function writeLastNew(ctx, fp, now = ctx.now()) { try { writeJsonAtomic(waitFile(ctx), { fp, at: now }); } catch { /* the guard is best effort */ } }
+export function clearLastNew(ctx) { try { unlinkSync(waitFile(ctx)); } catch { /* none */ } }
+
+/** The relay claim of one item set (`home-relay-<fp>`, an exclusive create): true for the one caller that made it. hook.mjs relays only when it wins; the home takes it itself when it handles the set. */
+export function claimRelay(ctx, fp) {
+  try { mkdirSync(ctx.acc, { recursive: true }); closeSync(openSync(join(ctx.acc, `home-relay-${fp}`), 'wx')); return true; } catch { return false; }
+}
+
+const CLAIM_KEEP_MS = 7 * 24 * 3600 * 1000;
+const REPORT_KEEP_MS = 7 * 24 * 3600 * 1000;
+/** Drop relay and offer claims and session reports older than 7 days (by mtime; `home-offer-last` is the 24 h rate stamp and stays). Never throws. */
+export function pruneHomeFiles(ctx, now = ctx.now()) {
+  const old = (p, keep) => { try { return now - statSync(p).mtimeMs > keep; } catch { return false; } };
+  try {
+    for (const n of readdirSync(ctx.acc)) {
+      if ((n.startsWith('home-relay-') || (n.startsWith('home-offer-') && n !== 'home-offer-last')) && old(join(ctx.acc, n), CLAIM_KEEP_MS)) { try { unlinkSync(join(ctx.acc, n)); } catch { /* gone */ } }
+    }
+  } catch { /* no dir */ }
+  try {
+    for (const n of readdirSync(reportsDir(ctx))) {
+      if (/\.json$/i.test(n) && old(join(reportsDir(ctx), n), REPORT_KEEP_MS)) { try { unlinkSync(join(reportsDir(ctx), n)); } catch { /* gone */ } }
+    }
+  } catch { /* no dir */ }
 }
 
 export function readAck(ctx) {
