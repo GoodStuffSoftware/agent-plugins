@@ -17,6 +17,7 @@
  * below run identically on any platform.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerWindowsSender, REGISTER_TIMEOUT_MS } from '../lib/notify.mjs';

@@ -2,6 +2,7 @@
  * The home-only push filter (plan 5.11) and the scan hook it rides on. Pure fs, no rclone.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { linkSync, writeFileSync, unlinkSync } from 'node:fs';

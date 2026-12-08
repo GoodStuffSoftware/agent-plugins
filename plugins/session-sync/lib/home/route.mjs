@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { listFolders } from '../accounts/folders.mjs';
 import { recordForCliSession } from '../accounts/rcrestore.mjs';
 import { pidAlive } from '../lock.mjs';
-import { readHome, readAlive } from './state.mjs';
+import { modeFor, readAlive } from './state.mjs';
 
 export const ALIVE_MS = 3 * 60 * 1000;
 
@@ -66,9 +66,8 @@ export function homeRunning(ctx, home, now = ctx.now()) {
 
 export function routeFor(ctx, sid, o = {}) {
   const now = o.now ?? ctx.now();
-  if (o.cfg?.home?.routing === false) return { mode: 'legacy', home: null, running: false, live: false };
-  const home = readHome(ctx);
-  const mode = home && sid && sid === home.cliSessionId ? 'home' : 'other';
+  const { mode, home } = modeFor(ctx, sid, o.cfg);
+  if (mode === 'legacy') return { mode, home: null, running: false, live: false };
   if (!o.detail) return { mode, home, running: undefined, live: undefined };
   return { mode, home, live: homeLive(ctx, home, { fresh: !!o.fresh }), running: homeRunning(ctx, home, now) };
 }

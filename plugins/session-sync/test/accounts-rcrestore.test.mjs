@@ -2,6 +2,7 @@
  * Remote Control restore (0.5.4): relink, the free-restore marker, eligibility, backups, idempotence, the in-place write, the app-log reader,
  * the settings. Synthetic stores and transcripts only; nothing here touches the live store or a live transcript.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSync, appendFileSync } from 'node:fs';

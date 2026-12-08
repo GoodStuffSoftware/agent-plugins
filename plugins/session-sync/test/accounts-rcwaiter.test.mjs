@@ -3,6 +3,7 @@
  * progress UI, works with a single unlinked account, waits while the app runs, keeps the marker young while Claude stays closed, and reads
  * the app's own launch lines afterwards. In-process, real fs, injected timing and app state (as accounts-waiter.test.mjs).
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, unlinkSync, mkdirSync } from 'node:fs';

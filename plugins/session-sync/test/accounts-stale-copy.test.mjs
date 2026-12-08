@@ -4,6 +4,7 @@
  * `accounts rectify --dry-run` predicts what the live pass does. Temp-dir fixtures only (the app is simulated).
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';

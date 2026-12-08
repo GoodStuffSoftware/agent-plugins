@@ -3,6 +3,7 @@
  * owed work, unlink. Synthetic store, simulated app; no live files.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {

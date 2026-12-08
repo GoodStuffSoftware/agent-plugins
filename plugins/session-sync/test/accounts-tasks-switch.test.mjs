@@ -4,6 +4,7 @@
  *   gap 2: tasks skipped at the usage limit (`recordedSkips`): one make-up by the app's own catch-up, or reported as lost
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, statSync, rmSync, mkdirSync, readdirSync } from 'node:fs';

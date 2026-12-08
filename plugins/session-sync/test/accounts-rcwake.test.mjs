@@ -3,6 +3,7 @@
  * unattended sessions never use the claim; nothing happens off Windows or when the setting is off; the command itself prints nothing
  * for every prompt that is not the one. Synthetic stores only.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, mkdirSync } from 'node:fs';

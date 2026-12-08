@@ -3,6 +3,7 @@
  * install, removal and opt-out. The scheduler is always a mock or the SESSION_SYNC_TEST_SCHTASKS log: no test registers a real task.
  * Synthetic stores, temp dirs and a temp home only; nothing here touches the live store or ~/.claude/session-sync.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, symlinkSync, copyFileSync } from 'node:fs';

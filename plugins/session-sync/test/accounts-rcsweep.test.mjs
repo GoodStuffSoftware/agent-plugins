@@ -4,6 +4,7 @@
  * Synthetic stores, transcripts and process lists in temp folders only: `liveCliIds`, `listProcs`, `stopPids`, `launch` and `sleep` are
  * injected, so nothing here starts PowerShell, launches a helper or stops a process, and nothing touches the live store.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync } from 'node:fs';

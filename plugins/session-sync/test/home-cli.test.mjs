@@ -2,6 +2,7 @@
  * 0.6.0 home chat, leg A: `session-sync home set|show|clear|ack|report|check|wait` through the real cli.mjs as a child process.
  * Fixtures only: cworld is a sandbox home with a synthetic store; nothing of the live store or ~/.claude/session-sync is read.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -18,7 +19,7 @@ const SID3 = uuid('e', 3);           // a session the store has no record of
 const NO_ENV = { CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', CLAUDE_PLUGIN_OPTION_ACCOUNTLINK: 'off' };
 
 /** One account, no link question, so the only items are the ones a test makes. */
-const world = (config = {}) => cworld({ accounts: 1, config: { accountLink: 'off', ...config } });
+const world = (config = {}) => cworld({ accounts: 1, config: { accountLink: 'off', home: { routing: true }, ...config } });
 const run = (w, args, env = {}) => w.run(['home', ...args], { ...NO_ENV, ...env });
 const runJson = (w, args, env) => { const r = run(w, [...args, '--json'], env); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
 const aliveFile = (w) => join(w.acc, 'home-alive.json');

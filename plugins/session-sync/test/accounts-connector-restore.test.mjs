@@ -3,6 +3,7 @@
  * answers (`accounts connector-approve`) and their place in `--restore-plan --json`. Fixture roots only; the live store and ~/.claude are never touched.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, rmSync, mkdirSync, readdirSync, existsSync, statSync } from 'node:fs';

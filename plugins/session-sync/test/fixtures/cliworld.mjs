@@ -34,7 +34,7 @@ export function cworld({ config = {}, accounts = 2, records = 2 } = {}) {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(home, '.claude', 'CLAUDE.md'), 'rules');
   writeFileSync(join(stateDir, 'sender-registered.txt'), new Date().toISOString());
-  writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ notifications: false, ...config }, null, 2));
+  writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ notifications: false, home: { routing: false }, ...config }, null, 2));   // 0.6.0: the older tests assert the legacy text; a home-chat test passes its own `home`
   // The desktop app's userData dir per platform, as lib/paths.mjs desktopDataRoots resolves it.
   const userData = process.platform === 'win32' ? join(home, 'AppData', 'Roaming', 'Claude')
     : process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'Claude')

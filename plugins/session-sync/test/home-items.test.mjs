@@ -2,6 +2,7 @@
  * 0.6.0 home chat, leg A: home/items.mjs. For each kind: the peek lists what the take emits (same world), and the peek writes nothing
  * (tree hash of the whole root unchanged). Fixtures only: a synthetic root in a temp dir, never the live store or ~/.claude/session-sync.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';

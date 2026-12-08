@@ -15,8 +15,10 @@
  * is ever dropped from the `npm test` command or stops covering a variable.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { claudeHome, sessionStores, desktopDataRoots } from '../lib/paths.mjs';
@@ -78,4 +80,17 @@ test('the real claude-code-sessions / local-agent-mode-sessions are specifically
     const real = resolve(join(realAppData, 'Claude', name)).toLowerCase();
     assert.ok(!resolved.includes(real), `the test run resolved the REAL ${name} at ${real}`);
   }
+});
+
+// 0.6.0: a worker once wiped the live config by running one test file with plain `node --test <file>` (no --import). Every test file
+// therefore imports the sandbox itself, as its FIRST import (ES imports run in order, so nothing else loads before the redirect).
+test('every test file imports ./sandbox-env.mjs first, so a run without --import cannot touch the real ~/.claude/session-sync', () => {
+  const dir = new URL('.', import.meta.url);
+  const bad = [];
+  for (const name of readdirSync(dir).filter((n) => n.endsWith('.test.mjs'))) {
+    const src = readFileSync(new URL(name, dir), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const first = /^\s*import\s[^;]*?['"]([^'"]+)['"]/m.exec(src);
+    if (!first || first[1] !== './sandbox-env.mjs') bad.push(name);
+  }
+  assert.deepEqual(bad, [], `these test files must start with: import './sandbox-env.mjs';  ${bad.join(', ')}`);
 });

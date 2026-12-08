@@ -3,6 +3,7 @@
  * the instruction text, the combined text with the restore wake, the config switch and the level-0 cost. Fixture roots only.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, rmSync, existsSync, readdirSync, mkdirSync } from 'node:fs';

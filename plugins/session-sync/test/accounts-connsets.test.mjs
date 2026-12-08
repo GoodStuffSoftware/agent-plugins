@@ -4,6 +4,7 @@
  * Fixture stores and fixture log directories only: the live store and the app's real log are never read.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, appendFileSync, renameSync, readFileSync, existsSync, rmSync } from 'node:fs';

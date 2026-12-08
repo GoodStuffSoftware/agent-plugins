@@ -23,6 +23,16 @@ export function readHome(ctx) {
   const h = readJson(homeFile(ctx), null);
   return h && h.v === 1 && SID_RE.test(h.cliSessionId ?? '') ? h : null;
 }
+/**
+ * The role of a session, from config and home.json alone (one small read; no store, no process check): 'legacy' (home.routing false),
+ * 'home' (sid is the stored home's CLI id) or 'other'. route.mjs routeFor adds the live and running facts on top; the hooks that run on
+ * every prompt (artifact-hook.mjs) use this one so they load nothing heavy. `ctx` needs only { acc }.
+ */
+export function modeFor(ctx, sid, cfg = {}) {
+  if (cfg?.home?.routing === false) return { mode: 'legacy', home: null };
+  const home = readHome(ctx);
+  return { mode: home && sid && sid === home.cliSessionId ? 'home' : 'other', home };
+}
 export function writeHome(ctx, h) { writeJsonAtomic(homeFile(ctx), { v: 1, cliSessionId: h.cliSessionId, localId: h.localId ?? null, title: h.title ?? null, setAt: h.setAt ?? ctx.now() }); }
 export function clearHome(ctx) { try { unlinkSync(homeFile(ctx)); return true; } catch { return false; } }
 

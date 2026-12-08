@@ -8,6 +8,7 @@
  *   T24  the remote duplicate check reports an id held under two folders and deletes nothing
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, writeFileSync, utimesSync } from 'node:fs';

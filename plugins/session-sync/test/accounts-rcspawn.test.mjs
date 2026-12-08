@@ -4,6 +4,7 @@
  * link shows it) with the app stopped, after a byte-exact backup. Synthetic stores and transcripts in temp folders only; the app state is
  * the lock marker file or an injected `stopped`, so nothing here starts a process or touches the live store.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSync, unlinkSync } from 'node:fs';

@@ -54,10 +54,12 @@ import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntries
 import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
 import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
-import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
+import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider, pluginCli } from './accounts/connrestore.mjs';
 import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
-import { askDue, askPairHash, askDayStamp, restartPending } from './home/items.mjs';
+import { askDue, askPairHash, askDayStamp, restartPending, collectItems } from './home/items.mjs';
+import { routeFor, homeRunning } from './home/route.mjs';
+import { readAck } from './home/state.mjs';
 import { homeCommand } from './home/cmd.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
@@ -527,18 +529,62 @@ function claimRestartNotice(ctx, state, group) {
  * `enabled` and rclone checks, and must stay fast: no PowerShell, no store walk
  * beyond one directory listing. It writes at most ONE JSON object to stdout.
  */
+/**
+ * The session id of a hook payload on stdin (0.6.0: the SessionStart step needs it to know whether this is the session-sync chat). Read as a stream
+ * with a timer so an empty, missing or never-closed stdin gives '' instead of a throw or a hang. Never throws.
+ */
+async function hookSessionId() {
+  try {
+    if (process.stdin.isTTY) return '';
+    const text = await new Promise((resolve) => {
+      const chunks = [];
+      const done = () => resolve(Buffer.concat(chunks).toString('utf8'));
+      const timer = setTimeout(done, 2000);
+      process.stdin.on('data', (c) => chunks.push(c));
+      process.stdin.on('end', () => { clearTimeout(timer); done(); });
+      process.stdin.on('error', () => { clearTimeout(timer); done(); });
+    });
+    const j = JSON.parse(text || '{}');
+    return j && typeof j.session_id === 'string' ? j.session_id : '';
+  } catch { return ''; }
+}
+
+/** 0.6.0: the opening lines of the session-sync chat: what is open, and how to start the waiter that wakes it. null when there is nothing to say. */
+function homeBanner(ctx, route, sid) {
+  let its = [];
+  try {
+    const active = (() => { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } })();
+    const acked = new Set(readAck(ctx).keys);
+    its = collectItems(ctx, { cfg: CFG, active }).filter((i) => !acked.has(i.key));
+  } catch { /* items unknown: say what is certain */ }
+  const running = homeRunning(ctx, route.home);
+  if (!its.length && running) return null;
+  const kinds = [...new Set(its.map((i) => i.kind))].join(', ');
+  return [
+    `You are this machine's session-sync chat.${its.length ? ` Open items: ${its.length} (${kinds}). Run the session-sync \`home\` skill to handle them.` : ' Nothing is open now.'}`,
+    running ? 'The waiter is running.' : `The waiter is not running. Start it now with Bash run_in_background: \`node "${pluginCli()}" home wait --session ${sid}\`. When it exits, run the session-sync \`home\` skill.`,
+  ].join(' ');
+}
+
 async function accountsHookStep() {
   const parts = [];
   try {
+    // 0.6.0: which role does this session play (home.routing false: legacy, today's text everywhere). A session whose id is unknown counts as `other`.
+    const sid = await hookSessionId();
+    let route = { mode: 'legacy', home: null };
+    try { route = routeFor(makeCtx(), sid, { cfg: CFG }); } catch { /* unknown: the old behaviour */ }
+    const say = route.mode !== 'other';   // `other` keeps every side effect but takes no claim and says nothing
+    if (route.mode === 'home') { try { const ctx = makeCtx(); const b = homeBanner(ctx, route, sid); if (b) parts.push(b); } catch { /* never block a session */ } }
     // a go-live result no session has been told about yet (once), or a mid-run notice
-    try { const ctx = makeCtx(); if (ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
+    try { const ctx = makeCtx(); if (say && ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
     // 0.5.14: after an account switch, scheduled tasks whose connector is not connected on the new account (once per switch and task)
-    try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = takeConnectorReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
-    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch)
-    try { if (CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = say ? takeConnectorReport(ctx) : null; if (t) parts.push(t); } } catch { /* never block a session */ }
+    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch).
+    // 0.6.0: only in legacy mode; the line is gone otherwise (it is inferred from stored ids and often wrong; `accounts connector-stale` stays as a pull command)
+    try { if (route.mode === 'legacy' && CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     // 0.5.22 leg B: once per machine and entry, what a plugin-added local connector needs (sign-in, permissions); a claim file, no spawn
-    try { if (CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
-    await accountsHookStepInner(parts);
+    try { if (say && CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    await accountsHookStepInner(parts, say);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
   } finally {
@@ -546,7 +592,7 @@ async function accountsHookStep() {
   }
 }
 
-async function accountsHookStepInner(parts) {
+async function accountsHookStepInner(parts, say = true) {
   if (CFG.accountLink === 'off') return;
   const ctx = makeCtx();
   if (!ctx.store) return;
@@ -562,7 +608,7 @@ async function accountsHookStepInner(parts) {
       answerPairs(state, pend, 'yes', 'auto', ctx.now());
       saveState(ctx, state);
       log(`accounts: accountLink=auto, ${pend.length} pair(s) answered yes`);
-    } else {
+    } else if (say) {   // 0.6.0: the link question is the session-sync chat's to ask; another session leaves it (no claim, no count)
       const now = ctx.now();
       const due = askDue(state, pend, now);
       if (due && claimAsk(ctx, pend)) {
@@ -593,7 +639,7 @@ async function accountsHookStepInner(parts) {
   }
   if (state.linked && lockfilePresent(ctx)) {
     armWaiter(ctx, 'watch');
-    const told = claimRestartNotice(ctx, state, group);
+    const told = say ? claimRestartNotice(ctx, state, group) : [];   // 0.6.0: not claimed by another session: the notice stays for the session-sync chat (and its toast with it)
     if (told.length) {
       parts.push(`session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`);
       accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');

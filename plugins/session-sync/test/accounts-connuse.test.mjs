@@ -3,6 +3,7 @@
  * sanitising and the plugin form. Fixtures in temp roots; structure only.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, mkdirSync, readdirSync, utimesSync } from 'node:fs';

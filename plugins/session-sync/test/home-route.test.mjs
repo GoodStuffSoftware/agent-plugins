@@ -1,6 +1,7 @@
 /**
  * 0.6.0 home chat, leg A: home/route.mjs. Fixtures only: a synthetic store in a temp dir, never the live store or ~/.claude/session-sync.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
