@@ -23,7 +23,7 @@ import { mkdirSync, closeSync, openSync, statSync, utimesSync, unlinkSync, readd
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { accPath } from './state.mjs';
-import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, connectorIndex, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
+import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, connectorIndex, entriesOf, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { usedToolIds, usedNames } from './connuse.mjs';
 import { switchHistory } from './rclinks.mjs';
 import { dueKey, writeRestoreQuiet, newestSwitchMs, writeReconnectMarker, readReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
@@ -319,7 +319,8 @@ export async function reconnectCheck(o = {}) {
     const exp = active ? expectedFor(ctx, active, o.sets) : { names: [], partial: false };
     if (exp.names.length) {
       // 0.5.30: only the connectors this session's own transcript calls are named; none: nothing is said
-      const used = await usedExpected(ctx, exp, await transcriptOf(ctx, active, sid, o), now);
+      let prec = null; try { prec = (await import('./rcrestore.mjs')).recordForCliSession(ctx, active, sid)?.rec ?? null; } catch { /* no snapshot: the sets' ids only */ }
+      const used = await usedExpected(ctx, exp, await transcriptOf(ctx, active, sid, o), prec);
       if (!used.length) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'none-used' }; }
       writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, false);
       return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: used, partial: exp.partial }) };
@@ -350,7 +351,7 @@ export async function reconnectCheck(o = {}) {
   const nolist = exp.names.length === 0;
   if (!nolist) {
     // 0.5.30: only the connectors this session's own transcript calls count; a session that uses none of the missing ones is told nothing (re-checked every 5 minutes for the first hour)
-    const used = await usedExpected(ctx, exp, o.transcript ?? await transcriptOf(ctx, active, sid, { ...o, found }), now);
+    const used = await usedExpected(ctx, exp, o.transcript ?? await transcriptOf(ctx, active, sid, { ...o, found }), found.rec);
     if (!used.length) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now); return { act: false, reason: 'none-used' }; }
     exp.names = used;
   }
@@ -387,12 +388,15 @@ async function transcriptOf(ctx, active, sid, o = {}) {
 }
 
 /** 0.5.30: of the expected connectors, the names this session's own tool calls use (any id the connector has had, or its claude_ai_ name). [] when unknown. */
-async function usedExpected(ctx, exp, transcript) {
+async function usedExpected(ctx, exp, transcript, rec) {
   try {
     const ids = usedToolIds(transcript, { cacheDir: accPath(ctx, 'connector-use') });
     if (!ids) return [];
     const idx = connectorIndex(exp.sets);
-    return usedNames(ids, exp.conns.map((c) => ({ name: c.name, ids: [...(idx.get(connectorKey(c))?.ids ?? []), c.uuid].filter(Boolean) })));
+    // the session's own snapshot (its record's remoteMcpServersConfig) knows the ids it was started with, as staleSessions uses them
+    const snap = new Map();
+    for (const e of entriesOf(rec) ?? []) if (e.uuid) { const k = connectorKey(e); snap.set(k, [...(snap.get(k) ?? []), e.uuid]); }
+    return usedNames(ids, exp.conns.map((c) => ({ name: c.name, ids: [...(idx.get(connectorKey(c))?.ids ?? []), ...(snap.get(connectorKey(c)) ?? []), c.uuid].filter(Boolean) })));
   } catch { return []; }
 }
 
@@ -410,7 +414,7 @@ export function reconnectInstruction({ expected = [], local = [], partial = fals
     `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
     '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user.' + locRule + ' Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
     expected.length ? `3. Compare with the connectors this session itself uses that this account should have${partial ? ' (a partial list so far: the app has not finished loading this account\'s connectors, so more may be expected later)' : ''}: ${names}. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known yet, so skip the comparison; you will be asked once more when it is.)',
-    'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or one of the connectors listed in step 3 missing from this session ("one click on this session in the sidebar, or a new session"); never name a connector that is not in that list; otherwise say nothing about the check. Then carry on with the user\'s request.',
+    `Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or one of the connectors listed in step 3 missing from this session ("one click on this session in the sidebar, or a new session"); ${expected.length ? 'name a needs_auth row only when it is in that list' : 'with no list, name a needs_auth row only when this session itself has used that connector (tools named mcp__<name>__* here, or a call to it earlier in this conversation)'}; never name a connector this session does not use; otherwise say nothing about the check. Then carry on with the user's request.`,
   ].join('\n');
 }
 
@@ -420,7 +424,7 @@ export function reconnectFollowUp({ expected = [], partial = false } = {}) {
   return [
     `session-sync: follow-up to the connector check at the switch (the expected list was not known then). The connectors this session uses that this account should have${partial ? ' (a partial list so far, more may be expected later)' : ''}: ${names}.`,
     'Call session_connectors_status again (load it with ToolSearch if needed), and compare. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, silently. Never call set_session_connector_enabled.',
-    'Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or a connector from that list missing from this session ("one click on this session in the sidebar, or a new session"); never name one that is not in the list; otherwise say nothing. Then carry on with the user\'s request.',
+    'Tell the user at most one line, and only for needs_auth rows whose name is in that list (name them and say "type /mcp to sign in") or a connector from that list missing from this session ("one click on this session in the sidebar, or a new session"); never name one that is not in the list; otherwise say nothing. Then carry on with the user\'s request.',
   ].join('\n');
 }
 

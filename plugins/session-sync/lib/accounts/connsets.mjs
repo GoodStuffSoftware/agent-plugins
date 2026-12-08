@@ -260,7 +260,7 @@ export function writeSets(ctx, sets) {
 /* ------------------------------------------------------------------ the record side */
 
 /** `remoteMcpServersConfig` of a parsed record as [{name, url, uuid}] (display url), or null when the record has none. Reads three keys of each entry and nothing else. */
-function entriesOf(rec) {
+export function entriesOf(rec) {
   const raw = rec?.remoteMcpServersConfig;
   if (!Array.isArray(raw)) return null;
   const out = [];

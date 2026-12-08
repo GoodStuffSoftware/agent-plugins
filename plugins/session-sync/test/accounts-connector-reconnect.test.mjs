@@ -156,6 +156,33 @@ test('the instruction: tools line, reconnect rule, never set_session_connector_e
   assert.match(reconnectInstruction({ expected: [] }), /expected connector list is not known/);
 });
 
+test('0.5.30: the session snapshot of old ids counts: a call under an old uuid the sets never held names the connector; without the snapshot it is silent', async () => {
+  const w = world();
+  const old = uuid('9', 1);
+  writeFileSync(w.transcript, assistantLine([`mcp__${old}__search`]));
+  const noSnap = w.session(1, w.sw - 120 * MIN);
+  assert.equal((await w.check(noSnap)).reason, 'none-used');
+  const w2 = world();
+  writeFileSync(w2.transcript, assistantLine([`mcp__${old}__search`]));
+  const sid = w2.session(1, w2.sw - 120 * MIN, { remoteMcpServersConfig: [{ name: 'Gmail', url: C1.url, uuid: old }] });
+  const d = await w2.check(sid);
+  assert.equal(d.act, true, d.reason);
+  assert.match(d.text, /should have: Gmail\./);
+});
+
+test('0.5.30: the first ask with no list known drops needs_auth rows the session did not use', async () => {
+  const w = world();
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: entry([{ ...C1, uuid: uuid('e', 1) }]), [B]: entry([], { org: OB }) } }));
+  const d = await w.check(w.session(1, w.sw - 120 * MIN));
+  assert.equal(d.act, true, d.reason);
+  assert.match(d.text, /not known yet/);
+  assert.match(d.text, /with no list, name a needs_auth row only when this session itself has used that connector/);
+  assert.match(d.text, /never name a connector this session does not use/);
+  const listed = reconnectInstruction({ expected: ['Gmail'] });
+  assert.match(listed, /name a needs_auth row only when it is in that list/);
+  assert.doesNotMatch(listed, /with no list/);
+});
+
 test('0.5.25: local entries from the local-entry state are re-dialed by ToolSearch by name; other user rows are ignored; no state, no rule', async () => {
   const w = world();
   writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { bus: { url: 'https://bus.example.test/mcp' }, 'grocery-run': { url: 'https://g.example.test/mcp' } } }));
