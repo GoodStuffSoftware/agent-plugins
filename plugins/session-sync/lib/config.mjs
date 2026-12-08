@@ -69,7 +69,8 @@ export function artifactShareSettings(cfg = {}) {
  * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
  * back `accounts connector-stale` looks for sessions. reconnectAfterSwitch (0.5.24): false stops the post-switch connector check the hook asks sessions for.
  */
-export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true });
+// autoRestore (0.6.0, default false): only the boolean true turns it on.
+export const CONNECTOR_PARITY_DEFAULTS =Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true, autoRestore: false });
 
 /** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
 export function localEntryProblem(name, url) {
@@ -90,6 +91,7 @@ export function connectorParitySettings(cfg = {}) {
     enabled: raw.enabled === undefined ? CONNECTOR_PARITY_DEFAULTS.enabled : raw.enabled !== false,
     busUrls: urls.length ? urls : [...CONNECTOR_PARITY_DEFAULTS.busUrls],
     reconnectAfterSwitch: raw.reconnectAfterSwitch === undefined ? CONNECTOR_PARITY_DEFAULTS.reconnectAfterSwitch : raw.reconnectAfterSwitch !== false,
+    autoRestore: raw.autoRestore === undefined ? CONNECTOR_PARITY_DEFAULTS.autoRestore : raw.autoRestore === true,
     staleDays: Number.isInteger(days) && days >= 1 && days <= 90 ? days : CONNECTOR_PARITY_DEFAULTS.staleDays,
     localEntries: (Array.isArray(raw.localEntries) ? raw.localEntries : []).filter((e, i, a) => e && typeof e === 'object' && !localEntryProblem(e.name, e.url) && a.findIndex((x) => x?.name === e.name) === i).map((e) => ({ name: e.name, url: String(e.url) })),
   };
@@ -119,6 +121,21 @@ export function crossOrgSettings(cfg = {}) {
   const raw = cfg?.crossOrg && typeof cfg.crossOrg === 'object' ? cfg.crossOrg : {};
   const p = String(raw.prompt ?? '').trim().toLowerCase();
   return { prompt: CROSS_ORG_PROMPT_MODES.includes(p) ? p : CROSS_ORG_DEFAULTS.prompt };
+}
+
+/**
+ * The home chat (0.6.0, lib/home/*): `routing` (default true; false = legacy, every session is told what is waiting as before), `pollSec` (default 60,
+ * 1-3600: how often `home wait` looks) and `waitMaxMin` (default 480, 1-1440: how long one `home wait` runs). A bad value falls back to the default.
+ */
+export const HOME_DEFAULTS = Object.freeze({ routing: true, pollSec: 60, waitMaxMin: 480 });
+export function homeSettings(cfg = {}) {
+  const raw = cfg?.home && typeof cfg.home === 'object' ? cfg.home : {};
+  const int = (v, lo, hi, d) => { const n = typeof v === 'number' ? v : NaN; return Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
+  return {
+    routing: raw.routing === undefined ? HOME_DEFAULTS.routing : raw.routing !== false,
+    pollSec: int(raw.pollSec, 1, 3600, HOME_DEFAULTS.pollSec),
+    waitMaxMin: int(raw.waitMaxMin, 1, 1440, HOME_DEFAULTS.waitMaxMin),
+  };
 }
 
 export const DEFAULTS = Object.freeze({
@@ -177,6 +194,8 @@ export const DEFAULTS = Object.freeze({
   pluginMirror: PLUGIN_MIRROR_DEFAULTS,
   // First prompt after an account switch (see crossOrgSettings; `config crossOrg.prompt warn|block|off`).
   crossOrg: CROSS_ORG_DEFAULTS,
+  // The one session-sync chat of this machine (see homeSettings; edit config.json: home.routing|pollSec|waitMaxMin).
+  home: HOME_DEFAULTS,
 });
 
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
@@ -189,6 +208,7 @@ export function loadConfig() {
   cfg.connectorParity = connectorParitySettings(file);
   cfg.pluginMirror = pluginMirrorSettings(file);
   cfg.crossOrg = crossOrgSettings(file);
+  cfg.home = homeSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
