@@ -88,3 +88,12 @@ test('every command hook runs in exec form (args present), not shell form', () =
       `hook command must use exec form (args array) to avoid a shell hop: ${h.command}`);
   }
 });
+
+test('0.6.0: UserPromptSubmit runs the home chat relay (cli.mjs home-hook --from-hook) in exec form with a 10 s timeout', () => {
+  const cmds = hooks.hooks.UserPromptSubmit.flatMap((e) => e.hooks).filter((h) => h.type === 'command');
+  const h = cmds.find((c) => (c.args ?? []).includes('home-hook'));
+  assert.ok(h, 'the home-hook command must be registered on UserPromptSubmit');
+  assert.ok(h.args.includes('--from-hook'));
+  assert.ok(h.args[0].endsWith('/lib/cli.mjs'));
+  assert.equal(h.timeout, 10);
+});

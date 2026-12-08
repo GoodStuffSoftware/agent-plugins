@@ -61,6 +61,7 @@ import { askDue, askPairHash, askDayStamp, restartPending, collectItems } from '
 import { routeFor, homeRunning } from './home/route.mjs';
 import { readAck } from './home/state.mjs';
 import { homeCommand } from './home/cmd.mjs';
+import { homeHookText, readHookInput } from './home/hook.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -1716,6 +1717,20 @@ if (cmd === 'rc-turn-end') {
     const ctx = makeCtx();
     if (ctx.store) turnEndHook(ctx, input, { log });
   } catch (e) { try { log(`rc-turn-end failed: ${e?.message || e}`); } catch { /* ignore */ } }
+  process.exit(0);
+}
+
+// The UserPromptSubmit hook of the home chat (0.6.0, home/hook.mjs): a session other than the session-sync chat is told, once per item set, to wake the
+// chat silently or to offer one. Needs neither rclone nor `enabled`; never throws, never blocks the prompt; prints at most one JSON object.
+if (cmd === 'home-hook') {
+  try {
+    const text = homeHookText(makeCtx(), await readHookInput(), { cfg: loadConfig() });
+    if (text) {
+      log('home-hook: instruction given');
+      writeStdout(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } })}
+`);
+    }
+  } catch (e) { try { log(`home-hook failed: ${e?.message || e}`); } catch { /* ignore */ } }
   process.exit(0);
 }
 

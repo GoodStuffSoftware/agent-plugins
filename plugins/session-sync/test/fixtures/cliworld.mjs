@@ -53,13 +53,13 @@ export function cworld({ config = {}, accounts = 2, records = 2 } = {}) {
     setApp(o) { writeFileSync(appFile, JSON.stringify(o)); },
     state: () => readJson(join(stateDir, 'accounts', 'state.json'), null),
     putState(mut) { const s = emptyState(store); mut(s); saveState({ acc: join(stateDir, 'accounts') }, s); },
-    run(args, env = {}) {
+    run(args, env = {}, { input } = {}) {
       return spawnSync(process.execPath, [CLI, ...args], {
         env: {
           ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config'),
           CLAUDE_SESSION_SYNC_REMOTE: remote, SESSION_SYNC_TEST_APP_STATE: appFile, SESSION_SYNC_TEST_POLL_MS: '100', SESSION_SYNC_TEST_LAUNCH: 'spawn', ...env,
         },
-        encoding: 'utf8', timeout: 30000, windowsHide: true,
+        encoding: 'utf8', timeout: 30000, windowsHide: true, ...(input !== undefined ? { input } : {}),
       });
     },
     cleanup() {
