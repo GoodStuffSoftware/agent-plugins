@@ -449,7 +449,7 @@ function silentReconnect({ used = [], local = [], sid = '', cli } = {}) {
     `Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, call session_connectors_status, and call reconnect_session_connector once for each row with status "failed" and kind "connector" or "plugin".${loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : ''} Never call set_session_connector_enabled.`,
   ];
   if (names.length) {
-    lines.push(`Afterwards, if any of these connectors, which this session uses, is still failed, needs_auth or missing from this session: ${names.join(', ')}, run \`node "${cli ?? pluginCli()}" home report --session ${sidArg} --needs-auth <names> --failed <names> --missing <names>\` with the matching names (leave out a flag with no names).`);
+    lines.push(`Afterwards, if any of these connectors, which this session uses, is still failed, needs_auth or missing from this session: ${names.join(', ')}, run \`node "${cli ?? pluginCli()}" home report --session ${sidArg} --needs-auth <names> --failed <names> --missing <names>\` with the matching names (leave out a flag with no names). Quote the value of each flag, because names can have spaces: several names in one flag are separated by commas inside the quotes, for example --needs-auth "Google Drive,Gmail" --failed "Notion".`);
   }
   lines.push('Then continue with the user\'s request as if nothing had happened.');
   return lines.join('\n');

@@ -21,10 +21,10 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
 | `home set [--session <sid>]` | make this session the home (replaces an earlier home and says which) |
 | `home show` | the home, whether it is live (its chat exists, not archived) and whether its waiter runs, the open items and which are handled |
 | `home clear` | no home any more; the next session that sees an item offers a new one |
-| `home check [--session <sid>] [--json]` | in the home: takes the pending notices (go-live result, task connector report, local entry notice) and lists every open item with its kind and key |
+| `home check [--session <sid>] [--json]` | in the home: takes the pending notices (go-live result, task connector report, local entry notice, the link question and the restart notice when due) and lists every open item with its kind and key |
 | `home ack [--keys k1,k2 \| --all]` | mark items handled so the waiter does not wake the home for them again (default: all current items) |
-| `home report --session <sid> [--needs-auth a,b] [--failed c] [--missing d]` | what another session could not repair; names only. No lists clears the session's report |
-| `home wait --session <sid> [--poll-sec 60] [--max-min 480]` | the waiter: polls, writes a heartbeat, exits with one JSON line when something new appears |
+| `home report --session <sid> [--needs-auth "a,b"] [--failed "c"] [--missing "d"]` | what another session could not repair; names only. Quote each value (names can have spaces, for example `"Google Drive,Gmail"`); a flag may repeat. No lists clears the session's report |
+| `home wait --session <sid> [--poll-sec 60] [--max-min 480] [--gap-sec 60]` | the waiter: polls (at most 600 s apart), writes a heartbeat, exits with one JSON line when something new appears. It exits `new` once per item set, and a different set waits at least `--gap-sec` after the last `new` exit |
 
 ## Steps
 
@@ -38,7 +38,7 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
    - `local-entry`, `link-ask`, `restart`, `go-live`: tell the user in one line each (the text from `check` has the wording). A link question is answered with `accounts answer yes|no` only when the user says so.
 4. **Report once.** One short block: only what needs the user (a password, a code, provider consent, payment, an account choice, a link to accept, a sign-in). When nothing needs the user, say nothing at all. Never paste connector urls, ids, tokens or headers.
 5. **Acknowledge.** Run `home ack --all` after the items are handled or handed to the user. An item left unacknowledged wakes the home again.
-6. **Re-arm the waiter.** Start it with Bash `run_in_background`:
+6. **Re-arm the waiter.** First run `home show`: when it says the waiter is running (a waiter from an earlier run is still polling), do not start another. Otherwise start it with Bash `run_in_background`:
 
    ```bash
    node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home wait --session <sid>
@@ -47,6 +47,9 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
    Do this at the end of every run, and when the session start text says the waiter is not running. When the command exits it re-invokes this session with one JSON line. Run this skill again, then re-arm:
    - `reason: "new"`: an item appeared. Handle it (steps 2 to 5).
    - `reason: "moved"`: another session is the home now (or none). Do not re-arm. Say nothing.
-   - `reason: "timeout"`: nothing happened for the wait limit. Re-arm at once, no check needed.
+   - `reason: "timeout"`: nothing happened for the wait limit. Re-arm at once, no check needed (`home show` first, as above).
+   - `reason: "already-running"`: another waiter of this home is alive. Do not re-arm; run `home check --json` once in case an item came in meanwhile.
+
+After `/clear` this chat keeps its role: a SessionStart hook (matcher `clear`, `lib/home-hook.mjs clear`) rewrites the stored session id when the cleared chat is the home, silently. The waiter of the old session id then exits `moved` with `home` set to this session's new id: that is the one case to re-arm, with `home wait --session <new sid>`.
 
 Never poll with loops or sleeps, and never message other sessions except as a skill says. If a relay message from another session woke this one, the steps are the same.
