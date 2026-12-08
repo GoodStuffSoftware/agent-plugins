@@ -30,14 +30,14 @@ function activeOf(ctx) { try { const a = signedInNow(ctx); return typeof a === '
 const items = (ctx, cfg, now) => collectItems(ctx, { now, cfg, active: activeOf(ctx) });
 
 /** The newest record of this CLI session in any linked account: {localId, title} (nulls when the store has none). */
-function lookupRecord(ctx, cliSessionId) {
-  if (!ctx.store) return { localId: null, title: null };
+export function lookupRecord(ctx, cliSessionId) {
+  if (!ctx.store) return { localId: null, title: null, found: false, archived: false };
   let best = null;
   for (const a of [...new Set(listFolders(ctx.store).map((f) => f.acct))]) {
     const r = recordForCliSession(ctx, a, cliSessionId);
     if (r && (!best || String(r.rec.lastActivityAt ?? '') > String(best.rec.lastActivityAt ?? ''))) best = r;
   }
-  return best ? { localId: best.rec.sessionId ?? null, title: best.rec.title ?? null } : { localId: null, title: null };
+  return best ? { localId: best.rec.sessionId ?? null, title: best.rec.title ?? null, found: true, archived: best.rec.isArchived === true } : { localId: null, title: null, found: false, archived: false };
 }
 
 /**

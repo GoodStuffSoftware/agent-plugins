@@ -11,7 +11,9 @@
  *
  * Kinds and keys: after-switch `after-switch:<switchMs>`, artifacts `artifact:<id>:<status>`, restore-connectors `restore:<acct8>:<names>`,
  * task-connectors `taskconn:<switchMs>:<taskId>`, local-entry `localentry:<name>`, go-live `golive:<id>-<status>`, link-ask `linkask:<pairhash>`,
- * restart `restart:<acct8>`, session-report `sessrep:<sid>:<hash>`.
+ * restart `restart:<acct8>`, session-report `sessrep:<sid>:<hash>`,
+ * comments-due `comments-due:<window>` (0.7.0: one window per comments.pollMin minutes while an artifact is due for a comment sweep, so the waiter exits `new`
+ * once per window and `home ack` covers that window only).
  */
 
 import { existsSync } from 'node:fs';
@@ -28,6 +30,7 @@ import { peekLocalEntryNotice } from '../accounts/localentries.mjs';
 import { peekGoLiveReport } from '../accounts/golive.mjs';
 import { peek as peekArtifacts } from '../artifacts.mjs';
 import { readReports } from './state.mjs';
+import { readRegistry, dueEntries, windowOf, settingsOf } from './comments.mjs';
 
 const h = (s, n = 16) => createHash('sha256').update(s).digest('hex').slice(0, n);
 const DAY7 = 7 * 24 * 3600 * 1000;
@@ -109,6 +112,10 @@ export function collectItems(ctx, o = {}) {
       if (!names.length) continue;
       add('session-report', `sessrep:${r.sid}:${h(JSON.stringify(lists), 8)}`, `session ${r.title ? `"${r.title}"` : r.sid.slice(0, 8)} still lacks connectors: ${names.join(', ')}`, (r.needsAuth ?? []).length > 0);
     }
+  });
+  safe(() => {
+    const due = dueEntries(readRegistry(ctx), now, cfg);
+    if (due.length) add('comments-due', `comments-due:${windowOf(now, settingsOf(cfg).pollMin)}`, `${due.length} artifact${due.length === 1 ? '' : 's'} due for a comment sweep`);
   });
   return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
