@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 - 2026-12-08
+
+### Added
+
+* **session-sync:** comment relay for artifacts the app's account cannot watch. When `ArtifactComments watch` is refused (the artifact belongs to the other account), a PostToolUse hook registers the session, and the home chat reads the artifact's comments on a schedule and wakes that session when threads are new, have more comments or were reopened. The message names the artifact and thread ids and never copies comment text. A watch with `on: false` unregisters the session.
+* **session-sync:** new `comments` command (`watch`, `unwatch`, `list`, `seen`, `seen --failed`) and a `comments-due` home item, with the matching steps in the `session-sync:home` skill.
+* **session-sync:** config `comments.relay` (default true), `comments.pollMin` (10) and `comments.maxPollMin` (60), each settable with `config <key> <value>`. A sweep backs off up to `maxPollMin` while nothing changes and resets on any change.
+* **session-sync:** the first sweep of an artifact reports open threads that already exist once and takes resolved threads as the baseline.
+* **session-sync:** test `comments`.
+
 ## 0.6.0 - 2026-12-08
 
 ### Added
