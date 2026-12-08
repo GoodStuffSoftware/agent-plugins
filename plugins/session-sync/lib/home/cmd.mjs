@@ -15,8 +15,8 @@ import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint } from './items.mjs';
-import { routeFor, homeLive, homeRunning, MAX_POLL_SEC } from './route.mjs';
-import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay } from './state.mjs';
+import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
+import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
 
 export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min 480] [--gap-sec 60]   (add --json for one JSON object)';
 
@@ -107,7 +107,12 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     if (route.mode === 'home') {
       for (const t of [takeGoLiveReport, takeConnectorReport, takeLocalEntryNotice, deps.takeLinkAsk, deps.takeRestart]) { try { const s = typeof t === 'function' ? t(ctx) : null; if (s) texts.push(s); } catch { /* one source never blocks */ } }
       // the home is handling this set now: no other session relays it again (the same claim hook.mjs takes before it relays)
-      try { const acked = new Set(readAck(ctx).keys); const fresh = its.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); } catch { /* the claim is a courtesy */ }
+      // both sets: the one as it was before the takes, and the remainder after them (a take removes its item, so the set another session computes next is the remainder)
+      try {
+        const acked = new Set(readAck(ctx).keys);
+        const sets = [its, items(ctx, cfg, now())];
+        for (const s of sets) { const fresh = s.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); }
+      } catch { /* the claim is a courtesy */ }
     }
     const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
     emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: its, text: texts, ...(note ? { note } : {}) },
@@ -151,15 +156,21 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const gapMs = flag('gap-sec') !== undefined ? num(flag('gap-sec'), NEW_GAP_MS / 1000) * 1000 : NEW_GAP_MS;
     const started = now();
     const finish = (obj) => { clearAlive(ctx); log(`home wait: exit ${obj.reason}`); out(JSON.stringify(obj)); return 0; };
-    const onSignal = () => { clearAlive(ctx); process.exit(0); };
+    const onSignal = () => { clearAlive(ctx); releaseWaitLock(ctx); process.exit(0); };
     process.once('SIGTERM', onSignal); process.once('SIGINT', onSignal);
+    let locked = false;
     try {
       for (let first = true; ; first = false) {
         try {
           // the home first (a waiter of a session that is not the home never touches the real heartbeat), then another live waiter
           const home = readHome(ctx);
           if (!home || home.cliSessionId !== sid) return finish({ reason: 'moved', home: home ? home.cliSessionId : null });
-          if (first) { const a = readAlive(ctx); if (a && a.pid !== process.pid && homeRunning(ctx, home, now())) return finish({ reason: 'already-running', pid: a.pid }); }
+          if (first) {
+            const a = readAlive(ctx); if (a && a.pid !== process.pid && homeRunning(ctx, home, now())) return finish({ reason: 'already-running', pid: a.pid });
+            const lock = acquireWaitLock(ctx, aliveWindowMs(pollSec), now());   // two waiters started at once: only one creates the lock
+            if (!lock.ok) return finish({ reason: 'already-running', pid: lock.pid });
+            locked = true;
+          } else touchWaitLock(ctx, now());
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
         writeAlive(ctx, sid, now(), pollSec);
         try {
@@ -184,6 +195,7 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     } finally {
       process.off('SIGTERM', onSignal); process.off('SIGINT', onSignal);
       clearAlive(ctx);
+      if (locked) releaseWaitLock(ctx);
     }
   }
 

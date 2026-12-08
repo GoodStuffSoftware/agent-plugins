@@ -10,9 +10,10 @@
  * Node built-ins and state.mjs only. Every reader swallows its errors (missing or unreadable means "not set").
  */
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, renameRetry } from '../accounts/state.mjs';
+import { pidAlive } from '../lock.mjs';
 
 export const SID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const homeFile = (ctx) => accPath(ctx, 'home.json');
@@ -55,7 +56,34 @@ export const waitFile = (ctx) => accPath(ctx, 'home-wait.json');
 /** The item set (fingerprint) and time of the last `home wait` exit with reason `new`: {fp, at} or null. */
 export function readLastNew(ctx) { const a = readJson(waitFile(ctx), null); return a && typeof a.fp === 'string' && Number.isFinite(a.at) ? { fp: a.fp, at: a.at } : null; }
 export function writeLastNew(ctx, fp, now = ctx.now()) { try { writeJsonAtomic(waitFile(ctx), { fp, at: now }); } catch { /* the guard is best effort */ } }
-export function clearLastNew(ctx) { try { unlinkSync(waitFile(ctx)); } catch { /* none */ } }
+/** The item set is empty: forget the fingerprint but keep the time, so a flapping item still waits out the gap. */
+export function clearLastNew(ctx) { try { const l = readLastNew(ctx); if (l && l.fp !== '') writeJsonAtomic(waitFile(ctx), { fp: '', at: l.at }); } catch { /* none */ } }
+
+export const waitLockFile = (ctx) => accPath(ctx, 'home-wait.lock');
+/**
+ * An exclusive-create lock so two waiters started at once cannot both pass the guard. Returns {ok:true} for the one that made it, else {ok:false, pid}.
+ * A lock is stale (and replaced) when its holder pid is gone or its mtime is older than windowMs (the holder touches it each poll).
+ */
+export function acquireWaitLock(ctx, windowMs, now = ctx.now()) {
+  const file = waitLockFile(ctx);
+  try { mkdirSync(ctx.acc, { recursive: true }); } catch { /* the create below fails soft */ }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { const fd = openSync(file, 'wx'); try { writeFileSync(fd, String(process.pid)); } finally { closeSync(fd); } return { ok: true }; } catch (e) {
+      if (e?.code !== 'EEXIST') return { ok: true };            // an unwritable dir must not stop the waiter; the heartbeat guard remains
+    }
+    let pid = 0; let stale = false;
+    try {
+      pid = Number(readFileSync(file, 'utf8').trim());
+      const age = now - statSync(file).mtimeMs;
+      stale = pid === process.pid || !(pid > 0) || !pidAlive(pid) || age > windowMs || -age > windowMs;
+    } catch { stale = true; }
+    if (!stale) return { ok: false, pid };
+    try { unlinkSync(file); } catch { /* another waiter replaced it first */ }
+  }
+  return { ok: false, pid: 0 };
+}
+export function touchWaitLock(ctx, now = ctx.now()) { try { const t = new Date(now); utimesSync(waitLockFile(ctx), t, t); } catch { /* none */ } }
+export function releaseWaitLock(ctx) { try { if (Number(readFileSync(waitLockFile(ctx), 'utf8').trim()) === process.pid) unlinkSync(waitLockFile(ctx)); } catch { /* gone */ } }
 
 /** The relay claim of one item set (`home-relay-<fp>`, an exclusive create): true for the one caller that made it. hook.mjs relays only when it wins; the home takes it itself when it handles the set. */
 export function claimRelay(ctx, fp) {
@@ -94,6 +122,7 @@ export function writeReport(ctx, cliSessionId, { title = null, needsAuth = [], f
   if (!r.needsAuth.length && !r.failed.length && !r.missing.length) { try { unlinkSync(file); } catch { /* none */ } return null; }
   mkdirSync(reportsDir(ctx), { recursive: true });
   writeFileSync(file, JSON.stringify(r));
+  try { const t = new Date(now); utimesSync(file, t, t); } catch { /* the write already set the mtime */ }   // a re-report is a fresh report: the 7-day prune counts from here
   return r;
 }
 

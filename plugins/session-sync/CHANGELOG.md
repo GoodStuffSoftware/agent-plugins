@@ -16,6 +16,7 @@
 * **session-sync:** relay claims. `home wait` (on a `new` exit) and `home check` take the `home-relay-<fp>` claim of the open item set, so no other session relays what the home is already handling. `home check` also takes the link question and the restart notice. Relay and offer claims and session reports older than 7 days are pruned.
 * **session-sync:** `home report` takes repeated flags and names with spaces (`--needs-auth "Google Drive,Gmail"`); the silent reconnect text tells the session to quote each value. The start_session offer card carries a prompt and a background.
 * **session-sync:** SessionStart with matcher `clear` runs `lib/home-hook.mjs clear`: when the record of the new session id carries the home's app local id, `home.json` follows the new id (silent, any other case does nothing). The `home` skill documents `already-running`, `home show` before re-arming, `--gap-sec` and the `clear` re-adopt.
+* **session-sync:** last fix round. `home check` also claims the relay for the items left after its takes; the `/clear` re-adopt also runs at the first prompt (UserPromptSubmit) when the record already names the home's local id; the relay text names `session_id` and `message`; `home-hook.mjs` imports dynamically inside its try (an import error exits 0 silently); `home wait` takes an exclusive lock so two waiters started at once cannot both run (stale after the heartbeat window); the `--gap-sec` gap holds after the item set empties; a re-reported session report refreshes its time (no 7-day prune of a still-true report).
 
 ### Changed
 

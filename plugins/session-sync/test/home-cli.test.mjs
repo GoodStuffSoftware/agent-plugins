@@ -6,7 +6,7 @@ import './sandbox-env.mjs';   // must stay the first import: a run without --imp
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { cworld, cleanupWorlds, CLI, waitFor, A, B } from './fixtures/cliworld.mjs';
 import { uuid } from './fixtures/store.mjs';
@@ -260,8 +260,56 @@ test('wait: the same item set does not exit new twice, and a different set waits
   assert.notEqual(open.fp, first.fp);
   run(w, ['ack', '--all']);
   run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']);
-  assert.equal(existsSync(join(w.acc, 'home-wait.json')), false, 'no fresh items: the guard is cleared');
+  const kept = JSON.parse(readFileSync(join(w.acc, 'home-wait.json'), 'utf8'));
+  assert.equal(kept.fp, '', 'no fresh items: the fingerprint is cleared');
+  assert.ok(Number.isFinite(kept.at), 'the time of the last new exit is kept, so the gap still applies');
+  putGoLive(w, 'gl3');
+  const flap = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']).stdout.trim().split('\n').pop());
+  assert.equal(flap.reason, 'timeout', 'an item that comes back right after the set emptied waits out the gap');
 });
+
+test('wait: an exclusive lock: a live holder makes a second waiter exit already-running; a dead holder is replaced; the lock is released on exit', () => {
+  const w = world();
+  run(w, ['set', '--session', HOME_SID]);
+  mkdirSync(w.acc, { recursive: true });
+  const lock = join(w.acc, 'home-wait.lock');
+  writeFileSync(lock, String(process.pid));                  // a live process (this test) holds a fresh lock
+  const r = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '1']).stdout.trim().split('\n').pop());
+  assert.deepEqual(r, { reason: 'already-running', pid: process.pid });
+  assert.equal(readFileSync(lock, 'utf8'), String(process.pid), 'the holder\'s lock is left alone');
+  writeFileSync(lock, '99999999');                           // no such process: stale
+  const t = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']).stdout.trim().split('\n').pop());
+  assert.equal(t.reason, 'timeout');
+  assert.equal(existsSync(lock), false, 'released on exit');
+  writeFileSync(lock, String(process.pid)); const old = new Date(Date.now() - 3600 * 1000); utimesSync(lock, old, old);   // live pid but not touched for an hour: stale
+  assert.equal(JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']).stdout.trim().split('\n').pop()).reason, 'timeout');
+});
+
+test('check: the relay claim covers the remainder after the takes, not only the set from before them', () => {
+  const w = world();
+  run(w, ['set', '--session', HOME_SID]);
+  putGoLive(w);
+  run(w, ['report', '--session', SID2, '--failed', 'beta']);
+  const relays = () => readdirSync(w.acc).filter((n) => n.startsWith('home-relay-'));
+  const before = runJson(w, ['show']);
+  assert.equal(before.items.length, 2);
+  const c = runJson(w, ['check', '--session', HOME_SID]);
+  assert.equal(c.text.length, 1, 'the go-live text was taken');
+  const rest = runJson(w, ['show']);
+  assert.equal(rest.items.length, 1, 'one item (the report) remains');
+  assert.ok(relays().includes(`home-relay-${c.fp}`), 'the pre-take set is claimed');
+  assert.equal(relays().length, 2, 'and the remainder too');
+});
+
+test('report: a re-report refreshes the file time, so a still-true report is not pruned at 7 days', () => {
+  const w = world();
+  run(w, ['report', '--session', SID2, '--failed', 'beta']);
+  const old = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+  utimesSync(reportFile(w, SID2), old, old);
+  run(w, ['report', '--session', SID2, '--failed', 'beta']);
+  assert.ok(Date.now() - require_mtime(reportFile(w, SID2)) < 60 * 1000, 'mtime is now');
+});
+const require_mtime = (p) => statSync(p).mtimeMs;
 
 test('wait: another live waiter of this home: exits already-running at once and leaves its heartbeat alone; wait takes the relay claim on new', () => {
   const w = world();

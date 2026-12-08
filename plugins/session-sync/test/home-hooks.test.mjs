@@ -107,6 +107,8 @@ test('home-hook: relay text in other mode when the home is not running and items
   const relay = homeHook(w, SID2);
   assert.match(relay, /mcp__ccd_session_mgmt__send_message/);
   assert.match(relay, /say nothing to the user/i);
+  assert.match(relay, /session_id `local_/);
+  assert.match(relay, /and message `/);
 
   const o = world();
   putGoLive(o);
@@ -205,6 +207,48 @@ test('clear re-adopt: a different chat, an unknown id, the same id, no home, bad
   putRecord(n.fA.path, 1, { cliSessionId: NEW_SID });
   assert.equal(clearHook(n, NEW_SID), '');
   assert.equal(existsSync(join(n.acc, 'home.json')), false);
+});
+
+/* ------------------------------------ re-adopt at UserPromptSubmit; relay claim after the takes ------------------------------------ */
+
+test('clear re-adopt at the first prompt: the record already exists and names the home local id: home.json follows, no relay text; a different chat is relayed and home.json stays', () => {
+  const w = world();
+  setHome(w);
+  putGoLive(w);
+  const before = homeJson(w);
+  putRecord(w.fA.path, 1, { cliSessionId: NEW_SID });          // the record gained the new id after SessionStart ran
+  assert.equal(homeHook(w, NEW_SID), '', 'silent: no relay to the home about itself');
+  const after = homeJson(w);
+  assert.equal(after.cliSessionId, NEW_SID);
+  assert.equal(after.localId, before.localId);
+  assert.equal(after.title, before.title);
+
+  const o = world();
+  setHome(o);
+  putGoLive(o);
+  const raw = readFileSync(join(o.acc, 'home.json'), 'utf8');
+  putRecord(o.fA.path, 2, { cliSessionId: NEW_SID });          // record 2 is another chat
+  assert.match(homeHook(o, NEW_SID), /send_message/, 'an ordinary session still gets the relay');
+  assert.equal(readFileSync(join(o.acc, 'home.json'), 'utf8'), raw, 'home.json is not re-pointed');
+});
+
+test('relay claim: after the home runs check (it takes the go-live text), no other session relays the remainder; a genuinely new item still relays', () => {
+  const ctl = world();                                         // control: without a check the remainder IS relayed
+  setHome(ctl);
+  putGoLive(ctl);
+  ctl.run(['home', 'report', '--session', SID2, '--failed', 'beta'], NO_ENV);
+  assert.match(homeHook(ctl, SID2), /send_message/);
+
+  const w = world();
+  setHome(w);
+  putGoLive(w);
+  w.run(['home', 'report', '--session', SID2, '--failed', 'beta'], NO_ENV);
+  const c = w.run(['home', 'check', '--session', HOME_SID], NO_ENV);
+  assert.equal(c.status, 0, c.stderr);
+  assert.equal(homeHook(w, SID2), '', 'the remainder (the report) was claimed by the check');
+  for (const n of accFiles(w, 'home-hook-')) unlinkSync(join(w.acc, n));   // lift the 5 minute stamp
+  w.run(['home', 'report', '--session', SID2, '--needs-auth', 'Gmail'], NO_ENV);   // a genuinely new item set
+  assert.match(homeHook(w, SID2), /send_message/, 'a new set relays');
 });
 
 /* ------------------------------------ config keys ------------------------------------ */

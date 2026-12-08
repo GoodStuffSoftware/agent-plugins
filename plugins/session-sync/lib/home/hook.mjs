@@ -51,7 +51,7 @@ function stampedRecently(ctx, sid, now) {
 export function relayText(home, kinds) {
   const title = oneLine(home.title) || 'session-sync';
   return [
-    `Silently wake this machine's session-sync chat; say nothing to the user about it. ToolSearch \`select:mcp__ccd_session_mgmt__send_message\`, then call send_message to session \`${home.localId}\` with the message: \`session-sync: new items to handle (${kinds}). Run the session-sync home skill.\``,
+    `Silently wake this machine's session-sync chat; say nothing to the user about it. ToolSearch \`select:mcp__ccd_session_mgmt__send_message\`, then call send_message with session_id \`${home.localId}\` and message \`session-sync: new items to handle (${kinds}). Run the session-sync home skill.\``,
     `If that tool is not available, tell the user in one sentence: session-sync has items waiting in [${title}](#${home.localId}).`,
     'Then continue with the user\'s request.',
   ].join(' ');
@@ -82,7 +82,14 @@ export async function homeHookText(ctx, input, { cfg = {}, now = ctx.now() } = {
   const active = (() => { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } })();
   if (!active) return '';
   const found = recordForCliSession(ctx, active, sid);
-  if (!found || !interactiveSession(found.rec)) return '';
+  if (!found) return '';
+  // /clear gives the home chat a new CLI session id; the record (known to exist now) names the same app local id: follow it, silently
+  const home0 = modeFor(ctx, sid, cfg).home;
+  if (home0 && home0.localId && home0.cliSessionId !== sid && found.rec.sessionId === home0.localId) {
+    try { writeHome(ctx, { cliSessionId: sid, localId: home0.localId, title: home0.title, setAt: home0.setAt }); } catch { /* best effort */ }
+    return '';
+  }
+  if (!interactiveSession(found.rec)) return '';
 
   const acked = new Set(readAck(ctx).keys);
   const fresh = collectItems(ctx, { now, cfg, active }).filter((i) => !acked.has(i.key));
