@@ -1,5 +1,5 @@
 /**
- * 0.6.0 home chat, leg B2: `cli.mjs home-hook --from-hook` (UserPromptSubmit) through the real cli.mjs as a child process, hook JSON on stdin.
+ * 0.6.0 home chat, leg B2: `lib/home-hook.mjs` (UserPromptSubmit) as as a child process, hook JSON on stdin.
  * Fixtures only: cworld is a sandbox home with a synthetic store; nothing of the live store or ~/.claude/session-sync is read.
  */
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
@@ -7,7 +7,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, writeFileSync, mkdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
-import { cworld, cleanupWorlds, A } from './fixtures/cliworld.mjs';
+import { cworld, cleanupWorlds, A, HOME_HOOK } from './fixtures/cliworld.mjs';
 import { uuid, recordId, putRecord } from './fixtures/store.mjs';
 
 after(cleanupWorlds);
@@ -33,7 +33,7 @@ const clearStamps = (w) => { for (const n of accFiles(w, 'home-hook-')) unlinkSy
 /** Run the hook once; returns the additionalContext text ('' when the hook printed nothing). A new evaluation window is opened first unless `keepStamp`. */
 function hook(w, payload, { keepStamp = false } = {}) {
   if (!keepStamp) clearStamps(w);
-  const r = w.run(['home-hook', '--from-hook'], NO_ENV, { input: JSON.stringify(payload) });
+  const r = w.run([], NO_ENV, { input: JSON.stringify(payload), entry: HOME_HOOK });
   assert.equal(r.status, 0, r.stderr);
   if (!r.stdout.trim()) return '';
   const o = JSON.parse(r.stdout);
@@ -139,8 +139,8 @@ test('nothing for an empty prompt, a slash command, a missing session id, empty 
   assert.equal(hook(w, prompt(SID2, '   ')), '');
   assert.equal(hook(w, prompt(SID2, '/clear')), '');
   assert.equal(hook(w, { prompt: 'hello' }), '');
-  assert.equal(w.run(['home-hook', '--from-hook'], NO_ENV, { input: '' }).stdout, '');
-  assert.equal(w.run(['home-hook', '--from-hook'], NO_ENV, { input: 'not json' }).status, 0);
+  assert.equal(w.run([], NO_ENV, { input: '', entry: HOME_HOOK }).stdout, '');
+  assert.equal(w.run([], NO_ENV, { input: 'not json', entry: HOME_HOOK }).status, 0);
   assert.equal(accFiles(w, 'home-relay-').length, 0);
   const ack = cli(w, ['home', 'ack', '--all']);
   assert.equal(ack.status, 0, ack.stderr);

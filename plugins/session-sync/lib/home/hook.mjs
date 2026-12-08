@@ -16,11 +16,7 @@
 import { closeSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { signedInNow } from '../accounts/appstate.mjs';
-import { recordForCliSession, interactiveSession } from '../accounts/rcrestore.mjs';
-import { collectItems, fingerprint } from './items.mjs';
-import { routeFor } from './route.mjs';
-import { readAck, claimRelay, pruneHomeFiles } from './state.mjs';
+import { modeFor, readHome, writeHome, readAck, claimRelay, pruneHomeFiles } from './state.mjs';
 
 export const EVAL_MS = 5 * 60 * 1000;
 export const OFFER_MS = 24 * 3600 * 1000;
@@ -69,14 +65,19 @@ export function offerText(kinds) {
   ].join(' ');
 }
 
-export function homeHookText(ctx, input, { cfg = {}, now = ctx.now() } = {}) {
+export async function homeHookText(ctx, input, { cfg = {}, now = ctx.now() } = {}) {
   const prompt = String(input?.prompt ?? '').trim();
   const sid = typeof input?.session_id === 'string' ? input.session_id : '';
   if (!prompt || prompt.startsWith('/') || !sid) return '';
   if (cfg?.home?.routing === false || !ctx.store) return '';
-  const r = routeFor(ctx, sid, { cfg, now });
-  if (r.mode !== 'other') return '';
+  if (modeFor(ctx, sid, cfg).mode !== 'other') return '';
   if (stampedRecently(ctx, sid, now)) return '';
+
+  // the heavy modules (store scan, item collection, process checks) load only now, after every cheap early exit
+  const { signedInNow } = await import('../accounts/appstate.mjs');
+  const { recordForCliSession, interactiveSession } = await import('../accounts/rcrestore.mjs');
+  const { collectItems, fingerprint } = await import('./items.mjs');
+  const { routeFor } = await import('./route.mjs');
 
   const active = (() => { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } })();
   if (!active) return '';
@@ -117,4 +118,27 @@ export async function readHookInput(timeoutMs = 2000) {
     const j = JSON.parse(text || '{}');
     return j && typeof j === 'object' ? j : {};
   } catch { return {}; }
+}
+
+/**
+ * 0.6.0 (nit 10), SessionStart with matcher `clear`: /clear gives the same chat (same app local id) a new CLI session id. When the record of the new id
+ * carries the local id stored in home.json, home.json's cliSessionId is rewritten to the new id (localId and title kept); otherwise nothing happens.
+ * Returns true when it rewrote. Silent: never throws, prints nothing.
+ */
+export async function readoptHome(ctx, input) {
+  try {
+    const sid = typeof input?.session_id === 'string' ? input.session_id : '';
+    const home = readHome(ctx);
+    if (!sid || !home || !home.localId || home.cliSessionId === sid || !ctx.store) return false;
+    const { recordForCliSession } = await import('../accounts/rcrestore.mjs');
+    const { listFolders } = await import('../accounts/folders.mjs');
+    for (const acct of new Set(listFolders(ctx.store).map((f) => f.acct))) {
+      const found = recordForCliSession(ctx, acct, sid);
+      if (!found) continue;
+      if (found.rec.sessionId !== home.localId) return false;
+      writeHome(ctx, { cliSessionId: sid, localId: home.localId, title: home.title, setAt: home.setAt });
+      return true;
+    }
+  } catch { /* silence */ }
+  return false;
 }

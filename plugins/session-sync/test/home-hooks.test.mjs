@@ -1,7 +1,7 @@
 /**
  * 0.6.0 home chat, leg C1: the real hook entry points as child processes with the hook JSON on stdin.
  *   SessionStart       cli.mjs auto-pull --from-hook
- *   UserPromptSubmit   cli.mjs home-hook --from-hook, artifact-hook.mjs wake, artifact-hook.mjs restore
+ *   UserPromptSubmit   home-hook.mjs, artifact-hook.mjs wake, artifact-hook.mjs restore
  * Fixtures only: cworld is a sandbox home with a synthetic store; nothing of the live store or ~/.claude/session-sync is read.
  */
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
@@ -11,8 +11,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cworld, cleanupWorlds, A, B } from './fixtures/cliworld.mjs';
-import { uuid } from './fixtures/store.mjs';
+import { cworld, cleanupWorlds, A, B, HOME_HOOK } from './fixtures/cliworld.mjs';
+import { uuid, putRecord } from './fixtures/store.mjs';
 
 after(cleanupWorlds);
 
@@ -43,7 +43,7 @@ function contextOf(r, event) {
 const input = (sid, extra = {}) => JSON.stringify({ session_id: sid, prompt: 'please continue', ...extra });
 
 const sessionStart = (w, sid) => contextOf(w.run(['auto-pull', '--from-hook'], NO_ENV, { input: sid === undefined ? '' : JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', source: 'startup' }) }), 'SessionStart');
-const homeHook = (w, sid) => contextOf(w.run(['home-hook', '--from-hook'], NO_ENV, { input: input(sid) }), 'UserPromptSubmit');
+const homeHook = (w, sid) => contextOf(w.run([], NO_ENV, { input: input(sid), entry: HOME_HOOK }), 'UserPromptSubmit');
 /** artifact-hook.mjs wake|restore in the world's sandbox home. */
 function artifactHook(w, mode, sid) {
   const r = spawnSync(process.execPath, [ARTIFACT_HOOK, mode], {
@@ -168,6 +168,43 @@ test('artifact-hook restore: other mode gives no after-switch nudge, and any rec
   const l = world({ routing: false });
   arrange(l);
   assert.match(artifactHook(l, 'restore', SID2), /after-switch/, 'legacy: every session is nudged as before');
+});
+
+/* ------------------------------------ SessionStart matcher clear: re-adopt ------------------------------------ */
+
+const NEW_SID = uuid('e', 7);
+const homeJson = (w) => JSON.parse(readFileSync(join(w.acc, 'home.json'), 'utf8'));
+const clearHook = (w, sid) => { const r = w.run(['clear'], NO_ENV, { input: JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', source: 'clear' }), entry: HOME_HOOK }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+
+test('clear re-adopt: the record of the new session id carries the home local id: home.json follows (local id and title kept); silent', () => {
+  const w = world();
+  setHome(w);
+  const before = homeJson(w);
+  assert.equal(before.cliSessionId, HOME_SID);
+  assert.ok(before.localId);
+  putRecord(w.fA.path, 1, { cliSessionId: NEW_SID });          // /clear: the same chat (same record) gets a new CLI session id
+  assert.equal(clearHook(w, NEW_SID), '', 'prints nothing');
+  const after = homeJson(w);
+  assert.equal(after.cliSessionId, NEW_SID);
+  assert.equal(after.localId, before.localId);
+  assert.equal(after.title, before.title);
+});
+
+test('clear re-adopt: a different chat, an unknown id, the same id, no home, bad input: home.json untouched, silent, exit 0', () => {
+  const w = world();
+  setHome(w);
+  const raw = readFileSync(join(w.acc, 'home.json'), 'utf8');
+  putRecord(w.fA.path, 2, { cliSessionId: NEW_SID });          // record 2 is another chat
+  assert.equal(clearHook(w, NEW_SID), '');
+  assert.equal(clearHook(w, uuid('e', 8)), '', 'no record');
+  assert.equal(clearHook(w, HOME_SID), '', 'unchanged id');
+  assert.equal(readFileSync(join(w.acc, 'home.json'), 'utf8'), raw);
+  const r = w.run(['clear'], NO_ENV, { input: 'not json', entry: HOME_HOOK });
+  assert.equal(r.status, 0); assert.equal(r.stdout, '');
+  const n = world();                                           // no home set: nothing to follow, nothing written
+  putRecord(n.fA.path, 1, { cliSessionId: NEW_SID });
+  assert.equal(clearHook(n, NEW_SID), '');
+  assert.equal(existsSync(join(n.acc, 'home.json')), false);
 });
 
 /* ------------------------------------ config keys ------------------------------------ */

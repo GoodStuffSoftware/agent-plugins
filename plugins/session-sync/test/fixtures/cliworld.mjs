@@ -14,6 +14,8 @@ import { addFolder, putRecord, uuid, makeClock } from './store.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const CLI = join(HERE, '..', '..', 'lib', 'cli.mjs');
+/** The light hook entry of the home chat (UserPromptSubmit relay; `clear` as the argument for the SessionStart re-adopt). */
+export const HOME_HOOK = join(HERE, '..', '..', 'lib', 'home-hook.mjs');
 export const A = uuid('a', 1); export const B = uuid('b', 1);
 export const OA = uuid("1", 1); export const OB = uuid("2", 2);
 
@@ -53,8 +55,8 @@ export function cworld({ config = {}, accounts = 2, records = 2 } = {}) {
     setApp(o) { writeFileSync(appFile, JSON.stringify(o)); },
     state: () => readJson(join(stateDir, 'accounts', 'state.json'), null),
     putState(mut) { const s = emptyState(store); mut(s); saveState({ acc: join(stateDir, 'accounts') }, s); },
-    run(args, env = {}, { input } = {}) {
-      return spawnSync(process.execPath, [CLI, ...args], {
+    run(args, env = {}, { input, entry = CLI } = {}) {
+      return spawnSync(process.execPath, [entry, ...args], {
         env: {
           ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config'),
           CLAUDE_SESSION_SYNC_REMOTE: remote, SESSION_SYNC_TEST_APP_STATE: appFile, SESSION_SYNC_TEST_POLL_MS: '100', SESSION_SYNC_TEST_LAUNCH: 'spawn', ...env,
