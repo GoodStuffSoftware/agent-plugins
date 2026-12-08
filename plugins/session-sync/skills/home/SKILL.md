@@ -66,7 +66,7 @@ For each artifact in `comments list` with `due: true`:
 
 1. Read it with `ArtifactComments` `read` on its `url`, all pages (`cursor`). If the read fails, run `comments seen <url> --failed` and go on to the next one.
 2. Build `--threads` from what the read shows: thread id, number of comments, `:r` when resolved. Run `comments seen <url> --threads "..."`.
-3. For each thread it prints and each target session with a `localId`, send one `mcp__ccd_session_mgmt__send_message` to that `local_` id with exactly this text (fill in the title, url and thread ids):
+3. For each target session with a `localId`, send one `mcp__ccd_session_mgmt__send_message` to that `local_` id with exactly this text, listing every thread id the command printed (fill in the title, url and thread ids; when `title` is null, use the url in its place):
 
    ```text
    session-sync: new comment activity on <title> (<url>), threads <ids>. Read them with ArtifactComments read (thread_id). Reply and resolve work only on threads someone sent to Claude.

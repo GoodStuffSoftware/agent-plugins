@@ -160,6 +160,17 @@ test('hook body: a refused watch registers the session and answers with one cont
   }
 });
 
+test('hook body: a refused watch reported as a tool error (PostToolUseFailure: `error`, no tool_response) registers too', async () => {
+  const w = world();
+  const input = { hook_event_name: 'PostToolUseFailure', tool_name: 'ArtifactComments', session_id: SID1, tool_input: { action: 'watch', url: URL1 }, error: 'ArtifactComments watch failed: the control plane minted no live-channel credential for this artifact' };
+  assert.match(await commentsHookText(w.ctx, input, { cfg: CFG }), /^session-sync relays new comments/);
+  assert.equal(readRegistry(w.ctx).artifacts[ART].sessions[0].cliId, SID1);
+  const other = { ...input, error: 'network timeout' };
+  const w2 = world();
+  assert.equal(await commentsHookText(w2.ctx, other, { cfg: CFG }), '', 'an unrelated error registers nothing');
+  assert.deepEqual(readRegistry(w2.ctx).artifacts, {});
+});
+
 test('hook body: no match registers nothing (successful watch, other action, other tool, bad ids, relay off)', async () => {
   const w = world();
   const none = async (input, cfg = CFG) => { assert.equal(await commentsHookText(w.ctx, input, { cfg }), ''); assert.deepEqual(readRegistry(w.ctx).artifacts, {}); };
@@ -252,6 +263,9 @@ test('hooks.json: ArtifactComments PostToolUse runs home-hook.mjs comments, and 
   assert.equal(m.hooks[0].args.length, 2);
   assert.match(m.hooks[0].args[0], /^\$\{CLAUDE_PLUGIN_ROOT\}\/lib\/home-hook\.mjs$/);
   assert.equal(m.hooks[0].args[1], 'comments');
+  const f = hooks.hooks.PostToolUseFailure.find((x) => x.matcher === 'ArtifactComments');
+  assert.ok(f, 'the failure event is registered too');
+  assert.deepEqual(f.hooks[0].args, m.hooks[0].args);
 });
 
 /* ---------------------------------------------------------------- seen: diff */
@@ -314,6 +328,22 @@ test('seen: first sweep reports open threads once and takes resolved ones as the
   w.ctx.setNow(w.now + 33 * MIN);
   const born = await cmd(w, 'seen', [URL1, '--threads', 'open1:2,done1:4,open2:1,quick:2:r']);
   assert.deepEqual(born.json.changed.map((c) => c.threadId), ['quick'], 'after the first sweep a new resolved thread does report');
+});
+
+test('seen: a failed read before the first good one does not spend the first-sweep baseline', async () => {
+  const w = world();
+  await cmd(w, 'watch', [URL1, '--session', SID1]);
+  await cmd(w, 'seen', [URL1, '--failed']);
+  w.ctx.setNow(w.now + 25 * MIN);
+  const first = await cmd(w, 'seen', [URL1, '--threads', 'open1:2,done1:3:r']);
+  assert.deepEqual(first.json.changed.map((c) => c.threadId), ['open1'], 'still the first good sweep: the resolved thread is baseline');
+});
+
+test('parseThreads and diffThreads: __proto__ is refused; ids named like Object.prototype members still report as new', () => {
+  assert.equal(parseThreads('__proto__:1').ok, false);
+  const p = parseThreads('constructor:1,toString:2');
+  assert.equal(p.ok, true);
+  assert.deepEqual(diffThreads({}, p.threads).map((c) => c.threadId), ['constructor', 'toString']);
 });
 
 test('seen --failed: backs off and records the sweep, leaves seen alone, reports nothing; not registered and missing --threads fail', async () => {

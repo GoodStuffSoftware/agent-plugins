@@ -31,7 +31,7 @@ try {
   if (mode === 'comments') {
     const { commentsHookText } = await import('./home/comments-cmd.mjs');
     const text = await commentsHookText(makeCtx(), input, { cfg: loadConfig(), log });
-    if (text) { try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } })}\n`); } catch { /* no stdout */ } }
+    if (text) { try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: input?.hook_event_name === 'PostToolUseFailure' ? 'PostToolUseFailure' : 'PostToolUse', additionalContext: text } })}\n`); } catch { /* no stdout */ } }
   } else if (mode === 'clear') {
     if (await readoptHome(makeCtx(), input)) await log('home-hook clear: home.json follows the new session id');
   } else {

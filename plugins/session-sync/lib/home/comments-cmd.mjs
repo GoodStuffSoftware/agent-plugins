@@ -58,8 +58,9 @@ export async function commentsHookText(ctx, input, { cfg = {}, log = () => {} } 
       return '';
     }
     if (!settingsOf(cfg).relay) return '';
-    const resp = input.tool_response ?? input.tool_output;
-    let text = ''; try { text = typeof resp === 'string' ? resp : JSON.stringify(resp ?? ''); } catch { text = ''; }
+    // A refused watch may arrive as a PostToolUse result or, when the tool reports an error, as a PostToolUseFailure with `error` and no result.
+    const resp = [input.tool_response ?? input.tool_output ?? null, input.error ?? null];
+    let text = ''; try { text = JSON.stringify(resp); } catch { text = ''; }
     if (!REFUSED_RE.test(text)) return '';
     const r = await register(ctx, cfg, { id, cliId });
     log(`comments: session ${cliId.slice(0, 8)} registered for ${id}${r.added ? '' : ' (again)'}`);

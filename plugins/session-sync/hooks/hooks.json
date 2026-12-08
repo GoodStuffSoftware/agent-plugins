@@ -63,6 +63,20 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "_comment": "0.7.0, comment relay: the same hook for a watch the tool reports as an error (the refusal then arrives as an error, not a result). Prints nothing unless a refused watch registers the session; always exits 0.",
+        "matcher": "ArtifactComments",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/lib/home-hook.mjs", "comments"],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "_comment": "0.7.0, comment relay: a refused ArtifactComments watch (the app's account has no live channel for an artifact another organization owns) registers the session in accounts/comment-watch.json and tells that session, in context only, that session-sync relays new comments to it; watch with on:false unregisters. lib/home-hook.mjs comments: dynamic imports inside a try, prints nothing otherwise, any error exits 0.",

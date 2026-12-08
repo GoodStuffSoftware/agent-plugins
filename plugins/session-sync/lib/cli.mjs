@@ -1800,7 +1800,7 @@ if (cmd === 'home') {
 if (cmd === 'comments') {
   let code = 0;
   try {
-    code = await commentsCommand(process.argv[3] || 'list', process.argv.slice(4), { ctx: makeCtx(), cfg: loadConfig(), log });
+    code = await commentsCommand(process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : 'list', process.argv.slice(process.argv[3] && !process.argv[3].startsWith('--') ? 4 : 3), { ctx: makeCtx(), cfg: loadConfig(), log });
   } catch (e) {
     log(`comments ${process.argv[3]} failed: ${e?.stack || e}`);
     console.error(`comments ${process.argv[3]} failed: ${e?.message || e}`);

@@ -54,6 +54,7 @@ export function readRegistry(ctx) {
         artifactId: id, url: typeof e.url === 'string' ? e.url : urlOf(id), title: e.title ?? null, ownerAccount: e.ownerAccount ?? null,
         sessions: (Array.isArray(e.sessions) ? e.sessions : []).filter((s) => s && typeof s.cliId === 'string').map((s) => ({ cliId: s.cliId, localId: s.localId ?? null, at: Number.isFinite(s.at) ? s.at : 0 })),
         seen: e.seen && typeof e.seen === 'object' ? e.seen : {},
+        baselined: e.baselined === true,
         lastSweepAt: Number.isFinite(e.lastSweepAt) ? e.lastSweepAt : null,
         intervalMin: Number.isFinite(e.intervalMin) && e.intervalMin >= 1 ? e.intervalMin : 10,
         addedAt: Number.isFinite(e.addedAt) ? e.addedAt : 0,
@@ -84,8 +85,13 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
       if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked
     }
     try {
-      const cur = JSON.parse(readFileSync(file, 'utf8'));
-      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > ttlMs) { try { unlinkSync(file); } catch { /* another writer took it over first */ } continue; }
+      const rawLock = readFileSync(file, 'utf8');
+      const cur = JSON.parse(rawLock);
+      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > ttlMs) {
+        // re-read just before the unlink: if another waiter already replaced the dead lock with its own, leave that one alone
+        try { if (readFileSync(file, 'utf8') === rawLock) unlinkSync(file); } catch { /* another writer took it over first */ }
+        continue;
+      }
     } catch { try { if (Date.now() - statSync(file).mtimeMs > ttlMs) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
     if (waited >= waitMs) break;
     sleepSync(25);
@@ -149,7 +155,7 @@ export function parseThreads(str) {
     if (resolved) parts.pop();
     const n = Number(parts.pop());
     const id = parts.join(':');
-    if (!THREAD_RE.test(id) || !Number.isInteger(n) || n < 0) return { ok: false, error: `bad thread "${raw.slice(0, 60)}": use <id>:<comment count>[:r]` };
+    if (!THREAD_RE.test(id) || id === '__proto__' || !Number.isInteger(n) || n < 0) return { ok: false, error: `bad thread "${raw.slice(0, 60)}": use <id>:<comment count>[:r]` };
     threads[id] = { n, resolved };
   }
   return { ok: true, threads };
@@ -159,7 +165,7 @@ export function parseThreads(str) {
 export function diffThreads(seen, threads) {
   const changed = [];
   for (const [id, t] of Object.entries(threads)) {
-    const p = seen?.[id];
+    const p = seen && Object.hasOwn(seen, id) ? seen[id] : null;
     if (!p) changed.push({ threadId: id, n: t.n, reason: 'new' });
     else if (t.n > p.n) changed.push({ threadId: id, n: t.n, reason: 'more' });
     else if (p.resolved && !t.resolved) changed.push({ threadId: id, n: t.n, reason: 'reopened' });
@@ -174,9 +180,9 @@ export function diffThreads(seen, threads) {
  */
 export function applySweep(e, threads, now, cfg = {}, { failed = false } = {}) {
   const s = settingsOf(cfg);
-  const first = e.lastSweepAt == null;
+  const first = !e.baselined && Object.keys(e.seen ?? {}).length === 0;   // a failed read sets lastSweepAt but is no baseline
   const changed = failed ? [] : diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
-  if (!failed) { e.seen = threads; if (changed.length) e.touchedAt = now; }
+  if (!failed) { e.seen = threads; e.baselined = true; if (changed.length) e.touchedAt = now; }
   e.lastSweepAt = now;
   e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, s.maxPollMin);
   return changed;
