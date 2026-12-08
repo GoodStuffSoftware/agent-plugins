@@ -61,6 +61,7 @@ import { askDue, askPairHash, askDayStamp, restartPending, collectItems } from '
 import { routeFor, homeRunning } from './home/route.mjs';
 import { readAck } from './home/state.mjs';
 import { homeCommand } from './home/cmd.mjs';
+import { commentsCommand } from './home/comments-cmd.mjs';
 import { readHookInput } from './home/hook.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
@@ -1589,6 +1590,23 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'comments.relay') {   // 0.7.0: false = no registration of watch-refused artifacts, no comments-due item
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config comments.relay <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ comments: { relay: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'comments.pollMin' || key === 'comments.maxPollMin') {
+    const max = key === 'comments.pollMin' ? 240 : 1440;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from 1 to ${max}.`); process.exit(2); }
+    saveConfig({ comments: { [key.slice(9)]: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
     const urls = value.split(/[\s,]+/).filter(Boolean);
     if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
@@ -1639,7 +1657,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
   process.exit(2);
 }
 
@@ -1773,6 +1791,19 @@ if (cmd === 'home') {
   } catch (e) {
     log(`home ${process.argv[3]} failed: ${e?.stack || e}`);
     console.error(`home ${process.argv[3]} failed: ${e?.message || e}`);
+    code = 1;
+  }
+  process.exit(code);
+}
+
+// `comments <watch|unwatch|list|seen>` (0.7.0): the cross-org comment relay registry. Needs neither rclone nor `enabled`. Usage: COMMENTS_USAGE in home/comments-cmd.mjs.
+if (cmd === 'comments') {
+  let code = 0;
+  try {
+    code = await commentsCommand(process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : 'list', process.argv.slice(process.argv[3] && !process.argv[3].startsWith('--') ? 4 : 3), { ctx: makeCtx(), cfg: loadConfig(), log });
+  } catch (e) {
+    log(`comments ${process.argv[3]} failed: ${e?.stack || e}`);
+    console.error(`comments ${process.argv[3]} failed: ${e?.message || e}`);
     code = 1;
   }
   process.exit(code);

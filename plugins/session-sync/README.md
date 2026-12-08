@@ -230,6 +230,16 @@ Before 0.6.0 every session was told about missing artifacts, connectors and swit
 
 **Waking the home.** The home runs `home wait` in the background; it exits when a new item appears, which wakes the chat, and the chat starts it again. If the home is set but its waiter is not running (the app restarted), the next interactive session you use after a new item appears wakes it silently with a message, once per item set. If no home exists (none set, or its chat is archived or gone), that session offers one card to start a session-sync chat, once per item set and at most once per 24 hours. Without those app tools (the terminal), it says in one line where the home chat is, or how to make one.
 
+**Comments on artifacts the app's account does not own.** The app runs as one claude.ai account at a time. For an artifact the other account owns (shared with you as Editor), `ArtifactComments watch` is refused, so comments never wake the session that uses it. When a session's watch is refused, a hook registers that session (`accounts/comment-watch.json`) and tells it, in context only, that session-sync relays new comments to it. The home chat then reads each due artifact with `ArtifactComments read`, records the threads with `comments seen`, and sends the registered sessions a short message that names the artifact and thread ids, never the comment text. The first sweep reports open threads that already exist once and treats resolved threads as the baseline. A sweep is due every `comments.pollMin` minutes (default 10), backing off to `comments.maxPollMin` (default 60) while nothing changes; `config comments.relay false` turns it off. `comments list` shows what is registered; `comments seen --failed` records a failed read. The `home` skill has the steps.
+
+Limits of the relay:
+
+- Latency is one sweep interval: 10 minutes, backing off to 60 when quiet.
+- Each sweep is one home-chat turn. With no home, or a dead one, nothing is swept (the offer card covers it).
+- Only artifacts this account can read are swept (shared with Editor access). An artifact the other account owns and never shared cannot be read at all.
+- Reply and resolve work only on threads a writer has sent to Claude; plain comments can only be read.
+- When the app runs as the owner account, the session can watch natively. The relay keeps working anyway, and a duplicate wake is harmless: the target re-reads and finds nothing new.
+
 ## Remote Control after a restart
 
 After any restart of the Claude desktop app, Remote Control is off for every Code session, and after an account switch the CLI can reattach to a link that was made in a cross-account fallback (a random name that a rename never reaches). From 0.5.4 (Windows; macOS and Linux do nothing) the plugin repairs both, with the same background watcher that follows account switches. It also runs with one account that was never linked, and the relink and the restore in steps 1 and 2 never write while Claude runs (the live relink below writes only to a transcript whose CLI is not running).

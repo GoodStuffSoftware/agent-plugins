@@ -345,7 +345,7 @@ test('N19 config keys: artifactShare.enabled and artifactShare.email are saved a
 
 test('N20 the hooks file registers capture on PostToolUse (matcher Artifact) and wake on UserPromptSubmit, both short', () => {
   const hooks = JSON.parse(readFileSync(join(HERE, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const post = hooks.PostToolUse;
+  const post = hooks.PostToolUse.filter((g) => g.matcher === 'Artifact');   // 0.7.0 adds a separate ArtifactComments entry
   assert.equal(post.length, 1);
   assert.equal(post[0].matcher, 'Artifact');
   assert.deepEqual(post[0].hooks[0].args.slice(1), ['capture']);

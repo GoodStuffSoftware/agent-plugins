@@ -124,6 +124,18 @@ export function crossOrgSettings(cfg = {}) {
 }
 
 /**
+ * The comment relay (0.7.0, lib/home/comments.mjs): `relay` (default true; false = no registration, no due item), `pollMin` (default 10, 1-240: how long after a
+ * sweep the next one is due) and `maxPollMin` (default 60, 1-1440: the backoff ceiling while nothing changes; never below pollMin). A bad value falls back.
+ */
+export const COMMENTS_DEFAULTS = Object.freeze({ relay: true, pollMin: 10, maxPollMin: 60 });
+export function commentsSettings(cfg = {}) {
+  const raw = cfg?.comments && typeof cfg.comments === 'object' ? cfg.comments : {};
+  const int = (v, lo, hi, d) => { const n = typeof v === 'number' ? v : NaN; return Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
+  const pollMin = int(raw.pollMin, 1, 240, COMMENTS_DEFAULTS.pollMin);
+  return { relay: raw.relay === undefined ? COMMENTS_DEFAULTS.relay : raw.relay !== false, pollMin, maxPollMin: Math.max(pollMin, int(raw.maxPollMin, 1, 1440, COMMENTS_DEFAULTS.maxPollMin)) };
+}
+
+/**
  * The home chat (0.6.0, lib/home/*): `routing` (default true; false = legacy, every session is told what is waiting as before), `pollSec` (default 60,
  * 1-600: how often `home wait` looks; the waiter counts as running for 3 polls, at least 3 minutes) and `waitMaxMin` (default 480, 1-1440: how long one `home wait` runs). A bad value falls back to the default.
  */
@@ -196,6 +208,8 @@ export const DEFAULTS = Object.freeze({
   crossOrg: CROSS_ORG_DEFAULTS,
   // The one session-sync chat of this machine (see homeSettings; edit config.json: home.routing|pollSec|waitMaxMin).
   home: HOME_DEFAULTS,
+  // The comment relay for artifacts this account cannot watch (see commentsSettings; `config comments.relay|pollMin|maxPollMin`).
+  comments: COMMENTS_DEFAULTS,
 });
 
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
@@ -209,6 +223,7 @@ export function loadConfig() {
   cfg.pluginMirror = pluginMirrorSettings(file);
   cfg.crossOrg = crossOrgSettings(file);
   cfg.home = homeSettings(file);
+  cfg.comments = commentsSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
@@ -238,6 +253,7 @@ export function saveConfig(patch) {
   if (patch.connectorParity && typeof patch.connectorParity === 'object') next.connectorParity = { ...(current.connectorParity && typeof current.connectorParity === 'object' ? current.connectorParity : {}), ...patch.connectorParity };
   if (patch.pluginMirror && typeof patch.pluginMirror === 'object') next.pluginMirror = { ...(current.pluginMirror && typeof current.pluginMirror === 'object' ? current.pluginMirror : {}), ...patch.pluginMirror };
   if (patch.home && typeof patch.home === 'object') next.home = { ...(current.home && typeof current.home === 'object' ? current.home : {}), ...patch.home };
+  if (patch.comments && typeof patch.comments === 'object') next.comments = { ...(current.comments && typeof current.comments === 'object' ? current.comments : {}), ...patch.comments };
   if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
   // Never persist derived fields
   delete next.remoteFrom;
@@ -298,6 +314,7 @@ export function describeConfig(cfg = loadConfig()) {
     pluginMirror: pluginMirrorSettings(cfg),
     crossOrg: crossOrgSettings(cfg),
     home: homeSettings(cfg),
+    comments: commentsSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),
