@@ -424,6 +424,41 @@ export function takeClaim(claim, now) {
   } catch { return false; } finally { try { unlinkSync(guard); } catch { /* ignore */ } }
 }
 
+/** The queue's open entries (pending or invited) and those old enough to act on (MIN_AGE_MS). null when there is no queue folder. Read only. */
+function openEntries(dir, now) {
+  let names;
+  try { names = readdirSync(dir); } catch { return null; }
+  const open = [];
+  for (const n of names) {
+    const m = ENTRY_RE.exec(n);
+    const e = m ? readEntry(dir, m[1]) : null;
+    if (e && e.id === m[1] && (e.status === 'pending' || e.status === 'invited')) open.push(e);
+  }
+  return { names, open, aged: open.filter((e) => now - Date.parse(e.updatedAt ?? e.createdAt) >= MIN_AGE_MS) };
+}
+
+/**
+ * 0.6.0 peek: the entries the wake would work on, WITHOUT the claim, the wake budget (MAX_WAKES) or the session check, and without writing anything.
+ * Every aged open entry counts (a parked one, and an invited one no reachable browser can accept, are the ones that need the user's link).
+ * Same gates as the wake: the feature is on and both emails are configured. `o.active` (the app's account, sync) only decides `due`.
+ * @returns {{id:string, status:string, title:string, needsUser:boolean, due:boolean}[]}
+ */
+export function peek(o = {}) {
+  const dir = o.dir ?? QUEUE_DIR;
+  const now = o.now ?? Date.now();
+  const q = openEntries(dir, now);
+  if (!q || !q.aged.length) return [];
+  if (!featureOn(o.cfg, o.stateDir)) return [];
+  const emails = o.cfg?.artifactShare?.emails ?? {};
+  if (new Set(Object.values(emails).map((v) => String(v).toLowerCase())).size < 2) return [];
+  const share = o.share ?? readShareState(dir);
+  return q.aged.map((e) => {
+    const workable = o.active ? workBrowsers(e, { emails, share, active: o.active, now }).length > 0 : false;
+    const parked = isParked(e);
+    return { id: e.id, status: e.status, title: e.title || '(untitled)', needsUser: parked || (e.status === 'invited' && !workable), due: workable && !parked && !inBackoff(e, now) };
+  }).sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
 /**
  * Decide whether this prompt's session should be told to share, and take the claim if so. A session acts when a browser it can reach
  * can make progress (workBrowsers): the owner's browser for a pending entry, the receiver's for an invited one. There is no account
@@ -437,16 +472,10 @@ export function takeClaim(claim, now) {
 export async function wake(o = {}) {
   const dir = o.dir ?? QUEUE_DIR;
   const now = o.now ?? Date.now();
-  let names;
-  try { names = readdirSync(dir); } catch { return { act: false, reason: 'no-queue' }; }
-  const open = [];
-  for (const n of names) {
-    const m = ENTRY_RE.exec(n);
-    const e = m ? readEntry(dir, m[1]) : null;
-    if (e && e.id === m[1] && (e.status === 'pending' || e.status === 'invited')) open.push(e);
-  }
+  const q = openEntries(dir, now);
+  if (!q) return { act: false, reason: 'no-queue' };
+  const { names, open, aged } = q;
   if (!open.length) return { act: false, reason: 'nothing-pending' };
-  const aged = open.filter((e) => now - Date.parse(e.updatedAt ?? e.createdAt) >= MIN_AGE_MS);
   if (!aged.length) return { act: false, reason: 'too-new' };
   if (!featureOn(o.cfg, o.stateDir)) return { act: false, reason: 'disabled' };
   const emails = o.cfg?.artifactShare?.emails ?? {};

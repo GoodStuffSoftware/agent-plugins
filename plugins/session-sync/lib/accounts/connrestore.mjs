@@ -188,22 +188,50 @@ export async function restoreWake(o = {}) {
   return d;
 }
 
-async function restoreDecide(o) {
+/** The cheap first half of the decision: the feature is on, two sets exist, some account lacks something. {sets, waivers} or {act:false, reason}. Read only. */
+function restoreLevel(o) {
   const ctx = o.ctx;
-  const now = o.now ?? ctx.now();
   if (o.cfg?.connectorParity?.enabled === false) return { act: false, reason: 'disabled' };
   const sets = o.sets ?? readSets(ctx);
-  const accts = Object.keys(sets.accounts);
-  if (accts.length < 2) return { act: false, reason: 'no-sets' };
+  if (Object.keys(sets.accounts).length < 2) return { act: false, reason: 'no-sets' };
   const waivers = readWaivers(ctx);
-  // the cheap exit first: no account lacks anything, so the app's own account is never looked up
-  if (!accts.some((a) => missingFor(sets, waivers, a).length)) return { act: false, reason: 'level' };
-  const active = lower(o.active !== undefined ? o.active : await activeAccount());
+  if (!Object.keys(sets.accounts).some((a) => missingFor(sets, waivers, a).length)) return { act: false, reason: 'level' };
+  return { sets, waivers };
+}
+
+/** The second half, for the app's account: its settled set and what it lacks. {mine, missing} or {act:false, reason}. Read only. */
+function restoreLacking(sets, waivers, active) {
   const mine = active ? sets.accounts[active] : null;
   if (!mine) return { act: false, reason: 'no-active-set' };
   if (!mine.settled || mine.withheld) return { act: false, reason: 'unconfirmed-set' };        // a short capture would list connectors the account has
   const missing = missingFor(sets, waivers, active);
   if (!missing.length) return { act: false, reason: 'level' };
+  return { mine, missing };
+}
+
+/**
+ * 0.6.0 peek: what the active account lacks (waived left out), without the switch, claim, wake-budget or browser-pane gates and without writing
+ * anything. o: { ctx, cfg, sets, active (lower-case account id, sync) }. [{name, key}], sorted by key; [] when there is nothing.
+ */
+export function restorePeek(o = {}) {
+  const lv = restoreLevel(o);
+  if (lv.act === false) return [];
+  const lk = restoreLacking(lv.sets, lv.waivers, lower(o.active));
+  if (lk.act === false) return [];
+  return lk.missing.map((m) => ({ name: m.name, key: m.key })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+async function restoreDecide(o) {
+  const ctx = o.ctx;
+  const now = o.now ?? ctx.now();
+  const lv = restoreLevel(o);
+  if (lv.act === false) return lv;
+  const { sets, waivers } = lv;
+  // the cheap exit first: no account lacks anything, so the app's own account is never looked up
+  const active = lower(o.active !== undefined ? o.active : await activeAccount());
+  const lk = restoreLacking(sets, waivers, active);
+  if (lk.act === false) return lk;
+  const { mine, missing } = lk;
 
   const sw = latestSwitchTo(ctx, active);
   const switchAt = sw.at;

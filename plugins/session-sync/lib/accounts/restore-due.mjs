@@ -147,12 +147,23 @@ export function noteAfterSwitchSkip(acc, sid, now = Date.now()) {
   } catch { /* the next prompt looks again */ }
 }
 
-/** Take the nudge for the newest switch: returns the switch ms for exactly one caller (exclusive create), else null. Never throws. */
-export function claimAfterSwitchNudge(acc, now = Date.now(), sid = '') {
+/**
+ * The newest switch (ms) when the post-switch check is still open: within AFTER_SWITCH_NUDGE_MS and no done mark. Pure (0.6.0 peek, shared with the claim below:
+ * the told claim is a rate limit, not a record that the work was done). Else null. Never throws.
+ */
+export function afterSwitchOpen(acc, now = Date.now()) {
   try {
     const sw = newestSwitchMs(acc);
     if (!sw || now - sw > AFTER_SWITCH_NUDGE_MS) return null;
-    if (exists(afterSwitchDoneFile(acc, sw))) return null;
+    return exists(afterSwitchDoneFile(acc, sw)) ? null : sw;
+  } catch { return null; }
+}
+
+/** Take the nudge for the newest switch: returns the switch ms for exactly one caller (exclusive create), else null. Never throws. */
+export function claimAfterSwitchNudge(acc, now = Date.now(), sid = '') {
+  try {
+    const sw = afterSwitchOpen(acc, now);
+    if (!sw) return null;
     mkdirSync(acc, { recursive: true });
     try { writeFileSync(afterSwitchToldFile(acc, sw), JSON.stringify({ v: 1, sw, at: now, sid: sid ? String(sid).slice(0, 64) : null }), { flag: 'wx' }); } catch { return null; }
     return sw;

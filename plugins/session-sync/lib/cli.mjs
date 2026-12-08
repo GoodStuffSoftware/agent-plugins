@@ -57,6 +57,7 @@ import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitc
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
 import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
+import { askDue, askPairHash, askDayStamp, restartPending } from './home/items.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -501,9 +502,7 @@ const askText = (n, ids) => 'session-sync: '
 
 /** `ask-claim-<pairhash>-<YYYYMMDD>`: created with `wx`, so two sessions starting together ask once. */
 function claimAsk(ctx, pend) {
-  const hash = createHash('sha1').update(pend.join(',')).digest('hex').slice(0, 10);
-  const day = new Date(ctx.now()).toISOString().slice(0, 10).replace(/-/g, '');
-  const file = accPath(ctx, `ask-claim-${hash}-${day}`);
+  const file = accPath(ctx, `ask-claim-${askPairHash(pend)}-${askDayStamp(ctx.now())}`);
   try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'wx')); return true; } catch { return false; }
 }
 
@@ -514,8 +513,8 @@ function claimAsk(ctx, pend) {
  */
 function claimRestartNotice(ctx, state, group) {
   const out = [];
-  const known = new Set((state.group ?? []).map((k) => String(k).split('/')[0]));   // a new org of an account that is already linked needs no notice
-  for (const a of new Set(group.filter((f) => !known.has(f.acct)).map((f) => f.acct))) {
+  // a new org of an account that is already linked needs no notice (restartPending, shared with the home peek)
+  for (const a of restartPending(ctx, state, group)) {
     const file = accPath(ctx, `restart-notice-${a.slice(0, 8)}`);
     try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'wx')); out.push(a); } catch { /* told already */ }
   }
@@ -564,10 +563,7 @@ async function accountsHookStepInner(parts) {
       log(`accounts: accountLink=auto, ${pend.length} pair(s) answered yes`);
     } else {
       const now = ctx.now();
-      const due = pend.some((k) => {
-        const p = state.pairs?.[k];
-        return (p?.askCount ?? 0) < 3 && (!p?.askedAt || now - Date.parse(p.askedAt) > 7 * 24 * 3600 * 1000);
-      });
+      const due = askDue(state, pend, now);
       if (due && claimAsk(ctx, pend)) {
         state.pairs ||= {};
         for (const k of pend) { const p = (state.pairs[k] ||= {}); p.askedAt = new Date(now).toISOString(); p.askCount = (p.askCount ?? 0) + 1; }
