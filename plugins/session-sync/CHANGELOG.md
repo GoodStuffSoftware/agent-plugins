@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.30 - 2026-12-08
+
+### Changed
+
+* **session-sync:** per-session connector notices are filtered by the session's own tool use. The reconnect notice, the after-switch session step (`accounts after-switch --session <id>` now returns `usedConnectors`) and the SessionStart stale line name only connectors the session's transcript actually calls (by any id the connector has had, or its `claude_ai_` name); a session that uses none gets nothing. `accounts connector-stale` lists only such sessions by default and counts the rest as hidden; `--all` lists every stale session. The SessionStart stale line no longer gives the account-level "has N of M". The account-level restore plan still requires full parity.
+
 ## 0.5.29 - 2026-12-06
 
 ### Fixed

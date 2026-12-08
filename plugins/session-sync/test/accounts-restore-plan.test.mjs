@@ -248,6 +248,11 @@ test('takeStaleReport: one line once per switch with the missing connectors and 
   for (const f of everyFile(w.r.acc)) assert.ok(!readFileSync(f, 'utf8').includes(SECRET), `${f} holds no secret`);
 });
 
+test('takeStaleReport: stale sessions that use none of the stale connectors give no line (the intersection is empty)', () => {
+  const w = stalePlace({ used: false });
+  assert.equal(takeStaleReport(w.ctx), null);
+});
+
 test('takeStaleReport: waits, without taking its claim, until the set is settled and has an event after the switch', () => {
   let w = stalePlace({ settled: false });
   assert.equal(takeStaleReport(w.ctx), null, 'unsettled');
