@@ -58,6 +58,7 @@ import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider
 import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
 import { askDue, askPairHash, askDayStamp, restartPending } from './home/items.mjs';
+import { homeCommand } from './home/cmd.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -1670,6 +1671,20 @@ if (cmd === 'rc-turn-end') {
     if (ctx.store) turnEndHook(ctx, input, { log });
   } catch (e) { try { log(`rc-turn-end failed: ${e?.message || e}`); } catch { /* ignore */ } }
   process.exit(0);
+}
+
+// `home <set|show|clear|check|ack|report|wait>` (0.6.0): the one session-sync chat of this machine. Needs neither rclone nor `enabled`;
+// `wait` runs for minutes, the rest returns at once. Usage: see HOME_USAGE in home/cmd.mjs (printed on an unknown subcommand).
+if (cmd === 'home') {
+  let code = 0;
+  try {
+    code = await homeCommand(process.argv[3] || 'show', process.argv.slice(4), { ctx: makeCtx(), cfg: loadConfig(), log });
+  } catch (e) {
+    log(`home ${process.argv[3]} failed: ${e?.stack || e}`);
+    console.error(`home ${process.argv[3]} failed: ${e?.message || e}`);
+    code = 1;
+  }
+  process.exit(code);
 }
 
 // `accounts ...` never needs rclone or `enabled`, so it is dispatched before those checks.
