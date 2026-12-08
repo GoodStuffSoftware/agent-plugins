@@ -1,0 +1,52 @@
+---
+description: Become this machine's session-sync chat (the "home") and handle every session-sync item in it: account switches, artifacts to share, connectors to restore, local connector entries, go-live results, link questions, restarts and reports from other sessions. Use when the user says "make this the session-sync chat" or "session-sync home", when a message from another session says session-sync has items to handle, when a `home wait` background command exits, or when this session was started from the session-sync offer card.
+---
+
+# The session-sync chat (home)
+
+One chat per machine hears about session-sync. Every other session stays silent about artifacts, connectors, switches and linking, and repairs its own connectors without telling its user. The plugin sends what needs attention to this chat. This skill is the procedure the home runs each time it is woken.
+
+Every command uses this prefix (it resolves the plugin root from where this skill is installed, so it works whichever account the app is signed in to; never write a per-account plugin path):
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
+```
+
+`<sid>` below is this session's id: the `session_id` of its hook input, or the `CLAUDE_CODE_SESSION_ID` environment variable (the commands read it when `--session` is left out). Add `--json` to `set`, `show`, `check`, `ack` and `report` for one JSON object.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `home set [--session <sid>]` | make this session the home (replaces an earlier home and says which) |
+| `home show` | the home, whether it is live (its chat exists, not archived) and whether its waiter runs, the open items and which are handled |
+| `home clear` | no home any more; the next session that sees an item offers a new one |
+| `home check [--session <sid>] [--json]` | in the home: takes the pending notices (go-live result, task connector report, local entry notice) and lists every open item with its kind and key |
+| `home ack [--keys k1,k2 \| --all]` | mark items handled so the waiter does not wake the home for them again (default: all current items) |
+| `home report --session <sid> [--needs-auth a,b] [--failed c] [--missing d]` | what another session could not repair; names only. No lists clears the session's report |
+| `home wait --session <sid> [--poll-sec 60] [--max-min 480]` | the waiter: polls, writes a heartbeat, exits with one JSON line when something new appears |
+
+## Steps
+
+1. **Take the role.** If this session is not the home (`home show` says another session, or none), run `home set`. Say nothing about it beyond one line when the user asked for it.
+2. **Look.** Run `home check --json`. `items` is the work list: `kind`, `key`, `summary`, `needsUser`. `text` holds the notices the check took. An empty list means nothing to do: go to step 5.
+3. **Handle each item by kind.**
+   - `after-switch`: run the `after-switch` skill (it ends with the done mark).
+   - `artifacts`: run the `share-artifacts` skill. An invited entry that needs the user's link goes to the user as that skill says.
+   - `restore-connectors`, `task-connectors`: run the `restore-connectors` skill. When config `connectorParity.autoRestore` is true, skip its ask and go on with the saved answers; its hard stops (passwords, codes, CAPTCHA, account chooser, provider consent, payment, admin prompts, the org) still go to the user.
+   - `session-report`: another session could not repair a connector. For a `needsAuth` or `missing` claude.ai connector, run the `restore-connectors` pane flow in reconnect mode; hard stops go to the user. For a `failed` name, one `reconnect_session_connector` call from the status tools; if it stays failed, say so in the report. A local entry that needs its sign-in goes to the user as "type /mcp in a new Code-tab session".
+   - `local-entry`, `link-ask`, `restart`, `go-live`: tell the user in one line each (the text from `check` has the wording). A link question is answered with `accounts answer yes|no` only when the user says so.
+4. **Report once.** One short block: only what needs the user (a password, a code, provider consent, payment, an account choice, a link to accept, a sign-in). When nothing needs the user, say nothing at all. Never paste connector urls, ids, tokens or headers.
+5. **Acknowledge.** Run `home ack --all` after the items are handled or handed to the user. An item left unacknowledged wakes the home again.
+6. **Re-arm the waiter.** Start it with Bash `run_in_background`:
+
+   ```bash
+   node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home wait --session <sid>
+   ```
+
+   Do this at the end of every run, and when the session start text says the waiter is not running. When the command exits it re-invokes this session with one JSON line. Run this skill again, then re-arm:
+   - `reason: "new"`: an item appeared. Handle it (steps 2 to 5).
+   - `reason: "moved"`: another session is the home now (or none). Do not re-arm. Say nothing.
+   - `reason: "timeout"`: nothing happened for the wait limit. Re-arm at once, no check needed.
+
+Never poll with loops or sleeps, and never message other sessions except as a skill says. If a relay message from another session woke this one, the steps are the same.

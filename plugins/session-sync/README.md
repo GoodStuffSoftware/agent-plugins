@@ -82,6 +82,10 @@ everything else.
 | `notifyMode` | how chatty routine (non-failure) toasts are: `first-run` (default — one toast ever, to confirm it's alive, then quiet), `all` (a toast every time), `failures` (never, only failures/conflicts show) |
 | `debounceMinutes` | hook-triggered pushes only: **defer** (never discard) if the last one succeeded within this many minutes (default `5`; `0` disables the wait). Several conversations ending together coalesce into one background push that runs when the window lapses — the request is recorded on disk, so even a machine shut down mid-wait retries it next session. Never applies to a manual `push`/`pull` — the sync skill's "push before switching machines" always runs immediately. |
 | `crossOrg.prompt` | the first-prompt notice after an account switch (0.5.28): `warn` (default), `block` or `off`. See "First prompt after a switch" below |
+| `home.routing` | the home chat (0.6.0): `true` (default) sends every session-sync notice to one chat; `false` tells every session, as before 0.6.0. See "Home chat" below |
+| `home.pollSec` | how often the home chat's waiter (`home wait`) looks for new items, in seconds (default `60`, 1 to 3600) |
+| `home.waitMaxMin` | how long one `home wait` runs before it exits and the home starts it again, in minutes (default `480`, 1 to 1440) |
+| `connectorParity.autoRestore` | the `restore-connectors` skill skips its once-per-switch ask and goes on with the saved answers (default `false`; the hard stops stay: passwords, codes, provider consent, payment, org and account choices) |
 | `rcRestore.enabled` | Remote Control restore after a restart of Claude (Windows; default `true`): relinks stale links and marks recent sessions so the app reconnects them at its next start. See "Remote Control after a restart" below |
 | `rcRestore.days` | only conversations active within this many days are looked at (default `3`, 1 to 90) |
 | `rcRestore.wake` | after the restart, the first prompt of one session wakes the rest, costing one model turn in each (default `true`; `false` keeps the relink and the free restore only) |
@@ -211,6 +215,20 @@ node lib/cli.mjs artifacts pane <email> [--browser chrome] [--account <id>]     
 node lib/cli.mjs artifacts chrome-unavailable                                                  # a run found Chrome not connected: back off 30 minutes
 node lib/cli.mjs artifacts forget <id>
 ```
+
+## Home chat (0.6.0)
+
+Before 0.6.0 every session was told about missing artifacts, connectors and switches, so the same notice came up in chat after chat. Now one chat per machine, the session-sync chat ("home"), hears about all of it and handles it with the `session-sync:home` skill. Every other session says nothing about session-sync.
+
+**What the home handles.** After-switch checks, artifacts to share, connectors to restore, task connector reports, local connector entries, go-live results, link questions, restarts and reports from other sessions. It tells you only what needs you: a password, a code, provider consent, payment, an account choice, a link to accept.
+
+**What other sessions do.** A session that used a connector before a switch still reconnects its failed connectors after the switch, silently. Anything it cannot fix (a sign-in, a missing connector) it passes on with `home report`, and the plugin puts it in the home's list. The old "open these sessions in the sidebar" line is gone; a stale session repairs itself the next time it is used. `accounts connector-stale` still lists them on request.
+
+**How a session picks its mode.** From its session id and the home record: the home itself gets the notices and a short banner at start (open items, and how to start its waiter); any other session is silent; with `home.routing false` every session behaves as in 0.5.x.
+
+**Set or clear the home.** In the chat you want, say "make this the session-sync chat" (the `home` skill runs `home set`). To move it, do the same in another chat; the old waiter exits. `session-sync home show` prints the home, whether it is live and running, and the open items; `home clear` removes it.
+
+**Waking the home.** The home runs `home wait` in the background; it exits when a new item appears, which wakes the chat, and the chat starts it again. If the home is set but its waiter is not running (the app restarted), the next interactive session you use after a new item appears wakes it silently with a message, once per item set. If no home exists (none set, or its chat is archived or gone), that session offers one card to start a session-sync chat, once per item set and at most once per 24 hours. Without those app tools (the terminal), it says in one line where the home chat is, or how to make one.
 
 ## Remote Control after a restart
 

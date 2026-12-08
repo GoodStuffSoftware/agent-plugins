@@ -6,6 +6,8 @@ description: Add the connectors an account is missing after (or before) an accou
 
 Connectors (Gmail, Drive, the Deckhand bus and so on) live on the claude.ai account and organization, not on the machine. After a switch to an account that lacks one, scheduled tasks and sessions run without it. session-sync computes the work list; this skill is the procedure that adds the connectors in a browser signed in as that account. The plugin itself calls no claude.ai API and drives no browser.
 
+In the home chat (0.6.0) this skill runs in the session-sync chat, called by the `home` skill; other sessions do not get the restore notice.
+
 ## Rules (read first)
 
 - **Drive the UI only.** Never call claude.ai APIs (fetch, curl, scripts) with the user's cookies or tokens. Never read the page's network log, request headers, cookies, local storage or tokens: they hold credentials and would land in your notes. Read visible page text and console errors only.
@@ -40,6 +42,8 @@ Add `--to <account>` to plan for an account that is not signed in yet (for examp
 - An item with `urlHidden` true or a null `url` has no address you may type (its URL held a secret). It can be added only if it is in the connector directory (search it from Settings > Connectors); if it is not, hand it to the user with its `getUrl` text. Never add it as a custom connector.
 
 ## 2. Ask once per switch (main session)
+
+**Auto restore (0.6.0).** When config `connectorParity.autoRestore` is true (`config connectorParity.autoRestore true`, default false), skip the ask: run step 3 with the saved answers, or with the defaults of a first run (one org only, no provider account, which means stop at every provider consent screen). The hard stops in step 3 are unchanged and still go to the user. In the home chat this is how the `home` skill runs this skill.
 
 **Standing approval skips the question.** When `saved.standing` is true, or `saved.approvedAt` is later than the last switch to this account, do not ask: run step 3 with the saved answers (`saved.orgName` is the org name, or "single" for single org only; `saved.providers` maps a provider to the account allowed at its consent screen, for example `google: <email>`). A provider with no saved account is "none: stop at every provider consent screen". The hard stops in step 3 still apply in full. A session-sync wake notice that says the user approved this switch means the same thing.
 
