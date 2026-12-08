@@ -1,5 +1,5 @@
 ---
-description: Become this machine's session-sync chat (the "home") and handle every session-sync item in it: account switches, artifacts to share, connectors to restore, local connector entries, go-live results, link questions, restarts and reports from other sessions. Use when the user says "make this the session-sync chat" or "session-sync home", when a message from another session says session-sync has items to handle, when a `home wait` background command exits, or when this session was started from the session-sync offer card.
+description: Become this machine's session-sync chat (the "home") and handle every session-sync item in it, such as account switches, artifacts to share, connectors to restore, local connector entries, go-live results, link questions, restarts and reports from other sessions. Use when the user says "make this the session-sync chat" or "session-sync home", when a message from another session says session-sync has items to handle, when a `home wait` background command exits, or when this session was started from the session-sync offer card.
 ---
 
 # The session-sync chat (home)
