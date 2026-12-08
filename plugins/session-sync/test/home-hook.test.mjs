@@ -70,6 +70,8 @@ test('offer: no home set: one start_session card per item set and at most one pe
   assert.match(t, /"Session-sync"/);
   assert.match(t, /Run the session-sync home skill: become this machine's session-sync chat and handle the open items/);
   assert.match(t, /at most one sentence/);
+  assert.match(t, /prompt "Run the session-sync home skill/, 'the card has a prompt');
+  assert.match(t, /background "session-sync keeps one chat per machine/, 'the card has a background');
   assert.match(t, /make this the session-sync chat/, 'the no-tool fallback line');
   assert.ok(!/—/.test(t), 'no em dash');
   assert.equal(accFiles(w, 'home-offer-').filter((n) => n !== 'home-offer-last').length, 1);
@@ -117,6 +119,18 @@ test('nothing for the home itself, a session the app does not list as interactiv
   putGoLive(legacy, 'gl1');
   assert.equal(hook(legacy, prompt(SID2)), '');
   assert.equal(accFiles(legacy, 'home-offer-').length, 0);
+});
+
+test('pruning: relay and offer claims and reports older than 7 days go when a session is evaluated; fresh ones and home-offer-last stay', () => {
+  const w = world();
+  mkdirSync(join(w.acc, 'session-reports'), { recursive: true });
+  const old = new Date(Date.now() - 8 * 24 * 3600 * 1000);
+  const mk = (rel, aged) => { const p = join(w.acc, rel); writeFileSync(p, ''); if (aged) utimesSync(p, old, old); return p; };
+  const gone = [mk('home-relay-oldoldoldoldold1', true), mk('home-offer-oldoldoldoldold2', true), mk(join('session-reports', `${uuid('f', 1)}.json`), true)];
+  const kept = [mk('home-relay-newnewnewnewnew1', false), mk('home-offer-last', true), mk(join('session-reports', `${uuid('f', 2)}.json`), false)];
+  hook(w, prompt(SID2));
+  for (const p of gone) assert.equal(existsSync(p), false, p);
+  for (const p of kept) assert.equal(existsSync(p), true, p);
 });
 
 test('nothing within 5 minutes of the last evaluation of the same session', () => {

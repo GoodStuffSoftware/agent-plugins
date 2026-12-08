@@ -6,7 +6,7 @@ import './sandbox-env.mjs';   // must stay the first import: a run without --imp
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { cworld, cleanupWorlds, CLI, waitFor } from './fixtures/cliworld.mjs';
 import { uuid } from './fixtures/store.mjs';
@@ -241,6 +241,62 @@ test('wait: exits with reason moved when home.json names another session, and wh
 
   const notHome = run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '5']);   // no home at all: moved at once
   assert.deepEqual(JSON.parse(notHome.stdout.trim().split('\n').pop()), { reason: 'moved', home: null });
+});
+
+test('wait: the same item set does not exit new twice, and a different set waits out --gap-sec', async () => {
+  const w = world();
+  run(w, ['set', '--session', HOME_SID]);
+  putGoLive(w, 'gl1');
+  const first = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '1']).stdout.trim().split('\n').pop());
+  assert.equal(first.reason, 'new');
+  assert.equal(JSON.parse(readFileSync(join(w.acc, 'home-wait.json'), 'utf8')).fp, first.fp);
+  const again = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']).stdout.trim().split('\n').pop());
+  assert.equal(again.reason, 'timeout', 'the same set (not acked) does not wake the home again');
+  putGoLive(w, 'gl2');
+  const gapped = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']).stdout.trim().split('\n').pop());
+  assert.equal(gapped.reason, 'timeout', 'a different set inside the default 60 s gap waits');
+  const open = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '1', '--gap-sec', '0.1']).stdout.trim().split('\n').pop());
+  assert.equal(open.reason, 'new', '--gap-sec 0.1 lets the different set through');
+  assert.notEqual(open.fp, first.fp);
+  run(w, ['ack', '--all']);
+  run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '0.03']);
+  assert.equal(existsSync(join(w.acc, 'home-wait.json')), false, 'no fresh items: the guard is cleared');
+});
+
+test('wait: another live waiter of this home: exits already-running at once and leaves its heartbeat alone; wait takes the relay claim on new', () => {
+  const w = world();
+  run(w, ['set', '--session', HOME_SID]);
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(aliveFile(w), JSON.stringify({ cliSessionId: HOME_SID, pid: process.pid, at: Date.now(), pollSec: 60 }));
+  const r = run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '1']);
+  assert.deepEqual(JSON.parse(r.stdout.trim().split('\n').pop()), { reason: 'already-running', pid: process.pid });
+  assert.equal(JSON.parse(readFileSync(aliveFile(w), 'utf8')).pid, process.pid, 'the other waiter\'s heartbeat is untouched');
+  unlinkSync(aliveFile(w));
+  putGoLive(w);
+  const n = JSON.parse(run(w, ['wait', '--session', HOME_SID, '--poll-sec', '0.1', '--max-min', '1']).stdout.trim().split('\n').pop());
+  assert.equal(n.reason, 'new');
+  assert.ok(existsSync(join(w.acc, `home-relay-${n.fp}`)), 'the new exit took the relay claim of its item set');
+});
+
+test('check: the home takes the relay claim of the open item set; another session does not', () => {
+  const w = world();
+  run(w, ['set', '--session', HOME_SID]);
+  putGoLive(w);
+  const relays = () => readdirSync(w.acc).filter((n) => n.startsWith('home-relay-'));
+  runJson(w, ['check', '--session', SID2]);
+  assert.deepEqual(relays(), []);
+  const c = runJson(w, ['check', '--session', HOME_SID]);
+  assert.deepEqual(relays(), [`home-relay-${c.fp}`]);
+});
+
+test('report: repeated flags, quoted values with spaces and unquoted words all give whole names ("Google Drive")', () => {
+  const w = world();
+  const rep = (args) => runJson(w, ['report', '--session', HOME_SID, ...args]).report;
+  assert.deepEqual(rep(['--needs-auth', 'Google Drive,Gmail']).needsAuth, ['Gmail', 'Google Drive'], 'one quoted value, comma list');
+  assert.deepEqual(rep(['--needs-auth', 'Google Drive', '--needs-auth', 'Gmail']).needsAuth, ['Gmail', 'Google Drive'], 'repeated flag');
+  assert.deepEqual(rep(['--needs-auth', 'Google', 'Drive,Gmail']).needsAuth, ['Gmail', 'Google Drive'], 'unquoted words join up to the next flag');
+  const r = rep(['--failed', 'Notion', '--missing', 'Google Drive']);
+  assert.deepEqual([r.failed, r.missing], [['Notion'], ['Google Drive']]);
 });
 
 test('unknown subcommand prints the usage and exits 2', () => {

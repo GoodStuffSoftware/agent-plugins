@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { routeFor, homeLive, homeRunning, homeRecord, ALIVE_MS } from '../lib/home/route.mjs';
+import { routeFor, homeLive, homeRunning, homeRecord, ALIVE_MS, aliveWindowMs } from '../lib/home/route.mjs';
 import { writeHome, writeAlive, readHome, aliveFile } from '../lib/home/state.mjs';
 import { makeRoot, addFolder, putRecord, uuid, recordId } from './fixtures/store.mjs';
 
@@ -103,6 +103,21 @@ test('running: a fresh heartbeat of a live process for this home; stale, dead pi
   assert.equal(homeRunning(w.ctx, home, now), false, 'a heartbeat from the future is not trusted');
   writeFileSync(aliveFile(w.ctx), 'garbage');
   assert.equal(homeRunning(w.ctx, home, now), false);
+});
+
+test('running: the fresh window is 3 polls of the heartbeat (never under 3 minutes), so a long poll interval is not stale between beats', () => {
+  const w = world();
+  setHome(w);
+  const home = readHome(w.ctx);
+  const now = w.ctx.now();
+  writeAlive(w.ctx, HOME_SID, now - 5 * 60 * 1000, 120);    // beat 5 minutes ago, polls every 2 minutes: window 6 minutes
+  assert.equal(homeRunning(w.ctx, home, now), true);
+  writeAlive(w.ctx, HOME_SID, now - 5 * 60 * 1000, 60);     // polls every minute: window 3 minutes
+  assert.equal(homeRunning(w.ctx, home, now), false);
+  writeAlive(w.ctx, HOME_SID, now - 5 * 60 * 1000);         // no poll interval recorded: the 3 minute floor
+  assert.equal(homeRunning(w.ctx, home, now), false);
+  assert.equal(aliveWindowMs(600), 30 * 60 * 1000);
+  assert.equal(aliveWindowMs(10), ALIVE_MS);
 });
 
 test('detail: routeFor returns live and running together', () => {

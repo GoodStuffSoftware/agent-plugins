@@ -268,3 +268,10 @@ test('hook: a due session gets one additionalContext once; the second prompt pri
   r = run({ session_id: sid2, prompt: 'hello' });
   assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
 });
+
+test('0.6.0: the silent reconnect text tells the session to quote each home report value (names like "Google Drive")', () => {
+  const t = reconnectInstruction({ silent: true, expected: ['Google Drive', 'Gmail'], sid: '11111111-1111-4111-8111-111111111111', cli: '/x/cli.mjs' });
+  assert.match(t, /home report --session 11111111-1111-4111-8111-111111111111 --needs-auth <names>/);
+  assert.match(t, /Quote the value of each flag/);
+  assert.match(t, /--needs-auth "Google Drive,Gmail"/);
+});
