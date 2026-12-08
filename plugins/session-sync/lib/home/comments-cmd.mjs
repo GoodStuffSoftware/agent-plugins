@@ -12,7 +12,7 @@ import { join, dirname } from 'node:path';
 import { SID_RE } from './state.mjs';
 import { lookupRecord } from './cmd.mjs';
 import {
-  readRegistry, writeRegistry, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale,
+  readRegistry, writeRegistry, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale,
 } from './comments.mjs';
 
 export const COMMENTS_USAGE = 'usage: comments watch <url> --session <cliId> [--local <local_id>] | unwatch <url> --session <cliId> | list | seen <url> --threads "<id>:<n>[:r],..." [--failed]   (add --json for one JSON object)';
@@ -29,13 +29,15 @@ async function queueInfo(ctx, id) {
 /** Register a session for an artifact: the cli id, the app's local id (the lookup `home set` uses), title and owner from the queue. Returns {entry, added}. */
 async function register(ctx, cfg, { id, cliId, localId = null }) {
   const now = ctx.now();
-  const reg = readRegistry(ctx);
   const q = await queueInfo(ctx, id);
   let local = localId;
   if (!local) { try { local = lookupRecord(ctx, cliId).localId; } catch { local = null; } }
-  const r = addWatch(reg, { id, title: q.title, ownerAccount: q.ownerAccount, cliId, localId: local, now, pollMin: settingsOf(cfg).pollMin });
-  writeRegistry(ctx, reg);
-  return r;
+  return withRegistryLock(ctx, () => {
+    const reg = readRegistry(ctx);
+    const r = addWatch(reg, { id, title: q.title, ownerAccount: q.ownerAccount, cliId, localId: local, now, pollMin: settingsOf(cfg).pollMin });
+    writeRegistry(ctx, reg);
+    return r;
+  });
 }
 
 /**
@@ -51,8 +53,8 @@ export async function commentsHookText(ctx, input, { cfg = {}, log = () => {} } 
     const cliId = typeof input.session_id === 'string' ? input.session_id.toLowerCase() : '';
     if (!id || !SID_RE.test(cliId)) return '';
     if (ti.on === false || String(ti.on).toLowerCase() === 'false') {
-      const reg = readRegistry(ctx);
-      if (removeWatch(reg, id, cliId)) { writeRegistry(ctx, reg); log(`comments: session ${cliId.slice(0, 8)} stopped watching ${id}`); }
+      const removed = withRegistryLock(ctx, () => { const reg = readRegistry(ctx); const ok = removeWatch(reg, id, cliId); if (ok) writeRegistry(ctx, reg); return ok; });
+      if (removed) log(`comments: session ${cliId.slice(0, 8)} stopped watching ${id}`);
       return '';
     }
     if (!settingsOf(cfg).relay) return '';
@@ -97,19 +99,21 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
       emit({ ok: true, relay: s.relay, entry: r.entry, added: r.added }, `Registered ${cliId.slice(0, 8)} for ${r.entry.url}${s.relay ? '' : ' (comments.relay is false: nothing is relayed until it is turned on)'}.`);
       return 0;
     }
-    const reg = readRegistry(ctx);
-    const removed = removeWatch(reg, id, cliId);
-    if (removed) writeRegistry(ctx, reg);
+    const removed = withRegistryLock(ctx, () => { const reg = readRegistry(ctx); const ok = removeWatch(reg, id, cliId); if (ok) writeRegistry(ctx, reg); return ok; });
     log(`comments unwatch: ${cliId.slice(0, 8)} -> ${id} (${removed ? 'removed' : 'was not registered'})`);
     emit({ ok: true, removed }, removed ? `Stopped relaying ${urlOf(id)} to ${cliId.slice(0, 8)}.` : 'That session was not registered for that artifact.');
     return 0;
   }
 
   if (sub === 'list') {
-    const reg = readRegistry(ctx);
-    const before = JSON.stringify(reg.artifacts);
-    const { dropped } = pruneRegistry(reg, now, (sess) => stateOf(ctx, sess));
-    if (dropped.length || JSON.stringify(reg.artifacts) !== before) { writeRegistry(ctx, reg); if (dropped.length) log(`comments list: pruned ${dropped.join(', ')}`); }
+    const { reg, dropped } = withRegistryLock(ctx, () => {
+      const reg = readRegistry(ctx);
+      const before = JSON.stringify(reg.artifacts);
+      const { dropped } = pruneRegistry(reg, now, (sess) => stateOf(ctx, sess));
+      if (dropped.length || JSON.stringify(reg.artifacts) !== before) writeRegistry(ctx, reg);
+      return { reg, dropped };
+    });
+    if (dropped.length) log(`comments list: pruned ${dropped.join(', ')}`);
     const due = new Set(dueEntries(reg, now, cfg).map((e) => e.artifactId));
     const entries = Object.values(reg.artifacts).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1)).map((e) => ({
       artifactId: e.artifactId, url: e.url, title: e.title, ownerAccount: e.ownerAccount, sessions: e.sessions, threads: Object.keys(e.seen).length,
@@ -126,12 +130,17 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
     const failed = has('--failed');
     const parsed = failed ? { ok: true, threads: {} } : (flag('threads') !== undefined || has('--threads') ? parseThreads(flag('threads') ?? '') : { ok: false, error: 'comments seen: --threads "<id>:<n>[:r],..." is required (an empty "" means no threads), or --failed when the read failed.' });
     if (!parsed.ok) return fail(parsed.error);
-    const reg = readRegistry(ctx);
-    const e = reg.artifacts[id];
-    if (!e) { emit({ ok: false, error: 'not-registered', url: urlOf(id) }, `${urlOf(id)} is not registered.`); return 1; }
-    for (const sess of e.sessions) if (!sess.localId) stateOf(ctx, sess);
-    const changed = applySweep(e, parsed.threads, now, cfg, { failed });
-    writeRegistry(ctx, reg);
+    const res = withRegistryLock(ctx, () => {
+      const reg = readRegistry(ctx);
+      const e = reg.artifacts[id];
+      if (!e) return null;
+      for (const sess of e.sessions) if (!sess.localId) stateOf(ctx, sess);
+      const changed = applySweep(e, parsed.threads, now, cfg, { failed });
+      writeRegistry(ctx, reg);
+      return { e, changed };
+    });
+    if (!res) { emit({ ok: false, error: 'not-registered', url: urlOf(id) }, `${urlOf(id)} is not registered.`); return 1; }
+    const { e, changed } = res;
     const targets = changed.length ? e.sessions.map((x) => ({ localId: x.localId, cliId: x.cliId, title: e.title })) : [];
     log(`comments seen: ${id} ${failed ? 'read failed' : `${Object.keys(parsed.threads).length} thread(s), ${changed.length} changed`}; next in ${e.intervalMin} min`);
     emit({ ok: true, url: e.url, title: e.title, failed, changed, targets, intervalMin: e.intervalMin, nextDueAt: dueAtOf(e) },

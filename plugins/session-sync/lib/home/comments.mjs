@@ -9,7 +9,10 @@
  *                            seen:{<threadId>:{n, resolved}}, lastSweepAt|null, intervalMin, addedAt, touchedAt}}}
  */
 
-import { accPath, readJson, writeJsonAtomic } from '../accounts/state.mjs';
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { accPath, readJson, writeJsonAtomic, sleepSync } from '../accounts/state.mjs';
+import { pidAlive } from '../lock.mjs';
 
 export const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const URL_RE = /claude\.ai\/(?:code\/)?artifact\/([A-Za-z0-9_-]{6,64})/;
@@ -62,6 +65,37 @@ export function readRegistry(ctx) {
 }
 
 export function writeRegistry(ctx, reg) { writeJsonAtomic(commentWatchFile(ctx), { v: 1, artifacts: reg.artifacts }); }
+
+export const REG_LOCK_TTL_MS = 30_000;   // a read-modify-write is milliseconds: a lock older than this is a dead writer's
+export const REG_LOCK_WAIT_MS = 2_000;   // never block a hook longer than this: past it fn runs unlocked (a skipped write is worse than a missed lock)
+let regLockDepth = 0;
+/**
+ * Run fn (a read-modify-write of comment-watch.json) while holding accounts/comment-watch.lock: created exclusively (`wx`: one creator wins), holding
+ * pid and time, taken over when its owner is gone or it is older than 30 s. The hook, `comments seen` and `list`'s prune no longer drop each other's
+ * change. A held lock is waited out for up to 2 s (25 ms steps); after that fn runs unlocked rather than failing. Re-entrant within one process.
+ */
+export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = REG_LOCK_TTL_MS } = {}) {
+  if (regLockDepth > 0) return fn();
+  const file = accPath(ctx, 'comment-watch.lock');
+  let held = false;
+  try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
+  for (let waited = 0; ; waited += 25) {
+    try { writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
+      if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked
+    }
+    try {
+      const cur = JSON.parse(readFileSync(file, 'utf8'));
+      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > ttlMs) { try { unlinkSync(file); } catch { /* another writer took it over first */ } continue; }
+    } catch { try { if (Date.now() - statSync(file).mtimeMs > ttlMs) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
+    if (waited >= waitMs) break;
+    sleepSync(25);
+  }
+  regLockDepth++;
+  try { return fn(); } finally {
+    regLockDepth--;
+    if (held) { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } }
+  }
+}
 
 /**
  * Register a session for an artifact (creates the entry). `title` and `ownerAccount` come from the artifacts queue when known and fill an empty
@@ -135,11 +169,13 @@ export function diffThreads(seen, threads) {
 
 /**
  * Record a sweep: update `seen` (unless the read `failed`), `lastSweepAt` and the interval (a change resets it to pollMin; none, or a failure,
- * doubles it up to maxPollMin). Returns the changed threads. A failed read changes nothing else.
+ * doubles it up to maxPollMin). Returns the changed threads. A failed read changes nothing else. The first sweep of an entry (never swept) reports the open
+ * threads that already exist once (the session should learn of them) but takes resolved ones as the baseline: they are stored in `seen`, not reported.
  */
 export function applySweep(e, threads, now, cfg = {}, { failed = false } = {}) {
   const s = settingsOf(cfg);
-  const changed = failed ? [] : diffThreads(e.seen, threads);
+  const first = e.lastSweepAt == null;
+  const changed = failed ? [] : diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
   if (!failed) { e.seen = threads; if (changed.length) e.touchedAt = now; }
   e.lastSweepAt = now;
   e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, s.maxPollMin);
