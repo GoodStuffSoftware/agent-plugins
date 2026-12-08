@@ -4,6 +4,7 @@
  * The output stays narrow: a name and a redacted URL, an artifact URL and title, a plugin name.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';

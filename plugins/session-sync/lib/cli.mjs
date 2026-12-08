@@ -54,9 +54,14 @@ import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntries
 import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
 import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
-import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider } from './accounts/connrestore.mjs';
+import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider, pluginCli } from './accounts/connrestore.mjs';
 import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
+import { askDue, askPairHash, askDayStamp, restartPending, collectItems } from './home/items.mjs';
+import { routeFor, homeRunning } from './home/route.mjs';
+import { readAck } from './home/state.mjs';
+import { homeCommand } from './home/cmd.mjs';
+import { readHookInput } from './home/hook.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
@@ -501,9 +506,7 @@ const askText = (n, ids) => 'session-sync: '
 
 /** `ask-claim-<pairhash>-<YYYYMMDD>`: created with `wx`, so two sessions starting together ask once. */
 function claimAsk(ctx, pend) {
-  const hash = createHash('sha1').update(pend.join(',')).digest('hex').slice(0, 10);
-  const day = new Date(ctx.now()).toISOString().slice(0, 10).replace(/-/g, '');
-  const file = accPath(ctx, `ask-claim-${hash}-${day}`);
+  const file = accPath(ctx, `ask-claim-${askPairHash(pend)}-${askDayStamp(ctx.now())}`);
   try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'wx')); return true; } catch { return false; }
 }
 
@@ -514,8 +517,8 @@ function claimAsk(ctx, pend) {
  */
 function claimRestartNotice(ctx, state, group) {
   const out = [];
-  const known = new Set((state.group ?? []).map((k) => String(k).split('/')[0]));   // a new org of an account that is already linked needs no notice
-  for (const a of new Set(group.filter((f) => !known.has(f.acct)).map((f) => f.acct))) {
+  // a new org of an account that is already linked needs no notice (restartPending, shared with the home peek)
+  for (const a of restartPending(ctx, state, group)) {
     const file = accPath(ctx, `restart-notice-${a.slice(0, 8)}`);
     try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'wx')); out.push(a); } catch { /* told already */ }
   }
@@ -527,18 +530,45 @@ function claimRestartNotice(ctx, state, group) {
  * `enabled` and rclone checks, and must stay fast: no PowerShell, no store walk
  * beyond one directory listing. It writes at most ONE JSON object to stdout.
  */
+/** The session id of a hook payload on stdin (0.6.0: the SessionStart step needs it to know whether this is the session-sync chat); '' when unknown. Never throws. */
+async function hookSessionId() { const j = await readHookInput(); return typeof j.session_id === 'string' ? j.session_id : ''; }
+
+/** 0.6.0: the opening lines of the session-sync chat: what is open, and how to start the waiter that wakes it. null when there is nothing to say. */
+function homeBanner(ctx, route, sid) {
+  let its = [];
+  try {
+    const active = (() => { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } })();
+    const acked = new Set(readAck(ctx).keys);
+    its = collectItems(ctx, { cfg: CFG, active }).filter((i) => !acked.has(i.key));
+  } catch { /* items unknown: say what is certain */ }
+  const running = homeRunning(ctx, route.home);
+  if (!its.length && running) return null;
+  const kinds = [...new Set(its.map((i) => i.kind))].join(', ');
+  return [
+    `You are this machine's session-sync chat.${its.length ? ` Open items: ${its.length} (${kinds}). Run the session-sync \`home\` skill to handle them.` : ' Nothing is open now.'}`,
+    running ? 'The waiter is running.' : `The waiter is not running. Start it now with Bash run_in_background: \`node "${pluginCli()}" home wait --session ${sid}\`. When it exits, run the session-sync \`home\` skill.`,
+  ].join(' ');
+}
+
 async function accountsHookStep() {
   const parts = [];
   try {
+    // 0.6.0: which role does this session play (home.routing false: legacy, today's text everywhere). A session whose id is unknown counts as `other`.
+    const sid = await hookSessionId();
+    let route = { mode: 'legacy', home: null };
+    try { route = routeFor(makeCtx(), sid, { cfg: CFG }); } catch { /* unknown: the old behaviour */ }
+    const say = route.mode !== 'other';   // `other` keeps every side effect but takes no claim and says nothing
+    if (route.mode === 'home') { try { const ctx = makeCtx(); const b = homeBanner(ctx, route, sid); if (b) parts.push(b); } catch { /* never block a session */ } }
     // a go-live result no session has been told about yet (once), or a mid-run notice
-    try { const ctx = makeCtx(); if (ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
+    try { const ctx = makeCtx(); if (say && ctx.store) { const t = takeGoLiveReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
     // 0.5.14: after an account switch, scheduled tasks whose connector is not connected on the new account (once per switch and task)
-    try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = takeConnectorReport(ctx); if (t) parts.push(t); } } catch { /* never block a session */ }
-    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch)
-    try { if (CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    try { const ctx = makeCtx(); if (ctx.store) { connectorHookStep(ctx, { log, throttleMs: HOOK_THROTTLE_MS }); const t = say ? takeConnectorReport(ctx) : null; if (t) parts.push(t); } } catch { /* never block a session */ }
+    // 0.5.21: after a switch, once the account's connector set has settled: what it lacks and which sessions still hold the old account's connector ids (once per switch).
+    // 0.6.0: only in legacy mode; the line is gone otherwise (it is inferred from stored ids and often wrong; `accounts connector-stale` stays as a pull command)
+    try { if (route.mode === 'legacy' && CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     // 0.5.22 leg B: once per machine and entry, what a plugin-added local connector needs (sign-in, permissions); a claim file, no spawn
-    try { if (CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
-    await accountsHookStepInner(parts);
+    try { if (say && CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    await accountsHookStepInner(parts, say);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
   } finally {
@@ -546,7 +576,51 @@ async function accountsHookStep() {
   }
 }
 
-async function accountsHookStepInner(parts) {
+/**
+ * The link question, taken: the day's claim, the ask counters and the text (null when it is not due or another session took it). Shared by the home's
+ * SessionStart (accountsHookStepInner) and `home check` (homeTakeLinkAsk), so a running home asks it too.
+ */
+function takeLinkAskText(ctx, state, accts, pend) {
+  const now = ctx.now();
+  if (!askDue(state, pend, now) || !claimAsk(ctx, pend)) return null;
+  state.pairs ||= {};
+  for (const k of pend) { const p = (state.pairs[k] ||= {}); p.askedAt = new Date(now).toISOString(); p.askCount = (p.askCount ?? 0) + 1; }
+  saveState(ctx, state);
+  log(`accounts: asked about ${pend.length} pending pair(s)`);
+  return askText(accts.length, accts.map((a) => a.slice(0, 8)));
+}
+
+/** The restart notice, taken: one claim per new account, the Restart Claude toast, the text (null when nothing is pending). Shared like takeLinkAskText. */
+function takeRestartText(ctx, state, group) {
+  const told = claimRestartNotice(ctx, state, group);
+  if (!told.length) return null;
+  accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');
+  log(`accounts: restart notice for ${told.length} new account(s)`);
+  return `session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`;
+}
+
+/** `home check` take path for the link question (only when the session-sync chat runs it): null unless a question is due and unclaimed. */
+function homeTakeLinkAsk(ctx) {
+  if (CFG.accountLink === 'off' || CFG.accountLink === 'auto' || !ctx.store) return null;
+  const accts = accountsOf(listFolders(ctx.store));
+  if (accts.length < 2) return null;
+  const state = loadState(ctx);
+  const pend = pendingPairs(state, accts);
+  return pend.length ? takeLinkAskText(ctx, state, accts, pend) : null;
+}
+
+/** `home check` take path for the restart notice. */
+function homeTakeRestart(ctx) {
+  if (CFG.accountLink === 'off' || !ctx.store) return null;
+  const folders = listFolders(ctx.store);
+  if (accountsOf(folders).length < 2) return null;
+  const state = loadState(ctx);
+  if (!state.linked || !lockfilePresent(ctx)) return null;
+  const group = groupOf(state, folders);
+  return group.length < 2 ? null : takeRestartText(ctx, state, group);
+}
+
+async function accountsHookStepInner(parts, say = true) {
   if (CFG.accountLink === 'off') return;
   const ctx = makeCtx();
   if (!ctx.store) return;
@@ -562,20 +636,9 @@ async function accountsHookStepInner(parts) {
       answerPairs(state, pend, 'yes', 'auto', ctx.now());
       saveState(ctx, state);
       log(`accounts: accountLink=auto, ${pend.length} pair(s) answered yes`);
-    } else {
-      const now = ctx.now();
-      const due = pend.some((k) => {
-        const p = state.pairs?.[k];
-        return (p?.askCount ?? 0) < 3 && (!p?.askedAt || now - Date.parse(p.askedAt) > 7 * 24 * 3600 * 1000);
-      });
-      if (due && claimAsk(ctx, pend)) {
-        state.pairs ||= {};
-        for (const k of pend) { const p = (state.pairs[k] ||= {}); p.askedAt = new Date(now).toISOString(); p.askCount = (p.askCount ?? 0) + 1; }
-        saveState(ctx, state);
-        parts.push(askText(accts.length, accts.map((a) => a.slice(0, 8))));
-        log(`accounts: asked about ${pend.length} pending pair(s)`);
-        return;
-      }
+    } else if (say) {   // 0.6.0: the link question is the session-sync chat's to ask; another session leaves it (no claim, no count)
+      const t = takeLinkAskText(ctx, state, accts, pend);
+      if (t) { parts.push(t); return; }
     }
   }
   const group = groupOf(state, folders);
@@ -596,11 +659,9 @@ async function accountsHookStepInner(parts) {
   }
   if (state.linked && lockfilePresent(ctx)) {
     armWaiter(ctx, 'watch');
-    const told = claimRestartNotice(ctx, state, group);
-    if (told.length) {
-      parts.push(`session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`);
-      accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');
-      log(`accounts: restart notice for ${told.length} new account(s)`);
+    if (say) {   // 0.6.0: not claimed by another session: the notice stays for the session-sync chat (and its toast with it)
+      const t = takeRestartText(ctx, state, group);
+      if (t) parts.push(t);
     }
   }
   if (!state.linked) {
@@ -1503,6 +1564,31 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.autoRestore') {   // 0.6.0: restore-connectors skips its ask once per switch (hard stops unchanged)
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.autoRestore <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ connectorParity: { autoRestore: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'home.routing') {   // 0.6.0: false = legacy, every session is told what is waiting as before
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config home.routing <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ home: { routing: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'home.pollSec' || key === 'home.waitMaxMin') {
+    const max = key === 'home.pollSec' ? 600 : 1440;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from 1 to ${max}.`); process.exit(2); }
+    saveConfig({ home: { [key.slice(5)]: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
     const urls = value.split(/[\s,]+/).filter(Boolean);
     if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
@@ -1553,7 +1639,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
   process.exit(2);
 }
 
@@ -1674,6 +1760,22 @@ if (cmd === 'rc-turn-end') {
     if (ctx.store) turnEndHook(ctx, input, { log });
   } catch (e) { try { log(`rc-turn-end failed: ${e?.message || e}`); } catch { /* ignore */ } }
   process.exit(0);
+}
+
+// The UserPromptSubmit relay of the home chat (0.6.0) is lib/home-hook.mjs, its own small entry point (not this file: it runs on every prompt of every session).
+
+// `home <set|show|clear|check|ack|report|wait>` (0.6.0): the one session-sync chat of this machine. Needs neither rclone nor `enabled`;
+// `wait` runs for minutes, the rest returns at once. Usage: see HOME_USAGE in home/cmd.mjs (printed on an unknown subcommand).
+if (cmd === 'home') {
+  let code = 0;
+  try {
+    code = await homeCommand(process.argv[3] || 'show', process.argv.slice(4), { ctx: makeCtx(), cfg: loadConfig(), log, deps: { takeLinkAsk: homeTakeLinkAsk, takeRestart: homeTakeRestart } });
+  } catch (e) {
+    log(`home ${process.argv[3]} failed: ${e?.stack || e}`);
+    console.error(`home ${process.argv[3]} failed: ${e?.message || e}`);
+    code = 1;
+  }
+  process.exit(code);
 }
 
 // `accounts ...` never needs rclone or `enabled`, so it is dispatched before those checks.

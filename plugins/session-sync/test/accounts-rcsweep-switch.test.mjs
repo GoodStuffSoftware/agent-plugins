@@ -4,6 +4,7 @@
  * Synthetic stores and transcripts in temp folders only; `liveCliIds`, `now` and the app state are injected: nothing starts PowerShell and
  * nothing touches the live store.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, existsSync, appendFileSync, unlinkSync, rmSync, readFileSync } from 'node:fs';

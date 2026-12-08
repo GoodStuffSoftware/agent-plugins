@@ -22,6 +22,7 @@
  * push. These tests pin the restored matcher so it cannot regress again.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -62,7 +63,8 @@ test('SessionEnd still excludes clear — clearing context is not finishing work
 test('every command invoked from a hook passes --from-hook, so the debounce and background hand-off actually apply', () => {
   const allHooks = [...hooks.hooks.SessionStart, ...hooks.hooks.SessionEnd]
     .flatMap((e) => e.hooks)
-    .filter((h) => h.type === 'command');
+    .filter((h) => h.type === 'command')
+    .filter((h) => !(h.args ?? []).some((x) => /home-hook\.mjs$/.test(x)));   // the light home entry (0.6.0) is its own small program, not the sync engine
   assert.ok(allHooks.length > 0, 'sanity: the fixture must actually contain hook commands');
   for (const h of allHooks) {
     // Exec form (args present, no shell) splits the invocation across
@@ -86,4 +88,12 @@ test('every command hook runs in exec form (args present), not shell form', () =
     assert.ok(Array.isArray(h.args) && h.args.length > 0,
       `hook command must use exec form (args array) to avoid a shell hop: ${h.command}`);
   }
+});
+
+test('0.6.0: UserPromptSubmit runs the home chat relay (lib/home-hook.mjs) in exec form with a 10 s timeout', () => {
+  const cmds = hooks.hooks.UserPromptSubmit.flatMap((e) => e.hooks).filter((h) => h.type === 'command');
+  const h = cmds.find((c) => (c.args ?? []).some((a) => /home-hook\.mjs$/.test(a)));
+  assert.ok(h, 'the home-hook command must be registered on UserPromptSubmit');
+  assert.ok(h.args[0].endsWith('/lib/home-hook.mjs'));
+  assert.equal(h.timeout, 10);
 });

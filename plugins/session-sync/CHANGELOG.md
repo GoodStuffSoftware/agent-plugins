@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0 - 2026-12-08
+
+### Added
+
+* **session-sync:** one home chat for every notice. One session per machine is the session-sync chat (`home set`); only it is told about artifacts, connectors, after-switch checks, go-live results, local entries, link questions and restarts. Every other session is silent about them. New `home` command (`set`, `show`, `clear`, `check`, `ack`, `report`, `wait`) and new `session-sync:home` skill. `home wait` is a background waiter that exits when an unacknowledged item appears and writes a heartbeat. State under `accounts/`: `home.json`, `home-alive.json`, `home-ack.json`, `session-reports/`, `home-relay-*` and `home-offer-*` claims.
+* **session-sync:** a new UserPromptSubmit command `lib/home-hook.mjs`, its own small entry point (like `artifact-hook.mjs`; the heavy modules load only after the cheap early exits, cold start about 93 ms against about 130 to 160 ms through `cli.mjs`). In a session that is not the home it tells the session to wake a home whose waiter is not running (silent `send_message`), or, with no live home, to offer one `start_session` card (once per item set, at most once per 24 hours). At most one evaluation per session per 5 minutes; interactive sessions only.
+* **session-sync:** the SessionStart text of the home carries a banner (open items, how to start the waiter).
+* **session-sync:** config `home.routing` (default true), `home.pollSec` (60), `home.waitMaxMin` (480) and `connectorParity.autoRestore` (default false), each settable with `config <key> <value>`; `config` shows the `home` block. With `connectorParity.autoRestore` true the `restore-connectors` skill skips its ask; its hard stops are unchanged.
+* **session-sync:** tests `home-route`, `home-items`, `home-cli`, `home-hook` and `home-hooks` (the real hook entry points, with stdin JSON).
+
+### Fixed (0.6.0 fix round)
+
+* **session-sync:** `home wait` exits `new` once per item set (`home-wait.json`); a different set waits at least `--gap-sec` (default 60) after the last `new` exit; the guard clears when no fresh item is left. A second waiter exits `already-running` at once and leaves the first one's heartbeat alone. The heartbeat is written atomically and carries `pollSec`; it counts as fresh for 3 polls (never under 3 minutes); the poll interval is capped at 600 s.
+* **session-sync:** relay claims. `home wait` (on a `new` exit) and `home check` take the `home-relay-<fp>` claim of the open item set, so no other session relays what the home is already handling. `home check` also takes the link question and the restart notice. Relay and offer claims and session reports older than 7 days are pruned.
+* **session-sync:** `home report` takes repeated flags and names with spaces (`--needs-auth "Google Drive,Gmail"`); the silent reconnect text tells the session to quote each value. The start_session offer card carries a prompt and a background.
+* **session-sync:** SessionStart with matcher `clear` runs `lib/home-hook.mjs clear`: when the record of the new session id carries the home's app local id, `home.json` follows the new id (silent, any other case does nothing). The `home` skill documents `already-running`, `home show` before re-arming, `--gap-sec` and the `clear` re-adopt.
+* **session-sync:** last fix round. `home check` also claims the relay for the items left after its takes; the `/clear` re-adopt also runs at the first prompt (UserPromptSubmit) when the record already names the home's local id; the relay text names `session_id` and `message`; `home-hook.mjs` imports dynamically inside its try (an import error exits 0 silently); `home wait` takes an exclusive lock so two waiters started at once cannot both run (stale after the heartbeat window); the `--gap-sec` gap holds after the item set empties; a re-reported session report refreshes its time (no 7-day prune of a still-true report).
+
+### Changed
+
+* **session-sync:** a session that is not the home still checks its connectors after a switch, but the instruction is silent (no connector talk to the user) and ends with `home report` for anything still broken. It gets no after-switch nudge, no restore handoff and no artifact notice.
+* **session-sync:** the SessionStart stale-sessions line is removed unless `home.routing` is false. It was inferred from stored ids and was often wrong. `accounts connector-stale` stays.
+* **session-sync:** the `after-switch`, `accounts` and `restore-connectors` skills describe the home. `home.routing false` restores the 0.5.30 behavior exactly.
+
 ## 0.5.30 - 2026-12-08
 
 ### Changed

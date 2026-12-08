@@ -32,6 +32,14 @@ function log(line) {
 }
 
 /**
+ * 0.6.0: the role of this session for session-sync notices ('legacy' | 'home' | 'other', home/state.mjs modeFor). Loaded on demand: the quiet level 0
+ * paths of the restore hook import nothing. A failure counts as 'legacy' (the old behaviour), never as silence.
+ */
+async function modeOf(sid, cfg) {
+  try { return (await import('./home/state.mjs')).modeFor({ acc: join(STATE_DIR, 'accounts') }, sid, cfg).mode; } catch { return 'legacy'; }
+}
+
+/**
  * The hook payload from stdin. Read as a stream, not with readFileSync(0): on macOS a pipe whose data has not arrived yet makes the
  * synchronous read throw EAGAIN, which here would silently drop the payload (a CI run lost one of nine concurrent captures that way).
  * A 3 s timer keeps a runner that never closes stdin from holding the prompt.
@@ -82,10 +90,12 @@ try {
       const reconnectDue = !finished && cp.reconnectAfterSwitch !== false && !reconnectQuiet(acc, sid);
       // 0.5.26: the once-per-switch nudge to run the after-switch skill. Level 0: switch-history.json and two stats. Only an interactive session takes the claim.
       const nudgeDue = cp.reconnectAfterSwitch !== false && !afterSwitchQuiet(acc, Date.now(), sid);
+      // 0.6.0: a session that is not the session-sync chat gets no nudge and no restore handoff (those are the home's); its connector check is the silent one
+      const silent = (restoreDue || reconnectDue || nudgeDue) && (await modeOf(sid, loadConfig())) === 'other';
       if (restoreDue || reconnectDue || nudgeDue) {
         // 0.5.26: the nudge decision comes first and imports nothing heavy; a session that can never take it leaves a memo (level 0 from its next prompt on)
         let nudge = '';
-        if (nudgeDue) {
+        if (nudgeDue && !silent) {
           try {
             const active = await activeAccount();
             const interactive = active ? await interactiveSessionFor(active, sid) : null;
@@ -96,16 +106,16 @@ try {
         // The nudged session gets only the nudge: the skill does the connector check and the restore handoff itself. Their markers are NOT spent here, so a
         // session that never runs the skill still gets them on its next prompt (the nudge claim is spent for the switch, so it is not repeated).
         let text = nudge;
-        if (!nudge && (restoreDue || reconnectDue)) {
+        if (!nudge && ((restoreDue && !silent) || reconnectDue)) {
           const { makeCtx } = await import('./accounts/state.mjs');
           const { restoreWake, reconnectCheck, combineInstructions } = await import('./accounts/connrestore.mjs');
           const ctx = makeCtx();
           const cfg = loadConfig();
           let rc = { act: false };
-          if (reconnectDue) { try { rc = await reconnectCheck({ ctx, cfg, sessionKey: sid, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : undefined }); } catch (e) { log(`connector-reconnect failed: ${e?.message || e}`); } }
+          if (reconnectDue) { try { rc = await reconnectCheck({ ctx, cfg, sessionKey: sid, silent, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : undefined }); } catch (e) { log(`connector-reconnect failed: ${e?.message || e}`); } }
           let d = { act: false };
           // a restore failure must not swallow the connector check whose marker is already spent
-          if (restoreDue) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }
+          if (restoreDue && !silent) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }
           if (rc.act) log(`connector-reconnect: instruction given to session ${sid.slice(0, 8)}`);
           if (d.act) log(`connector-restore: instruction given to session ${sid.slice(0, 8)} for ${d.due.length} connector(s)`);
           text = rc.act && d.act ? combineInstructions(rc.text, d.text) : rc.act ? rc.text : d.act ? d.text : '';
@@ -133,8 +143,10 @@ try {
   } else if (mode === 'wake') {
     const prompt = String(input.prompt ?? '').trim();
     const sid = typeof input.session_id === 'string' ? input.session_id : '';
-    if (prompt && sid && !prompt.startsWith('/')) {
-      const d = await wake({ cfg: loadConfig(), sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) });
+    // 0.6.0: only the session-sync chat is told about artifacts; any other session says nothing (home.routing false: every session, as before)
+    const cfgW = prompt && sid && !prompt.startsWith('/') ? loadConfig() : null;
+    if (cfgW && (await modeOf(sid, cfgW)) !== 'other') {
+      const d = await wake({ cfg: cfgW, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) });
       if (d.act) {
         log(`artifact-share: instruction given to session ${String(input.session_id ?? '').slice(0, 8)} for ${d.due.length} artifact(s)`);
         try { writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: d.text } })}\n`); } catch { /* no stdout */ }

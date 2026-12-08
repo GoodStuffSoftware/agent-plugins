@@ -20,7 +20,7 @@
  * `ui` ({start(info), end(result)}, progress.mjs) is the progress indicator; the default shows nothing.
  */
 
-import { appendFileSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, openSync, writeSync, closeSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, openSync, writeSync, closeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
@@ -408,15 +408,27 @@ export function goLiveReportText(res) {
  */
 export function takeGoLiveReport(ctx) {
   try {
-    const res = readGoLiveResult(ctx);
-    if (!res?.id) return null;
-    if (FINAL_STATUSES.includes(res.status)) {
-      return claimReport(ctx, `${res.id}-${res.status}`) ? goLiveReportText(res) : null;
-    }
-    if (res.status === 'waiting' && MID_RUN_PHASES.includes(res.phase) && runnerAlive(ctx)) {
-      return claimReport(ctx, `${res.id}-mid-${res.phase}`) ? goLiveReportText(res) : null;
-    }
-    return null;
+    const r = goLiveReportDue(ctx);
+    return r && claimReport(ctx, r.key) ? goLiveReportText(r.res) : null;
+  } catch { return null; }
+}
+
+/** The report a take would give now and its claim key ({key, res}), without claiming; null when there is none or it was already told. Read only. */
+function goLiveReportDue(ctx) {
+  const res = readGoLiveResult(ctx);
+  if (!res?.id) return null;
+  let key = null;
+  if (FINAL_STATUSES.includes(res.status)) key = `${res.id}-${res.status}`;
+  else if (res.status === 'waiting' && MID_RUN_PHASES.includes(res.phase) && runnerAlive(ctx)) key = `${res.id}-mid-${res.phase}`;
+  return key ? { key, res } : null;
+}
+
+/** 0.6.0 peek: {key, summary} for the go-live report a take would give now (not claimed yet), else null. Never throws, writes nothing. */
+export function peekGoLiveReport(ctx) {
+  try {
+    const r = goLiveReportDue(ctx);
+    if (!r || existsSync(accPath(ctx, `go-live-reported-${r.key}`))) return null;
+    return { key: r.key, status: r.res.status, summary: goLiveReportText(r.res) };
   } catch { return null; }
 }
 

@@ -291,6 +291,14 @@ export async function undoLocalEntries(ctx, o = {}) {
   return res;
 }
 
+/** 0.6.0 peek: the entries a take would tell about now (recorded, not told yet), without claiming. [{name, url, origin}] sorted by name. */
+export function peekLocalEntryNotice(ctx) {
+  try {
+    const rec = readRecord(ctx);
+    return Object.entries(rec.entries).filter(([name]) => !existsSync(toldFile(ctx, name))).map(([name, e]) => ({ name, url: e.url, origin: e.origin })).sort((a, b) => (a.name < b.name ? -1 : 1));
+  } catch { return []; }
+}
+
 /** The once-per-machine-per-entry SessionStart text for entries the plugin added or adopted; claims with a file. Fast, never spawns, never throws. */
 export function takeLocalEntryNotice(ctx) {
   try {

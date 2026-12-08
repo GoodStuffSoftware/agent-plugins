@@ -3,6 +3,7 @@
  * generic 3-way helpers (merge3). Synthetic stores only.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync, lstatSync } from 'node:fs';

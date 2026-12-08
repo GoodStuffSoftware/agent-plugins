@@ -470,14 +470,34 @@ export function connectorHookStep(ctx, o = {}) {
   }
 }
 
+const toldFileOf = (ctx, key) => accPath(ctx, `connectors-told-${key}`);
+
+/**
+ * The flagged tasks no session has been told about yet (the claim file does not exist), WITHOUT claiming: {flags, sw, entries:[[taskId, task]]} or null.
+ * Shared by takeConnectorReport (which then claims) and the 0.6.0 peek. Read only.
+ */
+function untoldTasks(ctx, claimIt) {
+  const flags = readJson(flagsFile(ctx), null);
+  if (!flags?.tasks) return null;
+  const sw = Date.parse(flags.switchAt);
+  const entries = Object.entries(flags.tasks).filter(([id]) => (claimIt ? claim(ctx, `ctx-${sw}-${safeKey(id)}`) : !existsSync(toldFileOf(ctx, `ctx-${sw}-${safeKey(id)}`))));
+  return entries.length ? { flags, sw, entries } : null;
+}
+
+/** 0.6.0 peek: the task ids a take would report now, without claiming. [{key, id}] */
+export function peekConnectorReport(ctx) {
+  try {
+    const u = untoldTasks(ctx, false);
+    return u ? u.entries.map(([id]) => ({ key: `taskconn:${u.sw}:${id}`, id })) : [];
+  } catch { return []; }
+}
+
 /** One context line for flagged tasks no session has been told about yet (claimed once per switch and task), else null. Never throws. */
 export function takeConnectorReport(ctx) {
   try {
-    const flags = readJson(flagsFile(ctx), null);
-    if (!flags?.tasks) return null;
-    const sw = Date.parse(flags.switchAt);
-    const told = Object.entries(flags.tasks).filter(([id]) => claim(ctx, `ctx-${sw}-${safeKey(id)}`));
-    if (!told.length) return null;
+    const u = untoldTasks(ctx, true);
+    if (!u) return null;
+    const { flags, entries: told } = u;
     const acct = acctLabel(flags.to);
     const parts = told.map(([id, t]) => `${id} (${t.findings.filter((f) => f.kind !== 'moved').map((f) => (f.kind === 'different-id' ? `${f.name}, id differs` : f.name)).join(', ')})`);
     return `session-sync: after the account switch at ${flags.switchAt}, ${told.length} scheduled task(s) use a connector missing on ${acct} and will fail silently: ${parts.join('; ')}. Fix: connect each on that account at claude.ai (Settings, Connectors), or switch back. Details: ${noticeFile(ctx)}`;

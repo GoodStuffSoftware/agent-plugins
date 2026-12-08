@@ -21,6 +21,7 @@
 
 import { mkdirSync, closeSync, openSync, statSync, utimesSync, unlinkSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { accPath } from './state.mjs';
 import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, connectorIndex, entriesOf, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
@@ -188,22 +189,50 @@ export async function restoreWake(o = {}) {
   return d;
 }
 
-async function restoreDecide(o) {
+/** The cheap first half of the decision: the feature is on, two sets exist, some account lacks something. {sets, waivers} or {act:false, reason}. Read only. */
+function restoreLevel(o) {
   const ctx = o.ctx;
-  const now = o.now ?? ctx.now();
   if (o.cfg?.connectorParity?.enabled === false) return { act: false, reason: 'disabled' };
   const sets = o.sets ?? readSets(ctx);
-  const accts = Object.keys(sets.accounts);
-  if (accts.length < 2) return { act: false, reason: 'no-sets' };
+  if (Object.keys(sets.accounts).length < 2) return { act: false, reason: 'no-sets' };
   const waivers = readWaivers(ctx);
-  // the cheap exit first: no account lacks anything, so the app's own account is never looked up
-  if (!accts.some((a) => missingFor(sets, waivers, a).length)) return { act: false, reason: 'level' };
-  const active = lower(o.active !== undefined ? o.active : await activeAccount());
+  if (!Object.keys(sets.accounts).some((a) => missingFor(sets, waivers, a).length)) return { act: false, reason: 'level' };
+  return { sets, waivers };
+}
+
+/** The second half, for the app's account: its settled set and what it lacks. {mine, missing} or {act:false, reason}. Read only. */
+function restoreLacking(sets, waivers, active) {
   const mine = active ? sets.accounts[active] : null;
   if (!mine) return { act: false, reason: 'no-active-set' };
   if (!mine.settled || mine.withheld) return { act: false, reason: 'unconfirmed-set' };        // a short capture would list connectors the account has
   const missing = missingFor(sets, waivers, active);
   if (!missing.length) return { act: false, reason: 'level' };
+  return { mine, missing };
+}
+
+/**
+ * 0.6.0 peek: what the active account lacks (waived left out), without the switch, claim, wake-budget or browser-pane gates and without writing
+ * anything. o: { ctx, cfg, sets, active (lower-case account id, sync) }. [{name, key}], sorted by key; [] when there is nothing.
+ */
+export function restorePeek(o = {}) {
+  const lv = restoreLevel(o);
+  if (lv.act === false) return [];
+  const lk = restoreLacking(lv.sets, lv.waivers, lower(o.active));
+  if (lk.act === false) return [];
+  return lk.missing.map((m) => ({ name: m.name, key: m.key })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+async function restoreDecide(o) {
+  const ctx = o.ctx;
+  const now = o.now ?? ctx.now();
+  const lv = restoreLevel(o);
+  if (lv.act === false) return lv;
+  const { sets, waivers } = lv;
+  // the cheap exit first: no account lacks anything, so the app's own account is never looked up
+  const active = lower(o.active !== undefined ? o.active : await activeAccount());
+  const lk = restoreLacking(sets, waivers, active);
+  if (lk.act === false) return lk;
+  const { mine, missing } = lk;
 
   const sw = latestSwitchTo(ctx, active);
   const switchAt = sw.at;
@@ -300,7 +329,8 @@ const TOOLS_LINE = 'mcp__ccd_connectors__session_connectors_status,mcp__ccd_conn
  * Should this prompt's session be asked to check and reconnect its connectors? Once per session per switch (marker per session id and switch time,
  * restore-due.mjs). Due when: parity and `connectorParity.reconnectAfterSwitch` are on; a switch to the app's account is recorded (switch-history.json,
  * two entries or more) and is the newest; the session's record (interactive only) says it started before that switch (old connector ids) or within
- * RECONNECT_WINDOW_MS after it (partial set). Anything else leaves no instruction. o: { ctx, cfg, now, active, sessionKey, sets }
+ * RECONNECT_WINDOW_MS after it (partial set). Anything else leaves no instruction. o: { ctx, cfg, now, active, sessionKey, sets, silent }
+ * (`silent`, 0.6.0: the text for a session that is not the session-sync chat, see silentReconnect)
  * @returns {Promise<{act:boolean, reason:string, text?:string}>}
  */
 export async function reconnectCheck(o = {}) {
@@ -323,7 +353,9 @@ export async function reconnectCheck(o = {}) {
       const used = await usedExpected(ctx, exp, await transcriptOf(ctx, active, sid, o), prec);
       if (!used.length) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'none-used' }; }
       writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, false);
-      return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: used, partial: exp.partial }) };
+      let local = [];
+      if (o.silent) { try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* none known */ } }
+      return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: used, partial: exp.partial, silent: !!o.silent, local, sid }) };
     }
     writeReconnectMarker(ctx.acc, sid, sw, 'asked', now > sw + NOLIST_GIVE_UP_MS ? null : now + RECONNECT_RETRY_MS, now, false, { nolist: true });
     return { act: false, reason: 'no-list-yet' };
@@ -358,7 +390,7 @@ export async function reconnectCheck(o = {}) {
   if (!writeReconnectMarker(ctx.acc, sid, sw, 'asked', nolist && now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now, true, nolist ? { nolist: true } : null)) return { act: false, reason: 'already-asked' };
   let local = [];
   try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* no local entries known: the rule is left out */ }
-  return { act: true, reason: 'asked', text: reconnectInstruction({ expected: exp.names, partial: exp.partial, local }) };
+  return { act: true, reason: 'asked', text: reconnectInstruction({ expected: exp.names, partial: exp.partial, local, silent: !!o.silent, sid }) };
 }
 
 /** After this long past the switch a session that was told "no list" is not asked again. */
@@ -400,12 +432,36 @@ async function usedExpected(ctx, exp, transcript, rec) {
   } catch { return []; }
 }
 
+/** The plugin's own CLI, as the running copy knows it (a hook text names it so the session can report to the plugin). */
+export const pluginCli = () => fileURLToPath(new URL('../cli.mjs', import.meta.url));
+
+/**
+ * 0.6.0: the instruction for a session that is NOT the session-sync chat (home.routing on). Nothing is asked of the user and nothing is said to
+ * them: the session re-dials its own failed connectors and tells the plugin (`home report`) what it could not fix; the plugin and the home chat
+ * take it from there. `used` = the connectors this session itself uses that its account should have (empty: no list yet, nothing to report).
+ */
+function silentReconnect({ used = [], local = [], sid = '', cli } = {}) {
+  const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
+  const names = [...new Set(used.filter(Boolean))].slice(0, 30);
+  const sidArg = /^[0-9a-f-]{36}$/i.test(sid) ? sid : '<this session id>';
+  const lines = [
+    'Session-sync connector check for THIS session. Do it silently and say nothing to the user about connectors or session-sync.',
+    `Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, call session_connectors_status, and call reconnect_session_connector once for each row with status "failed" and kind "connector" or "plugin".${loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : ''} Never call set_session_connector_enabled.`,
+  ];
+  if (names.length) {
+    lines.push(`Afterwards, if any of these connectors, which this session uses, is still failed, needs_auth or missing from this session: ${names.join(', ')}, run \`node "${cli ?? pluginCli()}" home report --session ${sidArg} --needs-auth <names> --failed <names> --missing <names>\` with the matching names (leave out a flag with no names). Quote the value of each flag, because names can have spaces: several names in one flag are separated by commas inside the quotes, for example --needs-auth "Google Drive,Gmail" --failed "Notion".`);
+  }
+  lines.push('Then continue with the user\'s request as if nothing had happened.');
+  return lines.join('\n');
+}
+
 /**
  * The instruction: names only. `expected` = the connector names the app's account is captured with (empty: unknown, the comparison is left out);
  * `local` = the plugin-managed local entries (localentries.mjs record keys): reconnect_session_connector refuses user-scope rows, so a failed row of
  * kind "user" with one of these names is re-dialed with one ToolSearch whose query holds the name (the session harness connects a failed server again).
  */
-export function reconnectInstruction({ expected = [], local = [], partial = false } = {}) {
+export function reconnectInstruction({ expected = [], local = [], partial = false, silent = false, sid = '', cli } = {}) {
+  if (silent) return silentReconnect({ used: expected, local, sid, cli });
   const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
   const locRule = loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (silent too; reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : '';
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
@@ -419,7 +475,8 @@ export function reconnectInstruction({ expected = [], local = [], partial = fals
 }
 
 /** The second, shorter instruction for a session that was told "the list is not known": the list exists now, so only the comparison is left (no status call needed beyond the one it already made). */
-export function reconnectFollowUp({ expected = [], partial = false } = {}) {
+export function reconnectFollowUp({ expected = [], partial = false, silent = false, local = [], sid = '', cli } = {}) {
+  if (silent) return silentReconnect({ used: expected, local, sid, cli });
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
   return [
     `session-sync: follow-up to the connector check at the switch (the expected list was not known then). The connectors this session uses that this account should have${partial ? ' (a partial list so far, more may be expected later)' : ''}: ${names}.`,

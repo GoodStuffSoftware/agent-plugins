@@ -12,11 +12,23 @@
             "timeout": 120
           }
         ]
+      },
+      {
+        "_comment": "0.6.0: /clear gives the session-sync home chat a new CLI session id. This light entry (lib/home-hook.mjs clear) rewrites home.json's cliSessionId when the record of the new id carries the same app local id; anything else it leaves alone. Prints nothing; any error exits 0.",
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/lib/home-hook.mjs", "clear"],
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
       {
-        "_comment": "0.5.7: the prompt that claims the restart also runs the live relink (rcRestore.liveRelink: stale links of sessions with no CLI are cleared first; up to three hidden PowerShell process listings), hence the 30 second timeout; every other prompt exits at the claim, apart from a read-only look for Remote Control spawn records left by an account switch (0.5.9: at most one pass per 10 minutes, never on the prompt that gives the wake instruction, never writes). 0.5.4, Remote Control restore: the first real prompt of an interactive session after a restart of the Claude app gets a one-time instruction to wake the other sessions (rcRestore.wake). Not SessionStart: a session that starts is not yet a session the user is talking to. The command claims the restart with an exclusive file create, so one session acts; it answers nothing and exits at once for every other prompt, on every OS (Windows only acts). The second command (artifact-hook.mjs wake) is the artifact share: when a browser reachable from the session's account can send or accept an artifact queued by the PostToolUse hook below (entries 2+ minutes old, once per 30 minutes per account), one session (claimed with an exclusive file create) gets an instruction to run the share-artifacts skill. The third command (artifact-hook.mjs restore, 0.5.22) is the connector restore: when the app's account lacks connectors the other account has and the session can act on it (settled captured set, email configured, the app's browser pane signed in as that email), one interactive session per account per 30 minutes gets an instruction to run the restore-connectors skill, with a wake budget per connector (30 min, 1 h, 2 h, parked after 4). With every account level it costs one small file read. The artifact commands are their own small entry point, not cli.mjs, so a prompt with nothing pending costs a directory listing and a few small reads; any error exits 0 with no output. The fourth command (artifact-hook.mjs crossorg, 0.5.28) is the cross-org first-prompt notice: a session whose last turn before the newest account switch ran under the other account gets one warning (or, with crossOrg.prompt block, one blocked prompt), once per session per switch; level 0 is switch-history.json and one marker stat, then only the transcript tail; crossOrg.prompt off exits before the history and the transcript are read.",
+        "_comment": "0.5.7: the prompt that claims the restart also runs the live relink (rcRestore.liveRelink: stale links of sessions with no CLI are cleared first; up to three hidden PowerShell process listings), hence the 30 second timeout; every other prompt exits at the claim, apart from a read-only look for Remote Control spawn records left by an account switch (0.5.9: at most one pass per 10 minutes, never on the prompt that gives the wake instruction, never writes). 0.5.4, Remote Control restore: the first real prompt of an interactive session after a restart of the Claude app gets a one-time instruction to wake the other sessions (rcRestore.wake). Not SessionStart: a session that starts is not yet a session the user is talking to. The command claims the restart with an exclusive file create, so one session acts; it answers nothing and exits at once for every other prompt, on every OS (Windows only acts). The second command (artifact-hook.mjs wake) is the artifact share: when a browser reachable from the session's account can send or accept an artifact queued by the PostToolUse hook below (entries 2+ minutes old, once per 30 minutes per account), one session (claimed with an exclusive file create) gets an instruction to run the share-artifacts skill. The third command (artifact-hook.mjs restore, 0.5.22) is the connector restore: when the app's account lacks connectors the other account has and the session can act on it (settled captured set, email configured, the app's browser pane signed in as that email), one interactive session per account per 30 minutes gets an instruction to run the restore-connectors skill, with a wake budget per connector (30 min, 1 h, 2 h, parked after 4). With every account level it costs one small file read. The artifact commands are their own small entry point, not cli.mjs, so a prompt with nothing pending costs a directory listing and a few small reads; any error exits 0 with no output. The fourth command (artifact-hook.mjs crossorg, 0.5.28) is the cross-org first-prompt notice: a session whose last turn before the newest account switch ran under the other account gets one warning (or, with crossOrg.prompt block, one blocked prompt), once per session per switch; level 0 is switch-history.json and one marker stat, then only the transcript tail; crossOrg.prompt off exits before the history and the transcript are read. The fifth command (lib/home-hook.mjs, 0.6.0, its own small entry point like artifact-hook.mjs; lib/home/hook.mjs) is the home chat relay: only in a session that is not the session-sync chat and only an interactive one, at most once per session per 5 minutes, when an item the home has not acknowledged is waiting it tells the session to wake the home silently (home set, waiter not running) or to offer a start_session card (no live home), once per item set (claim files) and at most one offer per 24 hours; it prints nothing otherwise and any error exits 0 with no output.",
         "hooks": [
           {
             "type": "command",
@@ -40,6 +52,12 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/lib/artifact-hook.mjs", "crossorg"],
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/lib/home-hook.mjs"],
             "timeout": 10
           }
         ]

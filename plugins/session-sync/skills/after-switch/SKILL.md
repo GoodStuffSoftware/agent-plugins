@@ -6,6 +6,8 @@ description: Run the whole post-switch check after the desktop app switched acco
 
 The plugin's waiter already looked at everything that needs no session tool and no browser when the app switched accounts, and wrote the result to `accounts/post-switch.json` (a short early report at the switch and a final one once the sign-in settled). This skill reads that report live, does the few steps only a session can do, and ends with one short report and a "done" mark so no other session is nudged for the same switch.
 
+**Home chat (0.6.0).** With the home chat on (config `home.routing`, default true) this skill runs in the session-sync chat: only that session is nudged to run it, and the `home` skill calls it. Any other session runs just the silent connector check of the plugin's notice and tells its user nothing; leftovers go to the home through `home report`. With `home.routing` false, every session is nudged as before.
+
 Every command uses this prefix (it resolves the plugin root from where this skill is installed, so it works whichever account the app is signed in to; never write a per-account plugin path):
 
 ```bash

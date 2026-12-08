@@ -2,6 +2,7 @@
  * accounts rc-repair (0.5.8): the file-side steps of the random-Remote-Control-name repair. Synthetic stores and transcripts in temp
  * folders; the process lister and the stopper are injected, so nothing here starts PowerShell or stops a process.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';

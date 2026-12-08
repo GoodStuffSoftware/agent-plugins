@@ -2,6 +2,7 @@
  * Artifact share: the PostToolUse capture, the UserPromptSubmit wake and the `artifacts` queue commands (lib/artifacts.mjs,
  * lib/artifact-hook.mjs). Temp dirs and sandbox homes only: never the real ~/.claude/session-sync or the live session store.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync, existsSync, utimesSync } from 'node:fs';

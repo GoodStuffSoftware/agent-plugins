@@ -6,11 +6,12 @@
  * cheapest place to catch it, so it is tested rather than assumed.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS } from '../lib/config.mjs';
+import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS } from '../lib/config.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
 test.after(() => cleanupWorlds());
@@ -112,11 +113,11 @@ test('rcRestore: defaults, a partial block keeps the other defaults, a bad value
 /* ------------------------------------------------------------------ 0.5.21: connectorParity */
 
 test('connectorParity: defaults when absent; a partial block keeps the other defaults; bad values fall back', () => {
-  assert.deepEqual(connectorParitySettings({}), { enabled: true, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, staleDays: 7, localEntries: [] });
+  assert.deepEqual(connectorParitySettings({}), { enabled: true, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, autoRestore: false, staleDays: 7, localEntries: [] });
   assert.deepEqual(connectorParitySettings({ connectorParity: { localEntries: [{ name: 'bus', url: 'https://a.example.test/mcp', extra: 1 }, { name: 'bus', url: 'https://b.example.test/mcp' }, { name: 'agent-bus', url: 'https://c.example.test/mcp' }, { name: 'x', url: 'http://d.example.test' }, 5] } }).localEntries, [{ name: 'bus', url: 'https://a.example.test/mcp' }]);
   assert.deepEqual(connectorParitySettings(undefined), connectorParitySettings({}));
   assert.deepEqual(DEFAULTS.connectorParity, CONNECTOR_PARITY_DEFAULTS);
-  assert.deepEqual(connectorParitySettings({ connectorParity: { enabled: false } }), { enabled: false, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, staleDays: 7, localEntries: [] });
+  assert.deepEqual(connectorParitySettings({ connectorParity: { enabled: false } }), { enabled: false, busUrls: ['https://deckhand.goodstuff.software/mcp'], reconnectAfterSwitch: true, autoRestore: false, staleDays: 7, localEntries: [] });
   assert.equal(connectorParitySettings({ connectorParity: { staleDays: 30 } }).staleDays, 30);
   for (const bad of [0, 91, 1.5, 'x', null, -3]) assert.equal(connectorParitySettings({ connectorParity: { staleDays: bad } }).staleDays, 7, `staleDays ${bad}`);
   assert.deepEqual(connectorParitySettings({ connectorParity: { busUrls: ['http://insecure.example.test', 'https://ok.example.test/mcp', 5, 'https://has space'] } }).busUrls, ['https://ok.example.test/mcp']);
@@ -125,6 +126,7 @@ test('connectorParity: defaults when absent; a partial block keeps the other def
   assert.equal(connectorParitySettings({ connectorParity: { enabled: 'false' } }).enabled, true, 'only the boolean false switches it off');
 });
 
+test('connectorParity.autoRestore: default false, only the boolean true turns it on, and it survives loadConfig', async () => {  assert.equal(CONNECTOR_PARITY_DEFAULTS.autoRestore, false);  assert.equal(connectorParitySettings({}).autoRestore, false);  assert.equal(connectorParitySettings({ connectorParity: { autoRestore: true } }).autoRestore, true);  for (const bad of ['true', 1, 'yes', null, {}, false]) assert.equal(connectorParitySettings({ connectorParity: { autoRestore: bad } }).autoRestore, false, `autoRestore ${String(bad)}`);  assert.equal(connectorParitySettings({ connectorParity: { autoRestore: true } }).enabled, true, 'a partial block keeps the other defaults');  const { loadConfig, saveConfig, CONFIG_FILE } = await import('../lib/config.mjs');  const { unlinkSync } = await import('node:fs');  try {    saveConfig({ connectorParity: { autoRestore: true } });    assert.equal(loadConfig().connectorParity.autoRestore, true);  } finally { try { unlinkSync(CONFIG_FILE); } catch { /* none */ } }});test('home settings: defaults routing true, pollSec 60, waitMaxMin 480; bad values fall back; they survive loadConfig', async () => {  assert.deepEqual(HOME_DEFAULTS, { routing: true, pollSec: 60, waitMaxMin: 480 });  assert.deepEqual(homeSettings({}), HOME_DEFAULTS);  assert.deepEqual(homeSettings(undefined), HOME_DEFAULTS);  assert.deepEqual(DEFAULTS.home, HOME_DEFAULTS);  assert.deepEqual(homeSettings({ home: 'nonsense' }), HOME_DEFAULTS);  assert.equal(homeSettings({ home: { routing: false } }).routing, false);  assert.equal(homeSettings({ home: { routing: 'false' } }).routing, true, 'only the boolean false switches routing off');  assert.deepEqual(homeSettings({ home: { pollSec: 5 } }), { routing: true, pollSec: 5, waitMaxMin: 480 }, 'a partial block keeps the other defaults');  assert.deepEqual(homeSettings({ home: { waitMaxMin: 30 } }), { routing: true, pollSec: 60, waitMaxMin: 30 });  for (const bad of [0, -1, 1.5, 601, '60', null, NaN, {}]) assert.equal(homeSettings({ home: { pollSec: bad } }).pollSec, 60, `pollSec ${String(bad)}`);  for (const bad of [0, -1, 2.5, 1441, '480', null, NaN]) assert.equal(homeSettings({ home: { waitMaxMin: bad } }).waitMaxMin, 480, `waitMaxMin ${String(bad)}`);  assert.equal(homeSettings({ home: { pollSec: 600, waitMaxMin: 1440 } }).pollSec, 600, 'the limits are inclusive');  const { loadConfig, saveConfig, CONFIG_FILE } = await import('../lib/config.mjs');  const { unlinkSync } = await import('node:fs');  try {    assert.deepEqual(loadConfig().home, HOME_DEFAULTS);    saveConfig({ home: { routing: false, pollSec: 'x', waitMaxMin: 10 } });    assert.deepEqual(loadConfig().home, { routing: false, pollSec: 60, waitMaxMin: 10 });  } finally { try { unlinkSync(CONFIG_FILE); } catch { /* none */ } }});
 test('cli: config connectorParity.* saves into a nested block that keeps the other keys, and refuses bad values', () => {
   const w = cworld({ config: { remote: 'nas:backup/live', connectorParity: { staleDays: 3 } } });
   const file = join(w.stateDir, 'config.json');

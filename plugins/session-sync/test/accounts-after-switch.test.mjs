@@ -4,6 +4,7 @@
  * marker, an unsettled set still compares, a session told "not known" is asked again once). Fixture roots only.
  */
 
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, rmSync, existsSync, mkdtempSync, cpSync, mkdirSync } from 'node:fs';

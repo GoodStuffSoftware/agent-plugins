@@ -2,6 +2,7 @@
  * 0.5.14: the connector check after an account switch (lib/accounts/connectors.mjs). Synthetic stores, run records, transcripts and task
  * files in temp folders only; the live store and the live transcripts are never read. The toast is injected, so nothing is shown.
  */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
