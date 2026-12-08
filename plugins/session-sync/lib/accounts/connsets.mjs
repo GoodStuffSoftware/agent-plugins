@@ -954,7 +954,7 @@ export function precomputeStale(ctx, o = {}) {
     const sets = o.sets ?? readSets(ctx);
     const mine = sets.accounts[lower(m.to)];
     if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return false;
-    const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets });
+    const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets, projects: o.projects });
     // 0.5.30: only the sessions that use a connector that is stale for them are kept (count is theirs); the rest are `connector-stale --all`
     const usedRows = st.sessions.filter((x) => x.used?.length);
     const stale = { at: iso(now), days: st.days, known: st.known, count: usedRows.length, sessions: usedRows.slice(0, STALE_LINE_MAX).map((x) => ({ id: x.id, title: x.title, used: x.used.slice(0, 6) })) };

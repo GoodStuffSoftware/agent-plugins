@@ -12,7 +12,7 @@ import { accountLists } from '../lib/accounts/lists.mjs';
 import { collectStatus, formatStatus } from '../lib/accounts/report.mjs';
 import { listFolders, accountsOf } from '../lib/accounts/folders.mjs';
 import { emptyState } from '../lib/accounts/state.mjs';
-import { makeRoot, addFolder, putRecord, uuid, recordId } from './fixtures/store.mjs';
+import { makeRoot, addFolder, putRecord, putTranscript, uuid, recordId } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB } from './fixtures/cliworld.mjs';
 
 const A = uuid('a', 1); const B = uuid('b', 1);
@@ -149,6 +149,7 @@ test('cli: accounts connector-stale prints the flagged sessions as JSON and text
   w.setApp({ running: true, signedIn: CA });
   putRecord(w.fA.path, 11, { title: 'cli stale', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('9', 1)), snap(C2, uuid('e', 2))] });
   putRecord(w.fA.path, 12, { title: 'cli fine', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('e', 1)), snap(C2, uuid('e', 2))] });
+  putTranscript(join(w.home, '.claude', 'projects'), 11, ['mcp__claude_ai_Gmail__search']);   // 0.5.30: the stale session uses Gmail
   mkdirSync(w.acc, { recursive: true });
   writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: setEntry(CUR, { eventAt: new Date(now - 3600_000).toISOString(), capturedAt: new Date(now - 3600_000).toISOString() }) } }));
   const j = w.run(['accounts', 'connector-stale', '--json']);

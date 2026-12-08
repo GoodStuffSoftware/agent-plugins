@@ -14,7 +14,7 @@ import {
 import { link, livePass } from '../lib/accounts/pass.mjs';
 import { emptyState, saveState, resetMutations } from '../lib/accounts/state.mjs';
 import { answerPairs, pairKey } from '../lib/accounts/folders.mjs';
-import { makeRoot, makeClock, addFolder, putRecord, uuid } from './fixtures/store.mjs';
+import { makeRoot, makeClock, addFolder, putRecord, putTranscript, uuid } from './fixtures/store.mjs';
 import { createSim } from './fixtures/appsim.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB } from './fixtures/cliworld.mjs';
 
@@ -216,32 +216,34 @@ test('livePass: a switch writes the stale marker for the account switched to; a 
 
 /* ------------------------------------------------------------------ the SessionStart line */
 
-function stalePlace({ scan = true, settled = true, eventAfter = true, switchAgo = 3600_000, acctSet = CUR, otherSet = [...CUR, { ...C3, uuid: uuid('e', 3) }] } = {}) {
+function stalePlace({ used = true, scan = true, settled = true, eventAfter = true, switchAgo = 3600_000, acctSet = CUR, otherSet = [...CUR, { ...C3, uuid: uuid('e', 3) }] } = {}) {
   const w = world();
   const sw = w.now - switchAgo;
   const recent = new Date(w.now - DAY).toISOString();
   putRecord(w.fA.path, 1, { title: 'current', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('e', 1)), snap(C2, uuid('e', 2))] });
   putRecord(w.fA.path, 2, { title: 'Old [one] (ids)', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('9', 1)), snap(C2, uuid('e', 2))] });
+  const projects = join(w.r.root, 'projects');
+  if (used) putTranscript(projects, 2, ['mcp__claude_ai_Gmail__search']);   // 0.5.30: the session on the old Gmail id calls Gmail
   const ev = new Date(eventAfter ? sw + 5 * 60_000 : sw - 5 * 60_000).toISOString();
   const s = { v: 1, cursor: null, accounts: { [A]: entry(acctSet, { eventAt: ev, settled }), [B]: entry(otherSet) } };
   writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify(s));
   writeStaleMarker(w.ctx, { at: sw, to: A });
-  if (scan) precomputeStale(w.ctx, { now: w.now });   // the waiter's pass does this; the hook only reads what it stored
-  return { ...w, sw, s };
+  if (scan) precomputeStale(w.ctx, { now: w.now, projects });   // the waiter's pass does this; the hook only reads what it stored
+  return { ...w, sw, s, projects };
 }
 
 test('takeStaleReport: one line once per switch with the missing connectors and the sessions on old ids as links; then nothing', () => {
   const w = stalePlace();
   const t = takeStaleReport(w.ctx);
   assert.ok(t, 'a line is due');
-  assert.match(t, /account aaaaaaaa has 2 of 3 \(missing: Notes\)\./);
-  assert.match(t, /1 session\(s\) still hold old connector ids: \[Old one ids\]\(#local_[0-9a-f-]{36}\)/);
+  assert.doesNotMatch(t, /has 2 of 3|missing: Notes/, 'no account-level "has N of M" any more');
+  assert.match(t, /1 session\(s\) use connectors that still hold old ids: \[Old one ids\]\(#local_[0-9a-f-]{36}\) \(uses Gmail\)/);
   assert.match(t, /Open each once in the app sidebar/);
   assert.ok(!t.includes(SECRET) && !/Authorization|Bearer|headers/.test(t));
   assert.equal(takeStaleReport(w.ctx), null, 'told once for this switch');
   writeStaleMarker(w.ctx, { at: w.sw + 60_000, to: A });
   assert.equal(takeStaleReport(w.ctx), null, 'a newer switch waits for the waiter to scan');
-  precomputeStale(w.ctx, { now: w.now });
+  precomputeStale(w.ctx, { now: w.now, projects: w.projects });
   assert.ok(takeStaleReport(w.ctx), 'a newer switch is a new claim');
   for (const f of everyFile(w.r.acc)) assert.ok(!readFileSync(f, 'utf8').includes(SECRET), `${f} holds no secret`);
 });
@@ -251,7 +253,7 @@ test('takeStaleReport: waits, without taking its claim, until the set is settled
   assert.equal(takeStaleReport(w.ctx), null, 'unsettled');
   writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ ...w.s, accounts: { ...w.s.accounts, [A]: { ...w.s.accounts[A], settled: true } } }));
   assert.equal(takeStaleReport(w.ctx), null, 'settled but the waiter has not scanned: the hook does not');
-  assert.equal(precomputeStale(w.ctx, { now: w.now }), true);
+  assert.equal(precomputeStale(w.ctx, { now: w.now, projects: w.projects }), true);
   assert.ok(takeStaleReport(w.ctx), 'the claim was not used up while it waited');
   w = stalePlace({ eventAfter: false });
   assert.equal(takeStaleReport(w.ctx), null, 'the set is from before the switch');
@@ -263,7 +265,7 @@ test('takeStaleReport: waits, without taking its claim, until the set is settled
 test('takeStaleReport: level account with no stale session says nothing but is not asked about again; an old marker is dropped; a long list is cut', () => {
   let w = stalePlace({ otherSet: CUR, scan: false });
   rmSync(join(w.fA.path, readdirSync(w.fA.path).find((n) => n.endsWith('.json') && readFileSync(join(w.fA.path, n), 'utf8').includes('Old [one]'))));
-  precomputeStale(w.ctx, { now: w.now });
+  precomputeStale(w.ctx, { now: w.now, projects: w.projects });
   assert.equal(takeStaleReport(w.ctx), null);
   assert.ok(existsSync(join(w.r.acc, `connector-stale-told-${w.sw}`)), 'parity is a told switch too');
   w = stalePlace();
@@ -271,10 +273,10 @@ test('takeStaleReport: level account with no stale session says nothing but is n
   assert.equal(takeStaleReport(w.ctx), null);
   assert.equal(existsSync(staleMarkerFile(w.ctx)), false, 'the expired marker is removed');
   w = stalePlace({ scan: false });
-  for (let i = 10; i < 20; i++) putRecord(w.fA.path, i, { title: `many ${i}`, lastActivityAt: new Date(w.now - DAY).toISOString(), remoteMcpServersConfig: [snap(C1, uuid('9', i))] });
-  precomputeStale(w.ctx, { now: w.now });
+  for (let i = 10; i < 20; i++) { putRecord(w.fA.path, i, { title: `many ${i}`, lastActivityAt: new Date(w.now - DAY).toISOString(), remoteMcpServersConfig: [snap(C1, uuid('9', i))] }); putTranscript(w.projects, i, ['mcp__claude_ai_Gmail__search']); }
+  precomputeStale(w.ctx, { now: w.now, projects: w.projects });
   const t = takeStaleReport(w.ctx);
-  assert.match(t, /11 session\(s\) still hold old connector ids/);
+  assert.match(t, /11 session\(s\) use connectors that still hold old ids/);
   assert.match(t, /and 3 more\./);
   assert.equal((t.match(/\]\(#local_/g) ?? []).length, 8);
 });
@@ -300,36 +302,36 @@ test('cli hook: auto-pull --from-hook adds the connector line once per switch; u
   put(true);
   let r = w.run(['auto-pull', '--from-hook']);
   assert.equal(r.status, 0, r.stderr);
-  assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
+  assert.doesNotMatch(ctxText(r), /use connectors that still hold old ids/);
   // a marker, set not settled: waits
   writeFileSync(join(w.acc, 'connector-stale.json'), JSON.stringify({ v: 1, switchAt: new Date(sw).toISOString(), to: CA, createdAt: new Date(sw).toISOString() }));
   put(false);
   r = w.run(['auto-pull', '--from-hook']);
-  assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
+  assert.doesNotMatch(ctxText(r), /use connectors that still hold old ids/);
   // config off: nothing even when settled
   put(true);
   const cfgFile = join(w.stateDir, 'config.json');
   const cfg = JSON.parse(readFileSync(cfgFile, 'utf8'));
   writeFileSync(cfgFile, JSON.stringify({ ...cfg, connectorParity: { enabled: false } }));
   r = w.run(['auto-pull', '--from-hook']);
-  assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
+  assert.doesNotMatch(ctxText(r), /use connectors that still hold old ids/);
   writeFileSync(cfgFile, JSON.stringify(cfg));
   // settled but the waiter has not stored its scan: the hook says nothing and does not scan
   r = w.run(['auto-pull', '--from-hook']);
-  assert.doesNotMatch(ctxText(r), /connectors after the account switch/);
+  assert.doesNotMatch(ctxText(r), /use connectors that still hold old ids/);
   const staleId = readdirSync(w.fA.path).find((n) => n.endsWith('.json') && readFileSync(join(w.fA.path, n), 'utf8').includes('hook stale')).replace(/.json$/, '');
-  writeFileSync(join(w.acc, 'connector-stale.json'), JSON.stringify({ v: 1, switchAt: new Date(sw).toISOString(), to: CA, createdAt: new Date(sw).toISOString(), stale: { at: new Date(sw).toISOString(), days: 7, known: true, count: 1, sessions: [{ id: staleId, title: 'hook stale' }] } }));
+  writeFileSync(join(w.acc, 'connector-stale.json'), JSON.stringify({ v: 1, switchAt: new Date(sw).toISOString(), to: CA, createdAt: new Date(sw).toISOString(), stale: { at: new Date(sw).toISOString(), days: 7, known: true, count: 1, sessions: [{ id: staleId, title: 'hook stale', used: ['Gmail'] }] } }));
   // settled, scanned and enabled: the line, once
   r = w.run(['auto-pull', '--from-hook']);
   assert.equal(r.status, 0, r.stderr);
   const line = ctxText(r);
-  assert.match(line, /connectors after the account switch/);
-  assert.match(line, /account aaaaaaaa has 2 of 3 \(missing: Notes\)/);
-  assert.match(line, /\[hook stale\]\(#local_/);
+  assert.match(line, /use connectors that still hold old ids/);
+  assert.doesNotMatch(line, /has 2 of 3|missing: Notes/);
+  assert.match(line, /\[hook stale\]\(#local_[0-9a-f-]{36}\) \(uses Gmail\)/);
   assert.ok(!r.stdout.includes(SECRET));
   r = w.run(['auto-pull', '--from-hook']);
   assert.equal(r.status, 0);
-  assert.doesNotMatch(ctxText(r), /connectors after the account switch/, 'told once');
+  assert.doesNotMatch(ctxText(r), /use connectors that still hold old ids/, 'told once');
   // damaged files: the hook still ends cleanly
   writeFileSync(join(w.acc, 'connector-stale.json'), '{broken');
   writeFileSync(join(w.acc, 'connector-sets.json'), '{broken');
@@ -347,7 +349,7 @@ test('takeStaleReport: the hook never scans the session store: records added aft
   const t0 = performance.now();
   const t = takeStaleReport(w.ctx);
   const ms = performance.now() - t0;
-  assert.match(t, /1 session\(s\) still hold old connector ids/, 'only what the waiter stored, not the 2000 new stale records');
+  assert.match(t, /1 session\(s\) use connectors that still hold old ids/, 'only what the waiter stored, not the 2000 new stale records');
   assert.ok(ms < 500, `the hook read took ${Math.round(ms)} ms`);
 });
 
