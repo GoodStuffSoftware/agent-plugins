@@ -1547,6 +1547,31 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.autoRestore') {   // 0.6.0: restore-connectors skips its ask once per switch (hard stops unchanged)
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config connectorParity.autoRestore <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ connectorParity: { autoRestore: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'home.routing') {   // 0.6.0: false = legacy, every session is told what is waiting as before
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config home.routing <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ home: { routing: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'home.pollSec' || key === 'home.waitMaxMin') {
+    const max = key === 'home.pollSec' ? 3600 : 1440;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from 1 to ${max}.`); process.exit(2); }
+    saveConfig({ home: { [key.slice(5)]: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
     const urls = value.split(/[\s,]+/).filter(Boolean);
     if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
@@ -1597,7 +1622,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
   process.exit(2);
 }
 

@@ -237,6 +237,7 @@ export function saveConfig(patch) {
   }
   if (patch.connectorParity && typeof patch.connectorParity === 'object') next.connectorParity = { ...(current.connectorParity && typeof current.connectorParity === 'object' ? current.connectorParity : {}), ...patch.connectorParity };
   if (patch.pluginMirror && typeof patch.pluginMirror === 'object') next.pluginMirror = { ...(current.pluginMirror && typeof current.pluginMirror === 'object' ? current.pluginMirror : {}), ...patch.pluginMirror };
+  if (patch.home && typeof patch.home === 'object') next.home = { ...(current.home && typeof current.home === 'object' ? current.home : {}), ...patch.home };
   if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
   // Never persist derived fields
   delete next.remoteFrom;
@@ -296,6 +297,7 @@ export function describeConfig(cfg = loadConfig()) {
     connectorParity: connectorParitySettings(cfg),
     pluginMirror: pluginMirrorSettings(cfg),
     crossOrg: crossOrgSettings(cfg),
+    home: homeSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),
