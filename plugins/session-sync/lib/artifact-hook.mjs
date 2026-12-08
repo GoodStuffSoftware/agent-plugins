@@ -90,7 +90,7 @@ try {
             const active = await activeAccount();
             const interactive = active ? await interactiveSessionFor(active, sid) : null;
             if (active && !interactive) noteAfterSwitchSkip(acc, sid);
-            else if (active && claimAfterSwitchNudge(acc, Date.now(), sid)) { nudge = afterSwitchInstruction(); log(`after-switch: skill nudge given to session ${sid.slice(0, 8)}`); }
+            else if (active && claimAfterSwitchNudge(acc, Date.now(), sid)) { nudge = afterSwitchInstruction(sid); log(`after-switch: skill nudge given to session ${sid.slice(0, 8)}`); }
           } catch (e) { log(`after-switch nudge failed: ${e?.message || e}`); }
         }
         // The nudged session gets only the nudge: the skill does the connector check and the restore handoff itself. Their markers are NOT spent here, so a
@@ -102,7 +102,7 @@ try {
           const ctx = makeCtx();
           const cfg = loadConfig();
           let rc = { act: false };
-          if (reconnectDue) { try { rc = await reconnectCheck({ ctx, cfg, sessionKey: sid }); } catch (e) { log(`connector-reconnect failed: ${e?.message || e}`); } }
+          if (reconnectDue) { try { rc = await reconnectCheck({ ctx, cfg, sessionKey: sid, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : undefined }); } catch (e) { log(`connector-reconnect failed: ${e?.message || e}`); } }
           let d = { act: false };
           // a restore failure must not swallow the connector check whose marker is already spent
           if (restoreDue) { try { d = await restoreWake({ ctx, cfg, sessionKey: sid, sessionCheck: (active) => interactiveSessionFor(active, sid) }); } catch (e) { log(`connector-restore failed: ${e?.message || e}`); } }

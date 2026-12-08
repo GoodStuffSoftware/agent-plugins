@@ -22,6 +22,8 @@ import { listFolders, accountsOf, UUID } from './folders.mjs';
 import { switchHistory, acctAt } from './rclinks.mjs';
 import { signedInNow } from './appstate.mjs';
 import { normUrl, displayUrl, isRedactedUrl, clean } from './lists.mjs';
+import { usedToolIds, transcriptFor, usedNames } from './connuse.mjs';
+import { claudeHome } from '../paths.mjs';
 
 /** An event is settled once its sign-in has run this long (the first refreshes after a switch can be partial: 4, then 8, then 9). */
 export const SETTLE_MS = 10 * 60 * 1000;
@@ -651,12 +653,29 @@ const msOf = (v) => (typeof v === 'number' ? v : Date.parse(v ?? ''));
 const remoteOn = (rec) => rec.remoteControlUserEnabled === true || rec.remoteControlActive === true || (Array.isArray(rec.bridgeSessionIds) && rec.bridgeSessionIds.length > 0);
 
 /**
+ * Every connector the sets know, by key: {name, ids} where ids = every uuid it has had in any account's captured set (old or new). 0.5.30.
+ * @returns {Map<string,{name:string, ids:Set<string>}>}
+ */
+export function connectorIndex(sets) {
+  const idx = new Map();
+  for (const e of Object.values(sets?.accounts ?? {})) for (const c of e.connectors ?? []) {
+    const k = connectorKey(c);
+    const cur = idx.get(k) ?? { name: c.name, ids: new Set() };
+    if (c.uuid) cur.ids.add(c.uuid);
+    idx.set(k, cur);
+  }
+  return idx;
+}
+
+/**
  * Sessions of the signed-in account whose stored connector snapshot is out of step with the account's captured set: `staleIds` = entries whose uuid
  * is not one of the account's connector uuids (an id from the other account, or a connector that is gone), `lacking` = connectors the account has that the
  * snapshot does not hold. Live folders of that account only; not archived, not a scheduled-task run; active within `days`, or Remote Control on.
  * Reads id, title, lastActivityAt and the name, url and uuid of each entry; nothing else. A session only the app can refresh: open it once.
- * o: { active, days, now, sets (injected) }
- * @returns {{active, setAt, settled, days, known, reason, sessions:[{id, title, lastActivityAt, staleIds, lacking}]}}
+ * 0.5.30: each row also holds `used`: the names, among the connectors that make it stale (old ids, lacking), that the session's own transcript
+ * calls (tool_use names only, connuse.mjs); [] when the transcript is not found or uses none of them. All rows are returned; `viewStale` filters.
+ * o: { active, days, now, sets (injected), projects (the transcript folder), useCache (a folder for the per-transcript cache) }
+ * @returns {{active, setAt, settled, days, known, reason, sessions:[{id, title, lastActivityAt, staleIds, lacking, used}]}}
  */
 export function staleSessions(ctx, o = {}) {
   const now = o.now ?? ctx.now();
@@ -669,6 +688,9 @@ export function staleSessions(ctx, o = {}) {
   if (!set) return { ...base, reason: `no captured connector set for account ${id8(active)}` };
   const uuids = new Set(set.connectors.map((c) => c.uuid).filter(Boolean));
   const keys = new Map(set.connectors.map((c) => [connectorKey(c), c]));
+  const index = connectorIndex(sets);
+  const projects = o.projects ?? join(claudeHome(), 'projects');
+  const cacheDir = o.useCache ?? accPath(ctx, 'connector-use');
   const seen = new Map();
   for (const f of ctx.store ? listFolders(ctx.store).filter((x) => x.acct === active) : []) {
     let names; try { names = readdirSync(f.path); } catch { continue; }
@@ -693,16 +715,31 @@ export function staleSessions(ctx, o = {}) {
     const have = new Set(list.map(connectorKey));
     const lacking = [...keys.keys()].filter((k) => !have.has(k)).length;
     if (!staleIds && !lacking) continue;
-    sessions.push({ id, title: clean(rec.title, 60), lastActivityAt: Number.isFinite(last) ? iso(last) : null, staleIds, lacking });
+    // the connectors behind the staleness: entries with an old id, and the account's connectors the snapshot lacks
+    const affected = [
+      ...list.filter((c) => c.uuid && !uuids.has(c.uuid)).map((c) => ({ name: c.name, ids: [...(index.get(connectorKey(c))?.ids ?? []), c.uuid] })),
+      ...[...keys.keys()].filter((k) => !have.has(k)).map((k) => ({ name: keys.get(k).name, ids: [...(index.get(k)?.ids ?? [])] })),
+    ];
+    const tp = transcriptFor(projects, rec);
+    const used = tp ? usedNames(usedToolIds(tp, { cacheDir }), affected) : [];
+    sessions.push({ id, title: clean(rec.title, 60), lastActivityAt: Number.isFinite(last) ? iso(last) : null, staleIds, lacking, used });
   }
   sessions.sort((a, b) => (Date.parse(b.lastActivityAt ?? '') || 0) - (Date.parse(a.lastActivityAt ?? '') || 0) || (a.id < b.id ? -1 : 1));
   return { ...base, known: true, setAt: set.eventAt, settled: set.settled, sessions };
 }
 
+/** 0.5.30: the default view keeps only the sessions that use a connector that is stale for them; `all` keeps every row. `hidden` counts the others. */
+export function viewStale(r, { all = false } = {}) {
+  const rows = r.sessions ?? [];
+  const sessions = all ? rows : rows.filter((s) => s.used?.length);
+  return { ...r, sessions, hidden: all ? 0 : rows.length - sessions.length, all };
+}
+
 export function formatStale(r) {
   if (!r.known) return [`connector-stale: ${r.reason ?? 'unknown'}; nothing compared`];
-  const out = [`account ${r.active}: ${r.sessions.length} session(s) with an out-of-date connector snapshot (active in the last ${r.days} days or Remote Control on)${r.settled ? '' : '; the account set is not settled, this may list too many'}`];
-  for (const s of r.sessions) out.push(`${s.id.slice(0, 14)}  ${s.title || '(untitled)'}  old ids: ${s.staleIds}, lacking: ${s.lacking}`);
+  const out = [`account ${r.active}: ${r.sessions.length} session(s) with an out-of-date connector snapshot${r.all === false ? ' that use one of those connectors' : ''} (active in the last ${r.days} days or Remote Control on)${r.settled ? '' : '; the account set is not settled, this may list too many'}`];
+  for (const s of r.sessions) out.push(`${s.id.slice(0, 14)}  ${s.title || '(untitled)'}  old ids: ${s.staleIds}, lacking: ${s.lacking}, used: ${s.used?.length ? s.used.join(', ') : 'none'}`);
+  if (r.hidden) out.push(`${r.hidden} more session(s) are out of date but use none of the connectors that are stale for them (hidden; --all lists them).`);
   if (r.sessions.length) out.push('Open each once in the app sidebar to refresh it (nothing is lost, no restart).');
   return out;
 }
@@ -918,7 +955,9 @@ export function precomputeStale(ctx, o = {}) {
     const mine = sets.accounts[lower(m.to)];
     if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return false;
     const st = staleSessions(ctx, { active: m.to, days: o.days, now, sets });
-    const stale = { at: iso(now), days: st.days, known: st.known, count: st.sessions.length, sessions: st.sessions.slice(0, STALE_LINE_MAX).map((x) => ({ id: x.id, title: x.title })) };
+    // 0.5.30: only the sessions that use a connector that is stale for them are kept (count is theirs); the rest are `connector-stale --all`
+    const usedRows = st.sessions.filter((x) => x.used?.length);
+    const stale = { at: iso(now), days: st.days, known: st.known, count: usedRows.length, sessions: usedRows.slice(0, STALE_LINE_MAX).map((x) => ({ id: x.id, title: x.title, used: x.used.slice(0, 6) })) };
     writeJsonAtomic(staleMarkerFile(ctx), { v: 1, switchAt: m.switchAt, to: m.to, createdAt: m.createdAt, stale });
     return true;
   } catch { return false; }
@@ -950,27 +989,15 @@ export function takeStaleReport(ctx, o = {}) {
     if (!mine || !mine.settled || !(Date.parse(mine.eventAt) >= sw)) return null;
     const stale = isObj(m.stale) && Array.isArray(m.stale.sessions) ? m.stale : null;
     if (!stale) return null;   // the waiter has not scanned the store yet; the hook never does
-    const waivers = readWaivers(ctx);
-    const miss = new Map();
-    let total = mine.connectors.length;
-    for (const [a, e] of Object.entries(sets.accounts)) {
-      if (a === lower(m.to)) continue;
-      for (const c of diffSets(e, mine, waivers, m.to).missing) if (!miss.has(connectorKey(c))) miss.set(connectorKey(c), c);
-    }
-    total += miss.size;
+    // 0.5.30: the line names only sessions that use a connector that is stale for them (the waiter stored those) and only those connectors; none: silent
     const st = {
-      sessions: stale.sessions.filter((x) => isObj(x) && /^local_[0-9a-f-]{36}$/i.test(String(x.id))).map((x) => ({ id: x.id, title: clean(x.title, 60) })),
-      count: Number.isFinite(stale.count) ? stale.count : stale.sessions.length,
+      sessions: stale.sessions.filter((x) => isObj(x) && /^local_[0-9a-f-]{36}$/i.test(String(x.id)) && Array.isArray(x.used) && x.used.length).map((x) => ({ id: x.id, title: clean(x.title, 60), used: x.used.filter((n) => typeof n === 'string').map((n) => clean(n, 40)) })),
     };
+    st.count = st.sessions.length ? (Number.isFinite(stale.count) ? Math.max(stale.count, st.sessions.length) : st.sessions.length) : 0;
     if (!claimStale(ctx, sw)) return null;
-    if (!miss.size && !st.count) return null;
-    const parts = [`session-sync: connectors after the account switch at ${m.switchAt}: account ${id8(m.to)} has ${mine.connectors.length} of ${total}`];
-    if (miss.size) parts[0] += ` (missing: ${[...miss.values()].map((c) => c.name).join(', ')})`;
-    let text = `${parts[0]}.`;
-    if (st.count) {
-      const shown = st.sessions.slice(0, STALE_LINE_MAX).map((s) => `[${(s.title || 'untitled').replace(/[[\]()]/g, ' ').replace(/\s+/g, ' ').trim()}](#${s.id})`);
-      text += ` ${st.count} session(s) still hold old connector ids: ${shown.join(', ')}${st.count > STALE_LINE_MAX ? `, and ${st.count - STALE_LINE_MAX} more` : ''}. Open each once in the app sidebar (nothing is lost, no restart).`;
-    }
+    if (!st.count) return null;
+    const shown = st.sessions.slice(0, STALE_LINE_MAX).map((x) => `[${(x.title || 'untitled').replace(/[[\]()]/g, ' ').replace(/\s+/g, ' ').trim()}](#${x.id}) (uses ${x.used.join(', ')})`);
+    const text = `session-sync: after the account switch at ${m.switchAt}, ${st.count} session(s) use connectors that still hold old ids: ${shown.join(', ')}${st.count > STALE_LINE_MAX ? `, and ${st.count - STALE_LINE_MAX} more` : ''}. Open each once in the app sidebar (nothing is lost, no restart). Sessions that use none of them are not listed.`;
     return text;
   } catch { return null; }
 }
