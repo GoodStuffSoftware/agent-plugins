@@ -81,6 +81,17 @@ export function putRecord(folderPath, n, over = {}, mtimeMs) {
   return p;
 }
 
+/**
+ * 0.5.30: a transcript for fixture record n (cwd C:\synthetic\project-n, CLI session uuid('d', n)) under `projects`: one assistant line with a
+ * tool_use block per tool name. Structure only, no message text.
+ */
+export function putTranscript(projects, n, tools) {
+  const d = join(projects, `C--synthetic-project-${n}`);
+  mkdirSync(d, { recursive: true });
+  const line = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: tools.map((name, i) => ({ type: 'tool_use', id: `t${i}`, name, input: {} })) } });
+  writeFileSync(join(d, `${uuid('d', n)}.jsonl`), `${line}\n`);
+}
+
 export function putTombstone(folderPath, key, ms) {
   const p = join(folderPath, `deleted_${key}`);
   writeFileSync(p, String(ms));

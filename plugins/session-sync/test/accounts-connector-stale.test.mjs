@@ -12,7 +12,7 @@ import { accountLists } from '../lib/accounts/lists.mjs';
 import { collectStatus, formatStatus } from '../lib/accounts/report.mjs';
 import { listFolders, accountsOf } from '../lib/accounts/folders.mjs';
 import { emptyState } from '../lib/accounts/state.mjs';
-import { makeRoot, addFolder, putRecord, uuid, recordId } from './fixtures/store.mjs';
+import { makeRoot, addFolder, putRecord, putTranscript, uuid, recordId } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB } from './fixtures/cliworld.mjs';
 
 const A = uuid('a', 1); const B = uuid('b', 1);
@@ -149,6 +149,7 @@ test('cli: accounts connector-stale prints the flagged sessions as JSON and text
   w.setApp({ running: true, signedIn: CA });
   putRecord(w.fA.path, 11, { title: 'cli stale', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('9', 1)), snap(C2, uuid('e', 2))] });
   putRecord(w.fA.path, 12, { title: 'cli fine', lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('e', 1)), snap(C2, uuid('e', 2))] });
+  putTranscript(join(w.home, '.claude', 'projects'), 11, ['mcp__claude_ai_Gmail__search']);   // 0.5.30: the stale session uses Gmail
   mkdirSync(w.acc, { recursive: true });
   writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: setEntry(CUR, { eventAt: new Date(now - 3600_000).toISOString(), capturedAt: new Date(now - 3600_000).toISOString() }) } }));
   const j = w.run(['accounts', 'connector-stale', '--json']);
@@ -164,6 +165,30 @@ test('cli: accounts connector-stale prints the flagged sessions as JSON and text
   assert.equal(w.run(['accounts', 'connector-stale', '--days', '0']).status, 2);
   assert.equal(w.run(['accounts', 'connector-stale', '--days', 'x']).status, 2);
   for (const f of everyFile(w.acc)) assert.ok(!readFileSync(f, 'utf8').includes(SECRET), `${f} holds no secret`);
+});
+
+test('cli: connector-stale lists only sessions that use a stale connector (old id and claude_ai_ name forms); --all lists the rest', () => {
+  const w = cworld();
+  const now = Date.now();
+  const recent = new Date(now - DAY).toISOString();
+  const projects = join(w.home, '.claude', 'projects');
+  w.setApp({ running: true, signedIn: CA });
+  const stale = (n, title) => putRecord(w.fA.path, n, { title, lastActivityAt: recent, remoteMcpServersConfig: [snap(C1, uuid('9', 1)), snap(C2, uuid('e', 2))] });
+  stale(21, 'used by name'); putTranscript(projects, 21, ['mcp__claude_ai_Gmail__search']);
+  stale(22, 'used by old id'); putTranscript(projects, 22, [`mcp__${uuid('9', 1)}__search`]);
+  stale(23, 'unused'); putTranscript(projects, 23, ['Bash', 'mcp__claude_ai_Drive__list']);   // Drive is current in this session record: not stale for it
+  stale(24, 'no transcript');
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: setEntry(CUR, { eventAt: new Date(now - 3600_000).toISOString(), capturedAt: new Date(now - 3600_000).toISOString() }) } }));
+  const d = JSON.parse(w.run(['accounts', 'connector-stale', '--json']).stdout);
+  assert.deepEqual(d.sessions.map((s) => s.title).sort(), ['used by name', 'used by old id']);
+  assert.equal(d.hidden, 2);
+  assert.ok(d.sessions.every((s) => s.used.includes('Gmail')), JSON.stringify(d.sessions));
+  const a = JSON.parse(w.run(['accounts', 'connector-stale', '--all', '--json']).stdout);
+  assert.equal(a.sessions.length, 4);
+  assert.equal(a.hidden, 0);
+  const t = w.run(['accounts', 'connector-stale']).stdout;
+  assert.match(t, /2 more session\(s\) are out of date but use none/);
 });
 
 test('cli: accounts status --json tags each view with its connector source', () => {

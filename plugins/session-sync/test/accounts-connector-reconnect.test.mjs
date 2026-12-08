@@ -26,6 +26,8 @@ const C1 = { name: 'Gmail', url: 'https://gmail.example.test/mcp' };
 const C2 = { name: 'Drive', url: 'https://drive.example.test/mcp' };
 const entry = (conns, over = {}) => ({ org: null, capturedAt: '2026-01-15T00:00:00.000Z', eventAt: '2026-01-15T00:00:00.000Z', sessionId: 'local_x', serverCount: conns.length, settled: true, withheld: false, connectors: conns, ...over });
 const iso = (ms) => new Date(ms).toISOString();
+/** One transcript assistant line with a tool_use block per tool name (structure only, no message text). */
+const assistantLine = (tools) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: tools.map((name, i) => ({ type: 'tool_use', id: `t${i}`, name, input: {} })) } }) + '\n';
 
 /** A root where B is the signed-in account (switched to at `sw`), with its connector set, and the sessions n = 1.. as records of B. */
 function world({ switchedAgo = 60 * MIN } = {}) {
@@ -43,7 +45,10 @@ function world({ switchedAgo = 60 * MIN } = {}) {
   const w = { r, ctx: r.ctx, now, sw, folder, setHistory };
   /** n: a session of B whose record says it started `startedMs` (absolute). Its CLI session id is the one the check is given. */
   w.session = (n, startedMs, over = {}) => { putRecord(folder.path, n, { createdAt: iso(startedMs), ...over }); return uuid('d', n); };
-  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, ...o });
+  // 0.5.30: only connectors the session's own transcript calls are named; the default transcript calls both
+  w.transcript = join(r.root, 'used-both.jsonl');
+  writeFileSync(w.transcript, assistantLine(['mcp__claude_ai_Gmail__search', 'mcp__claude_ai_Drive__list']));
+  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, transcript: w.transcript, ...o });
   return w;
 }
 
@@ -151,6 +156,33 @@ test('the instruction: tools line, reconnect rule, never set_session_connector_e
   assert.match(reconnectInstruction({ expected: [] }), /expected connector list is not known/);
 });
 
+test('0.5.30: the session snapshot of old ids counts: a call under an old uuid the sets never held names the connector; without the snapshot it is silent', async () => {
+  const w = world();
+  const old = uuid('9', 1);
+  writeFileSync(w.transcript, assistantLine([`mcp__${old}__search`]));
+  const noSnap = w.session(1, w.sw - 120 * MIN);
+  assert.equal((await w.check(noSnap)).reason, 'none-used');
+  const w2 = world();
+  writeFileSync(w2.transcript, assistantLine([`mcp__${old}__search`]));
+  const sid = w2.session(1, w2.sw - 120 * MIN, { remoteMcpServersConfig: [{ name: 'Gmail', url: C1.url, uuid: old }] });
+  const d = await w2.check(sid);
+  assert.equal(d.act, true, d.reason);
+  assert.match(d.text, /should have: Gmail\./);
+});
+
+test('0.5.30: the first ask with no list known drops needs_auth rows the session did not use', async () => {
+  const w = world();
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: entry([{ ...C1, uuid: uuid('e', 1) }]), [B]: entry([], { org: OB }) } }));
+  const d = await w.check(w.session(1, w.sw - 120 * MIN));
+  assert.equal(d.act, true, d.reason);
+  assert.match(d.text, /not known yet/);
+  assert.match(d.text, /with no list, name a needs_auth row only when this session itself has used that connector/);
+  assert.match(d.text, /never name a connector this session does not use/);
+  const listed = reconnectInstruction({ expected: ['Gmail'] });
+  assert.match(listed, /name a needs_auth row only when it is in that list/);
+  assert.doesNotMatch(listed, /with no list/);
+});
+
 test('0.5.25: local entries from the local-entry state are re-dialed by ToolSearch by name; other user rows are ignored; no state, no rule', async () => {
   const w = world();
   writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { bus: { url: 'https://bus.example.test/mcp' }, 'grocery-run': { url: 'https://g.example.test/mcp' } } }));
@@ -202,7 +234,9 @@ test('hook: a due session gets one additionalContext once; the second prompt pri
   writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CA]: entry([{ ...C1, uuid: uuid('e', 1) }]), [CB]: entry([{ ...C1, uuid: uuid('f', 1) }], { org: COB }) } }));
   putRecord(w.fB.path, 9, { createdAt: iso(sw - 3600_000) });
   const sid = uuid('d', 9);
-  const run = (payload) => spawnSync(process.execPath, [HOOK, 'restore'], { input: JSON.stringify(payload), encoding: 'utf8', timeout: 30000, windowsHide: true, env });
+  const tp = join(home, 'used-gmail.jsonl');
+  writeFileSync(tp, assistantLine(['mcp__claude_ai_Gmail__search']));
+  const run = (payload) => spawnSync(process.execPath, [HOOK, 'restore'], { input: JSON.stringify({ transcript_path: tp, ...payload }), encoding: 'utf8', timeout: 30000, windowsHide: true, env });
   let r = run({ session_id: sid, prompt: '/clear' });
   assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '');
   r = run({ session_id: sid, prompt: 'hello' });

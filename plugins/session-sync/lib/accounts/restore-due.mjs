@@ -184,9 +184,10 @@ export function afterSwitchDoneAt(acc, sw) {
 }
 
 /** The nudge text: names the skill, no account detail. */
-export function afterSwitchInstruction() {
+export function afterSwitchInstruction(sid) {
+  const sess = typeof sid === 'string' && /^[0-9a-f-]{36}$/i.test(sid) ? ` Pass this session's id to the command: \`accounts after-switch --session ${sid}\` (it names the connectors this session uses; only those are worth a word to the user).` : '';
   return [
-    'session-sync: the app just switched accounts and nobody has run the post-switch check yet. Before anything else, run the `after-switch` skill once (Skill tool, `session-sync:after-switch`; it runs the plugin\'s `accounts after-switch` command and the few steps only a session can do). The plugin already did the rest and wrote its report.',
+    'session-sync: the app just switched accounts and nobody has run the post-switch check yet. Before anything else, run the `after-switch` skill once (Skill tool, `session-sync:after-switch`; it runs the plugin\'s `accounts after-switch` command and the few steps only a session can do). The plugin already did the rest and wrote its report.' + sess,
     'Tell the user one short line with the result; if it needs them (a sign-in, a browser step), say what. If the user is busy, mention it in one line and carry on with their request first. Other sessions are not asked, only this one.',
   ].join('\n');
 }

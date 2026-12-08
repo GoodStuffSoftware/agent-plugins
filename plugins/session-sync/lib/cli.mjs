@@ -37,7 +37,7 @@ import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './a
 import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
-import { rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
+import { findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
 import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone } from './accounts/rclinks.mjs';
 import { spawnPlan, spawnFixStep, spawnLook, spawnLine } from './accounts/rcspawn.mjs';
@@ -47,7 +47,9 @@ import { launchDetached, launchViaHelper } from './accounts/launcher.mjs';
 import { connectorCheck, backgroundConnectorCheck, connectorHookStep, takeConnectorReport, HOOK_THROTTLE_MS } from './accounts/connectors.mjs';
 import { planGoLive, beginGoLive, runGoLive, goLiveInProgress, resumeIfDead, replaceWaitingRunner, PLUGIN_VERSION, copyWords, takeGoLiveReport, runnerAlive, goLiveLogFile, goLiveResultFile } from './accounts/golive.mjs';
 import { quitSupport } from './accounts/appquit.mjs';
-import { staleSessions, formatStale, restorePlan, formatRestorePlan, takeStaleReport } from './accounts/connsets.mjs';
+import { staleSessions, viewStale, formatStale, restorePlan, formatRestorePlan, takeStaleReport, readSets, connectorIndex } from './accounts/connsets.mjs';
+import { usedToolIds, usedNames } from './accounts/connuse.mjs';
+
 import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntriesStatus, rememberClaude, readRecord as readLocalRecord } from './accounts/localentries.mjs';
 import { localEntryProblem } from './config.mjs';
 import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
@@ -905,7 +907,26 @@ async function connectorAddWebCommand(ctx, args) {
  * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
  * --done marks the switch done: no more nudges for it.
  */
+/**
+ * 0.5.30: the connectors the calling session USES (its own transcript's tool_use names, connuse.mjs), by the names the sets know them by. The session id comes
+ * from `--session <cliSessionId>` (the nudge passes it) or the CLAUDE_CODE_SESSION_ID / CLAUDE_SESSION_ID environment variable; no id or no transcript: known false.
+ */
+function sessionUsedConnectors(ctx, args, env = process.env) {
+  const i = args.indexOf('--session');
+  const sid = String((i >= 0 ? args[i + 1] : env.CLAUDE_CODE_SESSION_ID ?? env.CLAUDE_SESSION_ID) ?? '').toLowerCase();
+  const none = { known: false, session: null, names: [] };
+  try {
+    if (!/^[0-9a-f-]{36}$/.test(sid)) return none;
+    const tp = findTranscript(defaultProjects(), { cliSessionId: sid });
+    const ids = tp ? usedToolIds(tp, { cacheDir: accPath(ctx, 'connector-use') }) : null;
+    if (!ids) return { ...none, session: sid.slice(0, 8) };
+    const idx = connectorIndex(readSets(ctx));
+    return { known: true, session: sid.slice(0, 8), names: usedNames(ids, [...idx.values()].map((c) => ({ name: c.name, ids: [...c.ids] }))) };
+  } catch { return none; }
+}
+
 async function afterSwitchCommand(ctx, args) {
+  const usedConnectors = sessionUsedConnectors(ctx, args);
   const rep = await buildReport(ctx, { live: true, busUrls: loadConfig().connectorParity.busUrls });
   const sw = rep?.sw ?? 0;
   const doneBefore = sw ? afterSwitchDoneAt(ctx.acc, sw) : null;
@@ -914,26 +935,27 @@ async function afterSwitchCommand(ctx, args) {
   const s = rep?.steps ?? {};
   const done = !!doneBefore || mark;   // a switch marked done has no session steps left
   const sessionSteps = !rep || done ? [] : [
-    'Connector check of this session: ToolSearch select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector; call session_connectors_status; reconnect_session_connector for each failed row of kind connector or plugin; for a failed user row named in localEntries, one ToolSearch whose query holds the name; never set_session_connector_enabled.',
+    'Connector check of this session (name a missing or needs_auth connector only when it is in usedConnectors.names; say nothing about the others): ToolSearch select:mcp__ccd_connectors__session_connectors_status,mcp__ccd_connectors__reconnect_session_connector; call session_connectors_status; reconnect_session_connector for each failed row of kind connector or plugin; for a failed user row named in localEntries, one ToolSearch whose query holds the name; never set_session_connector_enabled.',
     ...(s.restore?.known && s.restore.parity === false ? ['The connector restore plan is not level: hand off to the restore-connectors skill (accounts connectors --restore-plan).'] : []),
     ...(s.rcNames?.checked && (s.rcNames.randomNamed > 0 || s.rcNames.queued > 0 || s.rcNames.attention) ? ['Remote Control: names need attention; follow `accounts ready` guidance for interactive sessions active in the last 7 days.'] : []),
     ...(s.artifacts?.pending > 0 ? ['The artifact queue has pending entries: hand off to the share-artifacts skill.'] : []),
     'When done, run `accounts after-switch --done` to mark this switch done.',
   ];
   const lines = [...formatReport(rep)];
+  lines.push(usedConnectors.known ? `this session uses: ${usedConnectors.names.length ? usedConnectors.names.join(', ') : 'no connector'}` : 'this session\'s used connectors are not known (no session id or transcript): name no missing connector');
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   if (mark) lines.push('marked done: no more nudges for this switch');
   sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors }, lines);
   return 0;
 }
 
-/** `accounts connector-stale [--days n] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set. */
+/** `accounts connector-stale [--days n] [--all] [--json]`: sessions whose stored connector ids are out of step with the signed-in account's set and that use a connector that is stale for them (--all: every one). */
 function connectorStaleCommand(ctx, args) {
   const i = args.indexOf('--days');
   const days = i >= 0 ? Number(args[i + 1]) : loadConfig().connectorParity.staleDays;
-  if (!Number.isFinite(days) || days < 1 || days > 90) { console.error('Usage: accounts connector-stale [--days <1-90>] [--json]'); return 2; }
-  const r = staleSessions(ctx, { days });
+  if (!Number.isFinite(days) || days < 1 || days > 90) { console.error('Usage: accounts connector-stale [--days <1-90>] [--all] [--json]'); return 2; }
+  const r = viewStale(staleSessions(ctx, { days }), { all: args.includes('--all') });
   emit({ ok: true, command: 'connector-stale', ...r }, formatStale(r));
   return 0;
 }
@@ -1345,7 +1367,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 

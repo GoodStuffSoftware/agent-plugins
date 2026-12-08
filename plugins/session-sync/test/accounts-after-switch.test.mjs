@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { afterSwitchStep, readPostSwitch, postSwitchFile, buildReport, formatReport, FINAL_AFTER_MS } from '../lib/accounts/afterswitch.mjs';
 import { afterSwitchQuiet, claimAfterSwitchNudge, markAfterSwitchDone, noteAfterSwitchSkip, nudgedSessionFinished, afterSwitchToldFile, afterSwitchDoneFile, AFTER_SWITCH_NUDGE_MS, readReconnectMarker } from '../lib/accounts/restore-due.mjs';
 import { reconnectCheck, reconnectInstruction } from '../lib/accounts/connrestore.mjs';
-import { makeRoot, uuid, addFolder, putRecord } from './fixtures/store.mjs';
+import { makeRoot, uuid, addFolder, putRecord, putTranscript } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB, OB as COB } from './fixtures/cliworld.mjs';
 
 const A = uuid('a', 1); const B = uuid('b', 1); const OB = uuid('2', 2);
@@ -27,6 +27,9 @@ test.after(() => cleanupWorlds());
 const C1 = { name: 'Gmail', url: 'https://gmail.example.test/mcp' };
 const C2 = { name: 'Drive', url: 'https://drive.example.test/mcp' };
 const entry = (conns, over = {}) => ({ org: null, capturedAt: '2026-01-15T00:00:00.000Z', eventAt: '2026-01-15T00:00:00.000Z', sessionId: 'local_x', serverCount: conns.length, settled: true, withheld: false, connectors: conns, ...over });
+
+/** One transcript assistant line with a tool_use block per tool name (structure only, no message text). */
+const putTranscriptFile = (file, tools) => writeFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: tools.map((name, i) => ({ type: 'tool_use', id: `t${i}`, name, input: {} })) } }) + '\n');
 
 function world({ switchedAgo = 60 * MIN, bSet = 'full' } = {}) {
   const r = makeRoot('afterswitch');
@@ -42,7 +45,10 @@ function world({ switchedAgo = 60 * MIN, bSet = 'full' } = {}) {
   const folder = addFolder(r.store, B, OB);
   const w = { r, ctx: r.ctx, now, sw, folder, writeSets, accounts };
   w.session = (n, startedMs) => { putRecord(folder.path, n, { createdAt: iso(startedMs) }); return uuid('d', n); };
-  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, ...o });
+  // 0.5.30: only connectors the session's own transcript calls are named; the default transcript calls both
+  w.transcript = join(r.root, 'used-both.jsonl');
+  putTranscriptFile(w.transcript, ['mcp__claude_ai_Gmail__search', 'mcp__claude_ai_Drive__list']);
+  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, transcript: w.transcript, ...o });
   return w;
 }
 
@@ -142,7 +148,7 @@ test('R4: a fresh, not yet settled set still gets the comparison, saying it is p
   const sid = w.session(1, w.sw - 120 * MIN);
   const d = await w.check(sid);
   assert.equal(d.act, true, d.reason);
-  assert.match(d.text, /Compare with the connectors this account should have \(a partial list so far/);
+  assert.match(d.text, /Compare with the connectors this session itself uses that this account should have \(a partial list so far/);
   assert.match(d.text, /Drive/);
   assert.doesNotMatch(d.text, /not known/);
   assert.equal(readReconnectMarker(w.r.acc, sid, w.sw).nolist, undefined);
@@ -203,6 +209,14 @@ test('CLI from a copy of the plugin in a temp folder (no rpm path): the report, 
   const j = JSON.parse(r.stdout);
   assert.equal(j.command, 'after-switch'); assert.equal(j.report.sw, sw); assert.equal(j.report.steps.restore.parity, true); assert.equal(j.done, false);
   assert.ok(j.sessionSteps.length >= 2);
+  assert.equal(j.usedConnectors.known, false, 'no --session: the used connectors are not known');
+  // 0.5.30: --session names the connectors that session's own tool calls used (a tool id may be another account's uuid for the same connector)
+  putTranscript(join(home, '.claude', 'projects'), 1, [`mcp__${uuid('f', 1)}__search`, 'Bash']);
+  const js = JSON.parse(run('--json', '--session', uuid('d', 1)).stdout);
+  assert.equal(js.usedConnectors.known, true);
+  assert.deepEqual(js.usedConnectors.names, ['Gmail']);
+  putTranscript(join(home, '.claude', 'projects'), 2, ['Bash']);
+  assert.deepEqual(JSON.parse(run('--json', '--session', uuid('d', 2)).stdout).usedConnectors.names, []);
   assert.ok(!existsSync(afterSwitchDoneFile(w.acc, sw)));
   r = run('--done');
   assert.equal(r.status, 0, r.stderr);
