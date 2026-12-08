@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { cworld, cleanupWorlds, CLI, waitFor } from './fixtures/cliworld.mjs';
+import { cworld, cleanupWorlds, CLI, waitFor, A, B } from './fixtures/cliworld.mjs';
 import { uuid } from './fixtures/store.mjs';
 
 after(cleanupWorlds);
@@ -297,6 +297,32 @@ test('report: repeated flags, quoted values with spaces and unquoted words all g
   assert.deepEqual(rep(['--needs-auth', 'Google', 'Drive,Gmail']).needsAuth, ['Gmail', 'Google Drive'], 'unquoted words join up to the next flag');
   const r = rep(['--failed', 'Notion', '--missing', 'Google Drive']);
   assert.deepEqual([r.failed, r.missing], [['Notion'], ['Google Drive']]);
+});
+
+test('check in home mode takes the link question (once a day) and the restart notice; another session takes neither', () => {
+  const ask = { CLAUDE_PLUGIN_OPTION_ACCOUNTLINK: 'ask' };
+  const w = cworld({ accounts: 2, config: { accountLink: 'ask', home: { routing: true } } });
+  runJson(w, ['set', '--session', HOME_SID], ask);
+  const other = runJson(w, ['check', '--session', SID3], ask);
+  assert.equal(other.mode, 'other');
+  assert.deepEqual(other.text, [], 'a session that is not the home takes nothing');
+  assert.ok(other.items.some((i) => i.kind === 'link-ask'), 'but it still lists the item');
+
+  const c = runJson(w, ['check', '--session', HOME_SID], ask);
+  assert.equal(c.mode, 'home');
+  assert.ok(c.items.some((i) => i.kind === 'link-ask'));
+  assert.equal(c.text.length, 1, 'the link question text');
+  const again = runJson(w, ['check', '--session', HOME_SID], ask);
+  assert.deepEqual(again.text, [], 'the day claim: asked once');
+
+  // restart notice: linked group, app running with its lockfile
+  const w2 = cworld({ accounts: 2, config: { accountLink: 'ask', home: { routing: true } } });
+  w2.setApp({ running: true });
+  w2.putState((s) => { s.linked = true; s.pairs = { [`${A}|${B}`]: { answer: 'yes' } }; });
+  runJson(w2, ['set', '--session', HOME_SID], ask);
+  const r = runJson(w2, ['check', '--session', HOME_SID], ask);
+  assert.ok(r.text.some((t) => /Restart Claude/.test(t)), 'the restart text: ' + JSON.stringify(r.text));
+  assert.deepEqual(runJson(w2, ['check', '--session', HOME_SID], ask).text.filter((t) => /Restart Claude/.test(t)), [], 'told once per account');
 });
 
 test('unknown subcommand prints the usage and exits 2', () => {
