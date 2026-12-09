@@ -397,15 +397,18 @@ export function heldSinceOf(state, acct, appStartedAtMs = 0) {
 }
 
 /**
- * Does an entry still match the identity recorded with its inode ({m: mtime ns as a string, s: size})? Pure. Nothing recorded (null, or state an older
- * version wrote): nothing to compare, the inode alone decides, as it always did. Anything recorded must match: an entry that lacks the field
- * (no mtimeNs or size given) or a malformed record does not match, which is the safe side (the copy is not taken for ours).
+ * Does an entry still match the identity recorded with its inode ({m: mtime ns as a string, s: size})? Pure. Nothing recorded (null or undefined, or
+ * state an older version wrote): nothing to compare, the inode alone decides, as it always did. Anything recorded must match: an entry that lacks the
+ * field (no mtimeNs or size given) does not match, and neither does a malformed record (present but not an object), which is the safe side (the copy
+ * is not taken for ours).
  * @param {{m?:string, s?:number}|null|undefined} rec
  * @param {{mtimeNs?:bigint|string, size?:number}} e
  */
 export function identityHolds(rec, e) {
   const has = (v) => v !== undefined && v !== null;
-  if (!rec || typeof rec !== 'object' || (!has(rec.m) && !has(rec.s))) return true;
+  if (rec === null || rec === undefined) return true;
+  if (typeof rec !== 'object' || Array.isArray(rec)) return false;
+  if (!has(rec.m) && !has(rec.s)) return true;
   if (has(rec.m) && (!has(e.mtimeNs) || String(e.mtimeNs) !== String(rec.m))) return false;
   if (has(rec.s) && (!has(e.size) || Number(e.size) !== Number(rec.s))) return false;
   return true;

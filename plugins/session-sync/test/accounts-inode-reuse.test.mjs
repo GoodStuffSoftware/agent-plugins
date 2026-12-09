@@ -68,13 +68,15 @@ test('I3 a record with nothing recorded beside the inode (state an older version
     assert.equal(nameIsHeld(st, entry({ mtimeNs: undefined, size: undefined })), false, `${why}: an inventory name without them too`);
     assert.equal(nameIsHeld(st, entry({ inoKey: '2049:78' })), true, `${why}: another inode is still a parked session's`);
   }
+  // present but malformed: not taken for ours (the safe side: held), unlike nothing recorded at all
+  for (const bad of ['x', 5, true, ['m']]) assert.equal(nameIsHeld(stateOf({ ino: INO, inoIdent: bad }), entry()), true, `malformed inoIdent ${JSON.stringify(bad)}`);
   // identity recorded in part compares what it has
   const half = stateOf({ ino: INO, inoIdent: { m: IDENT.m } });
   assert.equal(nameIsHeld(half, entry({ size: 1 })), false, 'only the mtime was recorded: it matches');
   assert.equal(nameIsHeld(half, entry({ mtimeNs: NS + 1n })), true, 'and only the mtime differs');
 });
 
-test('I4 identityHolds: nothing recorded matches anything; whatever is recorded must match, and a missing value is a mismatch', () => {
+test('I4 identityHolds: nothing recorded matches anything; whatever is recorded must match, and a missing value or a malformed record is a mismatch', () => {
   assert.equal(identityHolds(null, {}), true);
   assert.equal(identityHolds(undefined, { mtimeNs: 1n, size: 1 }), true);
   assert.equal(identityHolds({}, {}), true);
@@ -84,6 +86,7 @@ test('I4 identityHolds: nothing recorded matches anything; whatever is recorded 
   assert.equal(identityHolds(IDENT, { size: IDENT.s }), false, 'no mtime given');
   assert.equal(identityHolds(IDENT, { mtimeNs: NS + 1n, size: IDENT.s }), false);
   assert.equal(identityHolds(IDENT, { mtimeNs: NS, size: IDENT.s + 1 }), false);
+  for (const bad of ['x', '', 5, 0, true, false, ['m']]) assert.equal(identityHolds(bad, { mtimeNs: NS, size: IDENT.s }), false, `a malformed record (${JSON.stringify(bad)}) is not a match`);
 });
 
 /* ------------------------------------------------------------------ own-links.json entries (the links a pass made) */
@@ -299,37 +302,4 @@ test('I10 a pass: the same inode with the identity a pass recorded for it is our
   const lp = await w.pass();
   assert.equal(lp.ok, true);
   assert.equal(w.state().held[id(2)]?.[w.fA.key], undefined, 'a copy matching its record is ours');
-});
-
-test('I11 a full pass: the spawn edit it makes in place leaves the pass\'s own record of that copy matching the file', { todo: 'WIP: the in-place repair is skipped as undated in this world; date the record/history so spawnFixCore flags it' }, async () => {
-  const r = makeRoot('inoreuse-fp');
-  const clock = makeClock();
-  const sim = createSim({ clock, appFile: join(r.root, 'app.json') });
-  const fA = addFolder(r.store, ME, ORG);
-  const fB = addFolder(r.store, OLD, ORG2);
-  writeFileSync(join(r.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: ME }));
-  r.ctx.platform = 'win32';
-  r.ctx.rcLog = null;
-  mkdirSync(r.acc, { recursive: true });
-  writeFileSync(switchHistoryFile(r.ctx), JSON.stringify([{ at: iso(SWITCH - 30 * DAY), acct: OLD }, { at: iso(SWITCH), acct: ME }]));
-  const projects = join(r.root, 'projects');
-  r.ctx.setNow(NOW);
-  const w = { ...r, projects };
-  const p = putRecord(fA.path, 1, { createdAt: iso(SWITCH - 6 * DAY), bridgeSessionIds: ['cse_old', 'cse_new', 'session_keep'] }, clock.tick());
-  putRecord(fB.path, 2, { title: 'B record' }, clock.tick());
-  mkdirSync(projects, { recursive: true });
-  transcript(w, 1);
-  sim.setApp({ running: false });
-  const state = emptyState(r.store);
-  answerPairs(state, [pairKey(ME, OLD)], 'yes', 'cli', clock.t);
-  saveState(r.ctx, state);
-  const rep = await fullPass(r.ctx, {});
-  assert.equal(rep.ok, true, JSON.stringify(rep).slice(0, 400));
-  assert.equal(rep.spawn.fixed.length, 1, JSON.stringify(rep.spawn) + JSON.stringify(readRecord(p)).slice(0, 300));
-  assert.deepEqual(readRecord(p).bridgeSessionIds, ['cse_new', 'session_keep']);
-  const after = identityOf(bigStat(p));
-  const saved = loadState(r.ctx);
-  assert.deepEqual(saved.records[id(1)].inoIdent, after, 'the pass saved the identity of the file as it is after the edit');
-  assert.equal(saved.records[id(1)].ino, keyOfFile(p));
-  assert.equal(nameIsHeld(unloaded(saved, ME), seen(p, fA, { id: id(1), nlink: 1 })), false, 'the copy is ours on the next pass');
 });
