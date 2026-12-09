@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.0 - 2026-12-08
+
+### Added
+
+* **session-sync:** a switch no longer needs a quit for a session started from claude.ai or the phone under the other account. The waiter keeps a detached copy of that session in each other account's folder, so it is already detached when that account loads, and the app no longer stops it with "policy". The owner's own copy is never edited. If a session that is already projected cannot be planned at some pass (its newest copy is unreadable or half written, say), its copies are left exactly as they are and the pass owes the session, so it is never relinked into one file by mistake.
+* **session-sync:** `accounts ready --to <account>` forecasts it. It counts the Remote Control sessions that are ready for the target and the ones that are not yet, lists the pending ones in the `rcSpawn` JSON key, and raises the `rc-spawn-pending` warning (not a NO-GO) only when some are pending.
+* **session-sync:** decision record `docs/adr/0001-foreign-spawn-projection.md`.
+* **session-sync:** test `accounts-rcproject`.
+
+### Changed
+
+* **session-sync:** a full pass keeps the owner's Remote Control spawn live instead of detaching it for everyone.
+* **session-sync:** rectify syncs a projected session by content, so its two copies (owner and projection) are two inodes and do not count as a conflict.
+
+### Fixed
+
+* **session-sync:** a full pass honours `rcRestore.spawnFix: off`.
+* **session-sync:** a copy (and the copy the app loaded at a switch) counts as ours only when its inode, mtime and size all match what a pass recorded; a reused inode number no longer hides a parked session.
+
 ## 0.8.2 - 2026-12-08
 
 ### Fixed

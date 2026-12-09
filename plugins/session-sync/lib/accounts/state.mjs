@@ -229,9 +229,66 @@ export function loadOwnLinks(ctx) {
   return { links };
 }
 
-/** The inode keys of recent links of ours for one id (a Set); with a folder, only the names we linked IN that folder (the winner's own name shares the inode but is not ours). */
-export function ownInos(own, id, folder = null) {
-  return new Set((own?.links?.[id] ?? []).filter((x) => folder === null || x.f === folder).map((x) => x.ino));
+/**
+ * The recent links of ours for one id with what each was when we made it ({ino, f, w, at, m, s}); with a folder, only the names we linked IN that
+ * folder. nameIsHeld takes these and counts a copy as ours only when its inode, mtime and size all match (a reused inode number is not ours).
+ */
+export function ownLinks(own, id, folder = null) {
+  return (own?.links?.[id] ?? []).filter((x) => folder === null || x.f === folder);
+}
+
+/**
+ * What identifies a file we recorded an inode for, besides the inode number: its mtime (ns, as a decimal string so it survives JSON) and its size.
+ * A file system may give a parked session's new file the number of a copy of ours that was replaced, so the number alone never makes a copy ours.
+ * `st` is a bigint stat or an inventory entry ({mtimeNs, size}). Spread into every record of an inode: state.records[id].inoIdent, .win, an own-links entry.
+ */
+export const identityOf = (st) => ({ m: String(st.mtimeNs), s: Number(st.size) });
+
+/** The `{key: 'dev:ino', ident}` of a file as it is now (right after our write), or null when it vanished. */
+export function takeIdentity(file) {
+  try { const st = statSync(file, { bigint: true }); return { key: `${st.dev}:${st.ino}`, ident: identityOf(st) }; } catch { return null; }
+}
+
+/**
+ * After a write IN PLACE (same inode, new mtime and size) to a record file: bring every identity recorded for that inode up to date, so our own
+ * copy keeps matching what we recorded and never reads as a parked session's. `o.state`: the caller's in-memory state (the caller saves it); without
+ * it the saved state.json is updated. own-links.json is updated in its file. Advisory: a failure leaves the copy reading as "not ours" (the safe
+ * side: held, not touched) until a pass records it again. Returns how many records were brought up to date.
+ */
+export function refreshRecordedIdentity(ctx, file, o = {}) {
+  let n = 0;
+  try {
+    // `file` may be a list (the quit step writes many files, then refreshes once: one state.json and one own-links.json write, not one per file).
+    // An item is a path (stat now) or a {key, ident} taken by `takeIdentity` right after its write (the app may save the name later in the loop).
+    const ids = new Map();   // dev:ino -> identity, so a hard link of the same inode counts once
+    for (const f of Array.isArray(file) ? file : [file]) {
+      if (f && typeof f === 'object') { if (f.key && f.ident) ids.set(f.key, f.ident); continue; }
+      const t = takeIdentity(f); if (t) ids.set(t.key, t.ident);
+    }
+    if (!ids.size) return 0;
+    const touch = (state) => {
+      let c = 0;
+      for (const rec of Object.values(state?.records ?? {})) {
+        const a = ids.get(rec?.ino); if (a) { rec.inoIdent = { ...a }; c++; }
+        const b = ids.get(rec?.win?.ino); if (b) { rec.win = { ...rec.win, ...b }; c++; }
+      }
+      // the snapshot copy of the app's loaded folder: a file our own write changed in place still reads as the snapshot copy (isSnap, rectify.mjs)
+      for (const [L, byId] of Object.entries(state?.loadedSnapshot ?? {})) {
+        for (const [sid, key] of Object.entries(byId ?? {})) {
+          const d = ids.get(key); if (!d) continue;
+          ((state.loadedSnapshotIdent ||= {})[L] ||= {})[sid] = { ...d }; c++;
+        }
+      }
+      return c;
+    };
+    if (o.state) n += touch(o.state);
+    else { const state = loadState(ctx); const c = touch(state); if (c) { saveState(ctx, state); n += c; } }
+    const own = loadOwnLinks(ctx);
+    let c2 = 0;
+    for (const list of Object.values(own.links)) for (const x of list) { const a = ids.get(x.ino); if (a) { Object.assign(x, a); c2++; } }
+    if (c2) { saveOwnLinks(ctx, own); n += c2; }
+  } catch { /* advisory */ }
+  return n;
 }
 
 export function saveOwnLinks(ctx, own) { writeJsonAtomic(accPath(ctx, 'own-links.json'), own); }

@@ -220,6 +220,19 @@ test('W7 a parked session keeps saving to the old account: its copy is held, nev
   assert.match(status.join('\n'), /Conversation cccccccc is still running in aaaaaaaa; an idle copy shows in bbbbbbbb/);
 });
 
+test('W7a the app sim never hands a save an inode number an earlier copy had (NTFS and APFS never do; ext4 would): copies stay told apart by inode', async () => {
+  const w = await world();
+  w.sim.start(A, w.fA, w.r.userData);
+  const seen = new Set([w.ino(w.fA, 2)]);
+  for (let i = 0; i < 12; i++) {
+    w.sim.save(w.fA, id(2), { title: `save ${i}` });
+    const ino = w.ino(w.fA, 2);
+    assert.equal(seen.has(ino), false, `save ${i} came back with the inode number of an earlier copy (${ino})`);
+    seen.add(ino);
+  }
+  assert.equal(nlinkOf(join(w.fA.path, recordName(2))), 1, 'the pin is a link outside the store: the copy in the folder still has one name');
+});
+
 test('W10 a delete: a free folder follows it (backup, tombstone); a loaded folder keeps its copy until the quit', async () => {
   const w = await world();
   w.sim.start(A, w.fA, w.r.userData);
@@ -735,7 +748,7 @@ test('0.5.16 own links: the inode each link got is recorded in own-links.json (n
   st.records[id(1)].ino = 'x:y';
   const e = { id: id(1), folder: w.fB.key, inoKey: w.ino(w.fB, 1), nlink: 1, mtimeMs: 1e13 };
   assert.equal(nameIsHeld(st, e, 0), true);
-  assert.equal(nameIsHeld(st, e, 0, new Set([e.inoKey])), false);
+  assert.equal(nameIsHeld(st, e, 0, [{ ino: e.inoKey, f: w.fB.key, w: w.fA.key, at: 1 }]), false);
 });
 
 test('0.5.16 a stale continuation is logged once per real conflict, not once per save', async () => {

@@ -22,17 +22,20 @@
  */
 
 import {
-  readdirSync, lstatSync, statSync, readFileSync, writeFileSync, linkSync, renameSync, unlinkSync, existsSync,
+  readdirSync, lstatSync, statSync, readFileSync, writeFileSync, linkSync, renameSync, unlinkSync, existsSync, utimesSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { RECORD, TOMB, OURTMP, homeOf } from './folders.mjs';
 import { backupCopy, resetBackupCache, sha256File, pruneBackups } from './backup.mjs';
-import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, ownInos, saveOwnLinks, OWN_LINKS_CAP, holdsResetDone, markHoldsReset } from './state.mjs';
-import { AppRunningError, nameIsHeld, signedInNow } from './appstate.mjs';
+import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, ownLinks, identityOf, saveOwnLinks, OWN_LINKS_CAP, holdsResetDone, markHoldsReset } from './state.mjs';
+import { AppRunningError, nameIsHeld, identityHolds, signedInNow } from './appstate.mjs';
 import { acquireLock, pidAlive } from '../lock.mjs';
+import { sameRecord } from './rcproject.mjs';
+import { liveSpawn } from './rcspawn.mjs';
 
 const TEN_MIB = 10 * 1024 * 1024;
+const STAMP = 'the copy could not be dated before its source';   // writeStamped failed: see applyProjected
 const TOMB_SKEW_MS = 2000;
 const OUR_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 const PULL_ACTIVE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -130,8 +133,10 @@ export function makeSummarizer() {
         cli: typeof o.cliSessionId === 'string' ? o.cliSessionId : null,
         bound: [...BOUND_FIELDS.filter((f) => o[f] !== undefined && o[f] !== null),
           ...Object.keys(o).some((x) => x.startsWith('remoteControl')) ? ['remoteControl*'] : []],
+        // 0.9.0: what the projector needs of the winner without reading it again: a live spawn (no detachedAt) and its id
+        rc: { live: liveSpawn(o), id: typeof o.remoteControlSpawn?.ccrSessionId === 'string' ? o.remoteControlSpawn.ccrSessionId : null },
       };
-    } catch { r = { ok: false, la: -Infinity, turns: 0, cli: null, bound: [] }; }
+    } catch { r = { ok: false, la: -Infinity, turns: 0, cli: null, bound: [], rc: { live: false, id: null } }; }
     if (SUMMARIES.size >= SUMMARY_CACHE_MAX) SUMMARIES.clear();
     SUMMARIES.set(k, r);
     return r;
@@ -254,6 +259,7 @@ function newReport(mode) {
  * @param {boolean}       [opts.locked] caller already holds accounts.lock
  * @param {boolean}       [opts.accountFields] count account-bound fields (default: full pass)
  * @param {boolean}       [opts.dryRun] no lock, no writes anywhere (state is cloned); `rep.dry` lists what would change
+ * @param {object}        [opts.projector] 0.9.0 makeProjector() of rcproject.mjs: a group with a live Remote Control spawn of one account keeps a projection in the others' folders
  */
 export function rectify(group, opts) {
   const { mode = 'full', ctx, guard, remoteList } = opts;
@@ -271,7 +277,7 @@ export function rectify(group, opts) {
     if (!lock.acquired) { rep.skipped = 'locked'; return rep; }
   }
   const roles = mode === 'targeted' ? { loaded: new Set(opts.roles?.loaded ?? []), cooling: new Set(opts.roles?.cooling ?? []) } : null;
-  try { return run(group, { mode, ctx, state, guard, remoteList, live, roles, testHook: opts.testHook, signedIn: opts.signedIn ?? null, dryRun, appStartedAtMs: opts.appStartedAtMs ?? 0, accountFields: opts.accountFields ?? mode === 'full' }, rep); }
+  try { return run(group, { mode, ctx, state, guard, remoteList, live, roles, testHook: opts.testHook, signedIn: opts.signedIn ?? null, dryRun, appStartedAtMs: opts.appStartedAtMs ?? 0, accountFields: opts.accountFields ?? mode === 'full', projector: opts.projector ?? null }, rep); }
   finally { lock?.release(); }
 }
 
@@ -288,11 +294,16 @@ function run(group, o, rep) {
   if (!dryRun) { try { rep.pruned = pruneBackups(ctx, { days: 14 }).pruned; } catch { /* retention is best effort */ } }
   // 0.5.16: the inode each link of ours actually got (side file; see state.mjs). Kept apart from state.json.
   const own = loadOwnLinks(ctx);
-  const ownOf = (id, folder = null) => ownInos(own, id, folder);
+  const ownOf = (id, folder = null) => ownLinks(own, id, folder);
+  // is this copy the one the app loaded in folder L at the snapshot: its inode AND the mtime and size taken with it (a reused inode number is not it);
+  // a snapshot an older version took has no identity and stays inode-only
+  const isSnap = (L, sid, e) => state.loadedSnapshot?.[L]?.[sid] === e.inoKey && identityHolds(state.loadedSnapshotIdent?.[L]?.[sid], e);
+  // `st`: the stat of the name just made. The inode alone is not what we remember: the mtime and size go with it (a reused inode number is not ours).
   // `w`: the folder of the winner the link was made from (a copy of a link from that folder is what a later save there supersedes)
-  const recordOwn = (id, ino, f, w = null) => {
+  const recordOwn = (id, st, f, w = null) => {
+    const ino = `${st.dev}:${st.ino}`;
     const list = (own.links[id] ||= []).filter((x) => !(x.ino === ino && x.f === f));
-    list.push({ ino, f, w, at: ctx.now() });
+    list.push({ ino, f, w, at: ctx.now(), ...identityOf(st) });
     own.links[id] = list.slice(-OWN_LINKS_CAP);
   };
   // the one-time reset (case b): copies the old waiter linked have no inode record and read as a parked session's. The first pass of
@@ -320,7 +331,7 @@ function run(group, o, rep) {
       for (const [sid, sino] of Object.entries(state.loadedSnapshot?.[L] ?? {})) {
         if (lb[L]?.[sid]) continue;
         const e = inv.byId.get(sid)?.get(L) ?? [...inv.byId.entries()].find(([k]) => k.toLowerCase() === sid)?.[1]?.get(L);
-        if (e && e.inoKey === sino) { const s = summarize(e); if (s.ok) (lb[L] ||= {})[sid] = { la: s.la, turns: s.turns }; }
+        if (e && isSnap(L, sid, e)) { const s = summarize(e); if (s.ok) (lb[L] ||= {})[sid] = { la: s.la, turns: s.turns }; }
       }
     }
   }
@@ -379,7 +390,7 @@ function run(group, o, rep) {
   const restat = (e) => {
     try {
       const st = lstatSync(e.path, { bigint: true });
-      if (`${st.dev}:${st.ino}` !== e.inoKey || st.mtimeNs !== e.mtimeNs) return 'changed since it was read';
+      if (`${st.dev}:${st.ino}` !== e.inoKey || st.mtimeNs !== e.mtimeNs || Number(st.size) !== e.size) return 'changed since it was read';
       if (existsSync(`${e.path}.tmp`)) return 'being saved (a .tmp sibling exists)';
     } catch { return 'gone since it was read'; }
     return null;
@@ -426,9 +437,12 @@ function run(group, o, rep) {
   } finally {
     // 0.5.16: a pass that throws (a link that did not share the inode, an injected failure) still keeps the records it made
     if (!dryRun) { try { saveOwnLinks(ctx, own); } catch { /* the record is advisory; the next pass writes it again */ } }
+    // 0.9.0: the projection ledger is written once, after the writes it describes (also when the pass threw: a copy written with a ledger `at` must find it next time)
+    try { o.projector?.finish(new Set(inv.byId.keys()), { dryRun }); } catch { /* the ledger is advisory; the next pass writes it again */ }
   }
 
   if (mode === 'full' && !rep.aborted) { state.held = {}; state.heldRun = 0; }   // the app is stopped: no parked session is left
+  if (o.projector) rep.projection = o.projector.report;
   state.lastRectify = new Date(ctx.now()).toISOString();
   return rep;
 
@@ -458,7 +472,11 @@ function run(group, o, rep) {
       rep.counts.resurrect++;
     }
 
-    if (mode === 'targeted') noteConflict(plan);
+    // 0.9.0: a group the projector plans is kept by content (see applyProjected): its two inodes are no conflict
+    const pj = o.projector ? o.projector.plan(plan) : null;
+    // a projected session whose plan cannot be made now (W unreadable, undated, a format failure) is left exactly as it is: plain linking would relink across classes
+    if (pj?.held) { owe(plan.id, 'projection-held'); note(plan.id, `projection held (${pj.held}); left as it is, next pass`); return; }
+    if (mode === 'targeted' && !pj) noteConflict(plan);
 
     const folders = new Set(plan.P);
     let acted = false;
@@ -466,24 +484,29 @@ function run(group, o, rep) {
     // or a parked session), is an ancestor of that save: it needs no backup. Only a copy from another history (a stale continuation,
     // a switch flush, field drift) is backed up.
     const supersedes = (loser) => superseded(plan, loser);
-    for (const loser of plan.losers) {
+    for (const loser of pj ? [] : plan.losers) {
       if (mode === 'live' && live.has(loser.folder)) { owe(plan.id, 'split-loser-live', loser.folder); continue; }
       const why = blockedWhy(loser);
       if (why) { owe(plan.id, roles.loaded.has(loser.folder) ? 'split-loser-loaded' : 'split-loser-pinned', loser.folder); continue; }
       const r = relink(plan.W, loser, supersedes(loser));
       if (r === true) { acted = true; rep.counts.split++; } else owe(plan.id, r === false ? 'relink-busy' : 'relink-changed', loser.folder);
     }
-    for (const F of plan.add) {
+    for (const F of pj ? [] : plan.add) {
       if (addLink(plan.W, F, plan.id)) { folders.add(F); acted = true; rep.counts.add++; }
     }
-    if (!acted && !plan.losers.length && !plan.add.length) rep.counts.ok++;
+    let clean = !plan.losers.length && !plan.add.length;
+    if (pj) { const r = applyProjected(plan, pj, folders, supersedes); acted = acted || r.acted; clean = r.clean; }
+    if (!acted && clean) rep.counts.ok++;
 
     // the inode of "our" copy: a winner that is a parked session's file (held, in a free folder) is not ours to remember, or the next pass
     // would stop seeing it as held
     const heldWinner = mode === 'targeted' && !roles.loaded.has(plan.W.folder) && !roles.cooling.has(plan.W.folder) && !!blockedWhy(plan.W);
+    // `inoIdent`: the mtime and size of that inode as read now, so a later pass counts a copy as ours only when they match too (a reused inode number is not ours)
+    const prev = state.records[plan.id];
     state.records[plan.id] = {
-      home: plan.home, folders: [...folders].sort(), ino: heldWinner ? (state.records[plan.id]?.ino ?? null) : plan.W.inoKey, mtimeMs: plan.W.mtimeMs, keys: plan.keys,
-      win: { f: plan.W.folder, ino: plan.W.inoKey },   // the last winner, for the ancestor test above
+      home: plan.home, folders: [...folders].sort(), ino: heldWinner ? (prev?.ino ?? null) : plan.W.inoKey, inoIdent: heldWinner ? (prev?.inoIdent ?? null) : identityOf(plan.W),
+      mtimeMs: plan.W.mtimeMs, keys: plan.keys,
+      win: { f: plan.W.folder, ino: plan.W.inoKey, ...identityOf(plan.W) },   // the last winner, for the ancestor test above
     };
   }
 
@@ -498,9 +521,9 @@ function run(group, o, rep) {
     const Wf = plan.W.folder;
     if (!(roles.loaded.has(Wf) || isHeld(plan.W))) return false;
     const prevWin = state.records?.[plan.id]?.win;
-    if (prevWin && prevWin.f === Wf && prevWin.ino === loser.inoKey) return true;
-    if ((own.links[plan.id] ?? []).some((x) => x.f === loser.folder && x.ino === loser.inoKey && x.w === Wf)) return true;
-    return roles.loaded.has(Wf) && state.loadedSnapshot?.[Wf]?.[plan.id.toLowerCase()] === loser.inoKey;
+    if (prevWin && prevWin.f === Wf && prevWin.ino === loser.inoKey && identityHolds(prevWin, loser)) return true;
+    if ((own.links[plan.id] ?? []).some((x) => x.f === loser.folder && x.ino === loser.inoKey && x.w === Wf && identityHolds(x, loser))) return true;
+    return roles.loaded.has(Wf) && isSnap(Wf, plan.id.toLowerCase(), loser);
   }
 
   /** Does this copy hold work the base lacks (a later record timestamp, or the same one and more completed turns) and differ from the winner's bytes? */
@@ -521,13 +544,13 @@ function run(group, o, rep) {
     for (const L of roles.loaded) {
       const snap = state.loadedSnapshot?.[L]?.[plan.id.toLowerCase()];
       const mine = plan.entries.get(L);
-      if (!snap || !mine || mine.inoKey === snap || mine.inoKey !== plan.W.inoKey) continue;
+      if (!snap || !mine || isSnap(L, plan.id.toLowerCase(), mine) || mine.inoKey !== plan.W.inoKey) continue;
       // 0.5.16: a conflict only when another copy holds work the winner was continued FROM lacks: a later record timestamp, or the same
       // one and more completed turns, than the copy the app loaded (loadedBase, read when the folder was loaded; the winner's own time
       // has moved to now and proves nothing), and its content differs from the winner's. A copy that is an older save, or an ancestor
       // of the loaded one (an ordinary save of an up-to-date conversation), is not one. Without a base the winner's record stands in.
       const base = state.loadedBase?.[L]?.[plan.id.toLowerCase()] ?? plan.summary;
-      const displaced = plan.losers.filter((loser) => loser.folder !== L && loser.inoKey !== snap && !superseded(plan, loser) && holdsNewerWork(loser, plan.W, base));
+      const displaced = plan.losers.filter((loser) => loser.folder !== L && !isSnap(L, plan.id.toLowerCase(), loser) && !superseded(plan, loser) && holdsNewerWork(loser, plan.W, base));
       if (!displaced.length) continue;
       state.conflicts ||= {};
       const prev = state.conflicts[plan.id];
@@ -587,7 +610,7 @@ function run(group, o, rep) {
     if (err) return false;
     const a = statSync(dst, { bigint: true });
     if (`${a.dev}:${a.ino}` !== linked) throw new Error(`re-link of ${dst} did not share the inode`);
-    recordOwn(loser.id, linked, loser.folder, W.folder);
+    recordOwn(loser.id, a, loser.folder, W.folder);
     return true;
   }
 
@@ -597,13 +620,123 @@ function run(group, o, rep) {
     const dst = join(folderPath[F], W.name);
     try {
       linkSync(W.path, dst);
-      try { const t = statSync(dst, { bigint: true }); recordOwn(id, `${t.dev}:${t.ino}`, F, W.folder); } catch { /* recorded next time */ }
+      try { recordOwn(id, statSync(dst, { bigint: true }), F, W.folder); } catch { /* recorded next time */ }
       return true;
     } catch (e) {
       if (e.code === 'EEXIST') { note(id, `${F}: name appeared meanwhile; next pass`); return false; }
       if (e.code === 'EXDEV') { note(id, `${F}: different volume; not linked`); return false; }
       throw e;
     }
+  }
+
+  /**
+   * 0.9.0 (rcproject.mjs): a group whose live Remote Control spawn belongs to one account keeps, in every other account's folder, a
+   * PROJECTION on its own inode. The rule is by content, not by inode: a copy equal (semantically) to its folder's expected record is in
+   * sync whatever its inode; one that is not is replaced from the expected text. A loaded, cooling, held or live folder is owed exactly
+   * like a re-link, so the owner's copy is never written while its account holds it. Returns { acted, clean }.
+   */
+  function applyProjected(plan, pj, folders, supersedes) {
+    const W = plan.W;
+    const out = { acted: false, clean: true };
+    const inSync = (e, exp) => { try { return sameRecord(JSON.parse(readFileSync(e.path, 'utf8').replace(/^﻿/, '')), exp.obj); } catch { return false; } };
+    const keep = new Set();   // the inodes whose content stays under some name
+    const todo = [];
+    for (const F of groupKeys) {
+      const exp = pj.expected.get(F); const cur = plan.entries.get(F);
+      if (!exp || !cur) continue;
+      if (inSync(cur, exp)) keep.add(cur.inoKey); else todo.push({ F, cur, exp });
+    }
+    // The adds come first: they link from, or are dated by, the winner, and the winner's own folder may be one of the copies replaced below (a
+    // spawn that belongs to another account, the signed-in account's copy being the winner). Replaced first, the winner's path would hold
+    // the projection and the owner's new copy would be linked to it.
+    for (const F of plan.add) {
+      const exp = pj.expected.get(F);
+      let done; let linked = true;   // linked: the new name is a link of the winner's inode
+      if (!exp) done = addLink(W, F, plan.id);
+      else {
+        out.clean = false;
+        linked = pj.wClass === exp.cls && sameRecord(pj.wRec, exp.obj);
+        done = linked ? addLink(W, F, plan.id) : addProjected(plan, F, exp);
+        if (done === STAMP) { owe(plan.id, 'projection-stamp', F); done = false; }
+      }
+      if (done) {
+        folders.add(F); out.acted = true; rep.counts.add++;
+        if (linked) keep.add(W.inoKey);   // the winner's content now stays under the new name: replacing the winner's own name loses nothing, no backup
+      }
+    }
+    const saved = new Set();
+    for (const { F, cur, exp } of todo) {
+      out.clean = false;
+      if (mode === 'live' && live.has(F)) { owe(plan.id, 'split-loser-live', F); continue; }
+      const why = blockedWhy(cur);
+      if (why) { owe(plan.id, roles.loaded.has(F) ? 'split-loser-loaded' : 'split-loser-pinned', F); continue; }
+      // a copy whose inode stays under another name (the legacy link) or that a later save of the winner's folder supersedes needs no backup
+      const backup = !keep.has(cur.inoKey) && !saved.has(cur.inoKey) && !supersedes(cur);
+      const r = replaceProjected(plan, cur, exp, backup);
+      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : r === STAMP ? 'projection-stamp' : 'relink-changed', F);
+    }
+    return out;
+  }
+
+  /** A new file holding `text`, its mtime the winner's floored to the millisecond (a derived copy is never newer than its source). */
+  function writeStamped(tmp, text, W) {
+    writeFileSync(tmp, text, { flag: 'wx' });
+    for (const back of [0, 1, 2000]) {   // float seconds can round a whole millisecond up by a few hundred ns: back off until it is not newer
+      const ms = W.mtimeMs - back;
+      utimesSync(tmp, ms / 1000, ms / 1000);
+      o.testHook?.('stamp', tmp);
+      if (statSync(tmp, { bigint: true }).mtimeNs <= W.mtimeNs) return true;
+    }
+    return false;   // newer than its source whatever was tried: the caller drops the file (the old copy stays) and owes the group
+  }
+
+  /** Replace `cur` with a new file of exp.text (tmp + rename; never a write through a link). true: done. false: busy. A string: changed since it was read, left as it is. */
+  function replaceProjected(plan, cur, exp, backup) {
+    const W = plan.W;
+    check('relink', cur.folder, cur);
+    if (dryRun) { rep.dry.push({ op: 'relink', id: plan.id, folder: cur.folder, from: W.folder, projected: exp.cls, backup, newerThanWinner: false }); return true; }
+    const wGone = () => (restat(W) ? 'the winner changed since it was read' : null);
+    const ch = changedSince(cur) ?? wGone();
+    if (ch) { note(plan.id, `${cur.folder}: ${ch}; next pass`); return ch; }
+    const dst = cur.path;
+    const tmp = join(dirname(dst), `.session-sync-link-${randomBytes(6).toString('hex')}`);
+    try {
+      if (!writeStamped(tmp, exp.text, W)) { note(plan.id, `${cur.folder}: ${STAMP}; next pass`); return STAMP; }
+      if (backup) backupCopy(ctx, dst, { reason: 'split-loser', folder: cur.folder, name: cur.name });
+      const late = restat(cur) ?? wGone();
+      if (late) { note(plan.id, `${cur.folder}: ${late}; next pass`); return late; }
+      let err = null;
+      for (let i = 0; i < 3; i++) {
+        try { renameSync(tmp, dst); err = null; break; } catch (e) {
+          err = e;
+          if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+          sleepSync(200);
+        }
+      }
+      if (err) return false;
+    } finally { try { unlinkSync(tmp); } catch { /* renamed, or never created */ } }
+    const a = statSync(dst, { bigint: true });
+    recordOwn(plan.id, a, cur.folder, W.folder);
+    return true;
+  }
+
+  /** A folder missing the record gets its expected content: written to a tmp name and linked in (EEXIST safe: a name the app made meanwhile is never replaced). */
+  function addProjected(plan, F, exp) {
+    const W = plan.W;
+    check('add', F);
+    if (dryRun) { rep.dry.push({ op: 'add', id: plan.id, folder: F, projected: exp.cls }); return true; }
+    if (restat(W)) { note(plan.id, `${F}: the winner changed since it was read; next pass`); return false; }
+    const dst = join(folderPath[F], W.name);
+    const tmp = join(folderPath[F], `.session-sync-link-${randomBytes(6).toString('hex')}`);
+    try {
+      if (!writeStamped(tmp, exp.text, W)) { note(plan.id, `${F}: ${STAMP}; next pass`); return STAMP; }
+      linkSync(tmp, dst);
+      try { recordOwn(plan.id, statSync(dst, { bigint: true }), F, W.folder); } catch { /* recorded next time */ }
+      return true;
+    } catch (e) {
+      if (e.code === 'EEXIST') { note(plan.id, `${F}: name appeared meanwhile; next pass`); return false; }
+      throw e;
+    } finally { try { unlinkSync(tmp); } catch { /* never created */ } }
   }
 
   function writeTombstone(F, name, content) {
