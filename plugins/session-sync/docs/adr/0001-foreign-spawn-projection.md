@@ -38,6 +38,7 @@ X's own copies are never edited by a projection. The waiter's live pass and the 
 - A session the new account already loaded with a live spawn before this release cannot be fixed live. It is fixed at the next switch away and back, or at the next quit.
 - A full pass no longer detaches the owner's spawn. The owner keeps its live spawn, a change from 0.5.9.
 - A session whose owner cannot be dated is not projected and is reported as undated.
+- A projected group whose plan cannot be made (the newest copy is unreadable or too large, the spawn has no id, an owner cannot be dated, the record does not round trip) is held and owed. The pass leaves every copy as it is and tries again later. It never falls back to plain linking, which would relink across the two classes: the owner's free copy onto the projection's inode, or the projection onto the owner's live one.
 
 ## How to reverse
 
