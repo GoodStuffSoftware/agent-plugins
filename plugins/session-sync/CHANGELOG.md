@@ -18,6 +18,13 @@
 
 * **session-sync:** a full pass honours `rcRestore.spawnFix: off`.
 
+## 0.8.1 - 2026-12-08
+
+### Fixed
+
+* **session-sync:** `accounts connector-add-web` (and every other `claude` call through the npm `claude.cmd` shim on Windows) no longer refuses a connector whose name has a space or whose url has a query string ("Grocery Run: refused: the claude shim path or an argument holds a character that is not safe for cmd.exe"). The shim is now resolved to what it runs (the native `claude.exe`, or node plus `cli.js`) and spawned with no shell, so any argument passes intact. Only when it cannot be resolved does it run through `cmd.exe` with every argument double-quoted; there a quote, a percent sign, a trailing backslash or a control character is refused (so a url with `%20` needs the resolved route, which is the normal case), and the error names the connector, never the url. One shared helper (`spawnPlan`) serves `localentries` and `webadd`.
+* **session-sync:** test `accounts-cmdsafe` (name with a space, query-string url, `&`, `|`, `^`, quote and percent refusals).
+
 ## 0.8.0 - 2026-12-08
 
 ### Added
