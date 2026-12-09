@@ -416,17 +416,17 @@ export function noticeText(flags) {
   const sure = entries.filter(([, t]) => !t.unconfirmed);
   const unsure = entries.filter(([, t]) => t.unconfirmed);
   const lines = [
-    '# Connectors missing after the account switch', '',
+    `# ${sure.length ? 'Connectors missing' : 'Connectors possibly missing (unconfirmed)'} after the account switch`, '',
     `The app switched${flags.from ? ` from account ${short(flags.from)}` : ''} to ${acct} at ${flags.switchAt}.`,
     ...(sure.length ? ['The tasks under "Confirmed" use a connector that account does not have (its settled connector list lacks it), so they fail silently.'] : []),
-    ...(unsure.length ? ['The tasks under "Unconfirmed" used a connector before the switch that the first run after it did not see. That account\'s connector list had not settled yet, so this may be a false alarm; the entry clears itself at the next `home check` once the list shows the connector.'] : []),
+    ...(unsure.length ? ['The tasks under "Unconfirmed" used a connector before the switch that the first run after it did not see. That account\'s connector list had not settled yet, so this may be a false alarm. The next `home check` re-judges each entry: it is dropped if the list shows the connector (or a waiver covers it) and becomes confirmed if the list lacks it.'] : []),
     'session-sync rewrites this file when a check finds something new. Delete it once everything is fixed.', '',
   ];
   const section = (title, list, text) => {
     if (!list.length) return;
-    if (sure.length && unsure.length) lines.push(`# ${title}`, '');
+    lines.push(`## ${title}`, '');
     for (const [id, t] of list) {
-      lines.push(`## ${id}${t.displayName ? ` (${t.displayName})` : ''}`, '');
+      lines.push(`### ${id}${t.displayName ? ` (${t.displayName})` : ''}`, '');
       for (const f of t.findings.filter((x) => x.kind !== 'moved')) lines.push(`- ${text(f)}`);
       lines.push('');
     }
@@ -633,7 +633,7 @@ export function takeConnectorReport(ctx) {
     const unsure = told.filter(([, t]) => t.unconfirmed).map(([id, t]) => `${id} (${what(t)})`);
     const out = [];
     if (sure.length) out.push(`session-sync: after the account switch at ${flags.switchAt}, ${sure.length} scheduled task(s) use a connector missing on ${acct} and will fail silently: ${sure.join('; ')}. Fix: connect each on that account at claude.ai (Settings, Connectors), or switch back. Details: ${noticeFile(ctx)}`);
-    if (unsure.length) out.push(`session-sync: after the account switch at ${flags.switchAt}, ${unsure.length} scheduled task(s) may use a connector missing on ${acct}, unconfirmed (that account's connector list has not settled yet, so this can be a false alarm): ${unsure.join('; ')}. Nothing to do yet: it clears itself at the next home check once the list shows the connector. Details: ${noticeFile(ctx)}`);
+    if (unsure.length) out.push(`session-sync: after the account switch at ${flags.switchAt}, ${unsure.length} scheduled task(s) may use a connector missing on ${acct}, unconfirmed (that account's connector list has not settled yet, so this can be a false alarm): ${unsure.join('; ')}. Nothing to do yet: the next home check re-judges it once the list settles (it clears if the list shows the connector, and is reported as confirmed if the list lacks it). Details: ${noticeFile(ctx)}`);
     return out.length ? out.join(' ') : null;
   } catch { return null; }
 }

@@ -6,10 +6,12 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, putTasks, makeTask, uuid, setMtime } from './fixtures/store.mjs';
-import { connectorCheck, takeConnectorReport, peekConnectorReport, reconcileFlags, judgeFindings, settledSetAfter, writeConnectorMarker, readConnectorMarker, flagsFile, noticeFile } from '../lib/accounts/connectors.mjs';
+import { connectorCheck, takeConnectorReport, peekConnectorReport, reconcileFlags, noticeText, judgeFindings, settledSetAfter, writeConnectorMarker, readConnectorMarker, flagsFile, noticeFile } from '../lib/accounts/connectors.mjs';
 
 const ME = uuid('a', 1);
 const ORG = uuid('f', 1);
@@ -237,4 +239,44 @@ test('S10 judgeFindings and settledSetAfter: the matching is by uuid, URL or nam
   const withFrom = { accounts: { ...sets.accounts, [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] } } };
   const waiverByUrl = [{ account: ME, key: 'https://grocery.example.test/mcp', name: null, since: null, reason: '' }];
   assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery Run', uuid: GROCERY }], { ...o, env: { sets: withFrom, waivers: waiverByUrl } }).state, 'clear');
+});
+
+test('S11 a connector the settled set lists only by URL (new name, new uuid) clears the suspect through the set of the account switched from', () => {
+  const sets = { accounts: {
+    [ME]: { settled: true, withheld: false, eventAt: iso(SWITCH + MIN), connectors: [{ name: 'Grocery (renamed)', url: 'https://grocery.example.test/mcp', uuid: null }] },
+    [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] },
+  } };
+  const o = { acct: ME, from: OTHER, switchMs: SWITCH, env: { sets, waivers: [] } };
+  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery Run', uuid: GROCERY }], o).state, 'clear');
+});
+
+test('S12 the notice names its groups: all unconfirmed, all confirmed, and a mix', () => {
+  const f = (name, uuid) => [{ kind: 'missing', name, uuid }];
+  const base = { v: 1, switchAt: iso(SWITCH), from: OTHER, to: ME };
+  const unsure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery Run', GROCERY), unconfirmed: true } } });
+  assert.match(unsure, /^# Connectors possibly missing \(unconfirmed\)/);
+  assert.match(unsure, /^## Unconfirmed$/m);
+  assert.doesNotMatch(unsure, /^## Confirmed$/m);
+  assert.doesNotMatch(unsure, /clears itself/);
+  const sure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery Run', GROCERY) } } });
+  assert.match(sure, /^# Connectors missing after the account switch/);
+  assert.match(sure, /^## Confirmed$/m);
+  assert.doesNotMatch(sure, /^## Unconfirmed$/m);
+  const mix = noticeText({ ...base, tasks: { t1: { findings: f('Grocery Run', GROCERY) }, t2: { findings: f('Gmail', GMAIL), unconfirmed: true } } });
+  assert.match(mix, /^## Confirmed$/m);
+  assert.match(mix, /^## Unconfirmed$/m);
+});
+
+test('S13 accounts connector-check --json carries an unconfirmed list next to flagged (CLI, fixture home)', () => {
+  const FIX = mkdtempSync(join(tmpdir(), 'ss-cc-cli-'));
+  const home = join(FIX, 'home');
+  const acc = join(home, '.claude', 'session-sync', 'accounts');
+  mkdirSync(acc, { recursive: true });
+  mkdirSync(join(home, 'AppData', 'Roaming', 'Claude', 'claude-code-sessions', ME, ORG), { recursive: true });
+  writeFileSync(join(acc, 'connector-check.json'), JSON.stringify({ v: 1, switchAt: iso(SWITCH), from: OTHER, to: ME, createdAt: iso(SWITCH), checked: {} }));
+  const env = { ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config') };
+  const out = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'lib', 'cli.mjs'), 'accounts', 'connector-check', '--dry-run', '--json'], { env, encoding: 'utf8', windowsHide: true });
+  const j = JSON.parse(out.stdout);
+  assert.deepEqual(j.unconfirmed, [], 'the JSON carries an unconfirmed list');
+  assert.deepEqual(j.flagged, []);
 });

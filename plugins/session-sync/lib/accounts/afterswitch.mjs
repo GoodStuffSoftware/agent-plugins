@@ -17,7 +17,7 @@ import { newestSwitchMs, afterSwitchDoneAt } from './restore-due.mjs';
 import { restorePlan, readSets, readStaleMarker, SETTLE_MS } from './connsets.mjs';
 import { readRecord as readLocal } from './localentries.mjs';
 import { readSweepDone } from './rclinks.mjs';
-import { readConnectorMarker, flagsFile } from './connectors.mjs';
+import { readConnectorMarker, flagsFile, reconcileFlags } from './connectors.mjs';
 import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mjs';
 import { signedInNow } from './appstate.mjs';
 import { loadConfig } from '../config.mjs';
@@ -77,9 +77,12 @@ export async function buildReport(ctx, o = {}) {
   }, { pending: 0, open: 0 });
   steps.connectorCheck = attempt(() => {
     const m = readConnectorMarker(ctx);
-    const f = readJson(flagsFile(ctx), null);
-    const flagged = f && Date.parse(f.switchAt) === Date.parse(m?.switchAt ?? '') ? Object.values(f.tasks ?? {}).map((t) => t.displayName ?? '') : [];
-    return { marker: !!m, forSwitch: !!m && Math.abs(Date.parse(m.switchAt) - sw) < 5 * 60 * 1000, checkedTasks: Object.keys(m?.checked ?? {}).length, flagged };
+    const f = reconcileFlags(ctx) ?? readJson(flagsFile(ctx), null);   // 0.9.1: re-judged against the settled set and waivers, nothing written
+    const open = f && Date.parse(f.switchAt) === Date.parse(m?.switchAt ?? '') ? Object.entries(f.tasks ?? {}) : [];
+    const name = ([id, t]) => t.displayName || id;
+    const flagged = open.filter(([, t]) => !t.unconfirmed).map(name);
+    const unconfirmed = open.filter(([, t]) => t.unconfirmed).map(name);
+    return { marker: !!m, forSwitch: !!m && Math.abs(Date.parse(m.switchAt) - sw) < 5 * 60 * 1000, checkedTasks: Object.keys(m?.checked ?? {}).length, flagged, unconfirmed };
   }, { marker: false });
   steps.plugins = attempt(() => {   // 0.5.27: plugins one account has and another lacks, and app copies that lag the CLI install (read only; `accounts plugins mirror` fixes the lag)
     const plan = planPlugins(ctx, {});   // no addresses: the report holds names and counts only (the CLI view adds the address)
@@ -126,7 +129,7 @@ export function formatReport(rep) {
   if (s.localEntries) out.push(`local connector entries: ${s.localEntries.entries.length ? `${s.localEntries.entries.join(', ')}${s.localEntries.held.length ? `; held (account connector in use): ${s.localEntries.held.join(', ')}` : ''}${s.localEntries.notOk.length ? `; needs sign-in or not ok: ${s.localEntries.notOk.join(', ')}` : ''}` : 'none managed'}`);
   if (s.sweep) out.push(`switch sweep (Remote Control links): ${s.sweep.forSwitch ? (s.sweep.firstDoneAt ? 'first pass done' : 'started, not finished') : 'not recorded for this switch'}`);
   if (s.artifacts) out.push(`artifact queue: ${s.artifacts.pending} pending, ${s.artifacts.open} open`);
-  if (s.connectorCheck) out.push(`scheduled-task connector check: ${s.connectorCheck.forSwitch ? `${s.connectorCheck.checkedTasks} task(s) checked${s.connectorCheck.flagged.length ? `; flagged: ${s.connectorCheck.flagged.join(', ')}` : ''}` : 'not recorded for this switch'}`);
+  if (s.connectorCheck) out.push(`scheduled-task connector check: ${s.connectorCheck.forSwitch ? `${s.connectorCheck.checkedTasks} task(s) checked${s.connectorCheck.flagged.length ? `; flagged: ${s.connectorCheck.flagged.join(', ')}` : ''}${s.connectorCheck.unconfirmed?.length ? `; unconfirmed (the account's connector list had not settled; re-judged at each home check): ${s.connectorCheck.unconfirmed.join(', ')}` : ''}` : 'not recorded for this switch'}`);
   if (s.plugins) out.push(`plugins across accounts: ${s.plugins.gaps.length || s.plugins.behind.length ? [...s.plugins.gaps.map((g) => `${g.plugin} is in ${g.haveIn.join(', ')} but not in ${g.missingIn} (${g.text})`), ...(s.plugins.behind.length ? [`app copies behind the CLI install: ${s.plugins.behind.join(', ')}${s.plugins.mirror ? ' (the waiter mirrors them; or run accounts plugins mirror)' : ' (mirror is off)'}`] : [])].join('; ') : 'every account has the same plugins, copies current'}`);
   if (s.rcNames) out.push(`Remote Control names: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued, ${s.rcNames.staleLeft} stale links left${s.rcNames.attention ? `; ATTENTION: ${s.rcNames.attentionWhy}` : ''}` : `not checked (${s.rcNames.error ?? 'unknown'})`}`);
   if (s.bus) out.push(`bus failures since the switch: ${s.bus.sessions ?? 'unknown'}`);

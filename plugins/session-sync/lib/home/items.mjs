@@ -100,7 +100,7 @@ export function collectItems(ctx, o = {}) {
   });
   // 0.8.0: a link add is waiting for a person's sign-in; the link itself is read from accounts/web-adds.json by `home check`, never put in the key
   safe(() => { for (const l of pendingLinks(ctx, now)) add('connector-link', `connector-link:${l.acct.slice(0, 8)}:${l.name}`, `connect ${l.name} for account ${l.acct.slice(0, 8)}: a sign-in link is waiting (the home hands it to the browser worker; only a hard stop goes to the user)`, true); });
-  if (parity) safe(() => { for (const t of peekConnectorReport(ctx)) add('task-connectors', t.key, t.unconfirmed ? `scheduled task ${t.id} may use a connector missing on the new account (unconfirmed: the account's connector list has not settled yet; it clears itself)` : `scheduled task ${t.id} uses a connector missing on the new account`); });
+  if (parity) safe(() => { for (const t of peekConnectorReport(ctx)) add('task-connectors', t.key, t.unconfirmed ? `scheduled task ${t.id} may use a connector missing on the new account (unconfirmed: the account's connector list has not settled yet; the next home check re-judges it)` : `scheduled task ${t.id} uses a connector missing on the new account`); });
   if (parity && cfg.connectorParity?.localEntries?.length) safe(() => { for (const e of peekLocalEntryNotice(ctx)) add('local-entry', `localentry:${e.name}`, `local connector ${e.name} needs a sign-in (type /mcp in a new session)`, true); });
   safe(() => { const g = peekGoLiveReport(ctx); if (g) add('go-live', `golive:${g.key}`, g.summary, g.status !== 'ok'); });
   safe(() => {
