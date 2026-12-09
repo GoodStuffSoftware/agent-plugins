@@ -143,6 +143,12 @@ export function resolveAll() {
       // agent-companion working files change mid-copy and cause most sync.log errors
       '/agent-companion/state/**',
       '/agent-companion/ci-budget/**',
+      // 0.8.2: the CLI plugin folders rebuild from the marketplace git repos, are large and change often, and an open
+      // rclone handle here made `claude plugin update` fail with EPERM on Windows. Both push AND pull (same list).
+      // installed_plugins.json and known_marketplaces.json stay in scope.
+      '/plugins/marketplaces/**',
+      '/plugins/cache/**',
+      '/plugins/repos/**',
     ],
   };
 }
