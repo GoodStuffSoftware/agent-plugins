@@ -678,6 +678,19 @@ test('J13 ready --to: an undated live spawn is unknown, with the warning, and th
   assert.equal(r.rcSpawn.unknown[0].reason, 'undated');
   assert.ok(r.warnings.some((x) => x.code === 'rc-spawn-pending'));
   assert.equal(r.verdict, 'GO');
+  // the line is printed when only unknown sessions exist (own is 0), and says "undated or unreadable"
+  assert.ok(formatReady(r).includes('remote control sessions: 0 under aaaaaaaa, 0 ready for bbbbbbbb, 0 not yet, 1 undated or unreadable'), formatReady(r).join('\n'));
+});
+
+test('J13 ready --to: own and unknown sessions together are counted in one line', async () => {
+  const w = rcWorld();
+  fs.linkSync(w.live(1), join(w.fB.path, rname(1)));
+  putRecord(w.fA.path, 2, { createdAt: isoAt(w.clock.t - 60 * DAYMS), remoteControlSpawn: { ccrSessionId: 'cse_x', startedAt: 1 }, bridgeSessionIds: [], title: 'old' }, w.clock.tick());
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.equal(r.rcSpawn.own, 1);
+  assert.equal(r.rcSpawn.pending.length, 1);
+  assert.equal(r.rcSpawn.unknown.length, 1);
+  assert.ok(formatReady(r).includes('remote control sessions: 1 under aaaaaaaa, 0 ready for bbbbbbbb, 1 not yet, 1 undated or unreadable'), formatReady(r).join('\n'));
 });
 
 test('J13 ready --to: no live spawns gives the key with zeros and no warning', async () => {
