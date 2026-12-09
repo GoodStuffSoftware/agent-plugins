@@ -272,7 +272,11 @@ test('S13 accounts connector-check --json carries an unconfirmed list next to fl
   const home = join(FIX, 'home');
   const acc = join(home, '.claude', 'session-sync', 'accounts');
   mkdirSync(acc, { recursive: true });
-  mkdirSync(join(home, 'AppData', 'Roaming', 'Claude', 'claude-code-sessions', ME, ORG), { recursive: true });
+  // the fixture app data lives where the CLI under this temp home looks for it (lib/paths.mjs desktopDataRoots, per platform)
+  const appData = process.platform === 'win32' ? join(home, 'AppData', 'Roaming', 'Claude')
+    : process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'Claude')
+      : join(home, '.config', 'Claude');
+  mkdirSync(join(appData, 'claude-code-sessions', ME, ORG), { recursive: true });
   writeFileSync(join(acc, 'connector-check.json'), JSON.stringify({ v: 1, switchAt: iso(SWITCH), from: OTHER, to: ME, createdAt: iso(SWITCH), checked: {} }));
   const env = { ...process.env, USERPROFILE: home, HOME: home, APPDATA: join(home, 'AppData', 'Roaming'), XDG_CONFIG_HOME: join(home, '.config') };
   const out = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'lib', 'cli.mjs'), 'accounts', 'connector-check', '--dry-run', '--json'], { env, encoding: 'utf8', windowsHide: true });
