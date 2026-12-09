@@ -587,3 +587,112 @@ test('ready connectors: a connector whose URL was redacted is named without a UR
   assert.ok(!all.includes('<redacted>'), 'no redacted URL printed');
   assert.ok(!all.includes('hooks.example.test'));
 });
+
+/* ------------------------------------------------------------------ J13 the Remote Control switch forecast (0.9.0) */
+
+const DAYMS = 86400_000;
+const isoAt = (ms) => new Date(ms).toISOString();
+const SPAWN = 'cse_a';
+const rname = (n) => `local_${uuid('c', n)}.json`;
+
+/** `world()` plus the switch history (B 40 days back, A from 5 days back), a projects dir, and a helper for live-spawn sessions under A. */
+function rcWorld() {
+  const w = world();
+  const T_A = w.clock.t - 5 * DAYMS;
+  mkdirSync(w.r.acc, { recursive: true });
+  writeFileSync(join(w.r.acc, 'switch-history.json'), JSON.stringify([{ at: isoAt(w.clock.t - 40 * DAYMS), acct: B }, { at: isoAt(T_A), acct: A }]));
+  const projects = join(w.r.root, 'projects');
+  mkdirSync(projects, { recursive: true });
+  w.projects = projects;
+  /** A live spawn record n in A's folder, dated after A signed in, with a transcript naming the spawn id after T_A (so it is A's). */
+  w.live = (n, over = {}) => {
+    const p = putRecord(w.fA.path, n, { createdAt: isoAt(T_A + DAYMS), remoteControlSpawn: { ccrSessionId: SPAWN, startedAt: T_A + DAYMS }, bridgeSessionIds: [SPAWN], title: `rc ${n}`, ...over }, w.clock.tick());
+    const dir = join(projects, `C--synthetic-project-${n}`);
+    mkdirSync(dir, { recursive: true });
+    const line = (o) => JSON.stringify(o);
+    writeFileSync(join(dir, `${uuid('d', n)}.jsonl`), [
+      line({ type: 'user', timestamp: isoAt(T_A + DAYMS), message: 'again' }),
+      line({ type: 'bridge-session', sessionId: uuid('d', n), bridgeSessionId: SPAWN, lastSequenceNum: 3 }),
+      line({ type: 'assistant', timestamp: isoAt(T_A + DAYMS + 1000), message: 'yes' }),
+    ].join('\n') + '\n');
+    return p;
+  };
+  return w;
+}
+
+test('J13 ready --to: an own live spawn whose target copy is a hard link is pending, with the warning', async () => {
+  const w = rcWorld();
+  const src = w.live(1);
+  fs.linkSync(src, join(w.fB.path, rname(1)));
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.equal(r.rcSpawn.own, 1);
+  assert.equal(r.rcSpawn.safe, 0);
+  assert.equal(r.rcSpawn.pending.length, 1);
+  assert.equal(r.rcSpawn.pending[0].title, 'rc 1');
+  assert.deepEqual(r.rcSpawn.unknown, []);
+  const wn = r.warnings.find((x) => x.code === 'rc-spawn-pending');
+  assert.ok(wn, JSON.stringify(r.warnings));
+  assert.match(wn.text, /^1 session on Remote Control under aaaaaaaa: 0 ready for bbbbbbbb, 1 not yet\. Resuming that one under bbbbbbbb stops it \("policy"\) until the next quit\. The waiter writes the detached copy within seconds while it runs\.$/);
+  assert.ok(!/—/.test(wn.text));
+  assert.ok(!codes(r).includes('rc-spawn-pending'), 'never a NO-GO reason');
+  assert.ok(formatReady(r).some((l) => l.startsWith('remote control sessions: 1 under aaaaaaaa, 0 ready for bbbbbbbb, 1 not yet')));
+});
+
+test('J13 ready --to: the waiter not running changes the sentence only', async () => {
+  const w = rcWorld();
+  fs.linkSync(w.live(1), join(w.fB.path, rname(1)));
+  w.setWaiter(null);
+  const r = await w.run({ to: 'bbbb', projects: w.projects, deps: { app: () => ({ running: false, signedIn: A, startedAtMs: 0 }) } });
+  const wn = r.warnings.find((x) => x.code === 'rc-spawn-pending');
+  assert.match(wn.text, /not running, so the copy is written at the next live pass or at quit\.$/);
+  assert.ok(!/within seconds/.test(wn.text));
+});
+
+test('J13 ready --to: a target copy that is already a projection (spawn detached) is safe, no warning', async () => {
+  const w = rcWorld();
+  const src = w.live(1);
+  const rec = JSON.parse(readFileSync(src, 'utf8'));
+  rec.remoteControlSpawn = { ...rec.remoteControlSpawn, detachedAt: w.clock.t };
+  rec.bridgeSessionIds = [];
+  writeFileSync(join(w.fB.path, rname(1)), JSON.stringify(rec));
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.deepEqual(r.rcSpawn, { own: 1, safe: 1, pending: [], unknown: [] });
+  assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
+});
+
+test('J13 ready --to: no copy in the target account is safe (it will not load it)', async () => {
+  const w = rcWorld();
+  w.live(1);
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.deepEqual(r.rcSpawn, { own: 1, safe: 1, pending: [], unknown: [] });
+  assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
+});
+
+test('J13 ready --to: an undated live spawn is unknown, with the warning, and the verdict stays GO', async () => {
+  const w = rcWorld();
+  // no transcript, created before the history begins: its owner cannot be told
+  putRecord(w.fA.path, 2, { createdAt: isoAt(w.clock.t - 60 * DAYMS), remoteControlSpawn: { ccrSessionId: 'cse_x', startedAt: 1 }, bridgeSessionIds: [], title: 'old' }, w.clock.tick());
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.equal(r.rcSpawn.own, 0);
+  assert.equal(r.rcSpawn.unknown.length, 1);
+  assert.equal(r.rcSpawn.unknown[0].reason, 'undated');
+  assert.ok(r.warnings.some((x) => x.code === 'rc-spawn-pending'));
+  assert.equal(r.verdict, 'GO');
+});
+
+test('J13 ready --to: no live spawns gives the key with zeros and no warning', async () => {
+  const w = rcWorld();
+  putRecord(w.fA.path, 3, { title: 'plain' }, w.clock.tick());
+  const r = await w.run({ to: 'bbbb', projects: w.projects });
+  assert.deepEqual(r.rcSpawn, { own: 0, safe: 0, pending: [], unknown: [] });
+  assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
+  assert.ok(!formatReady(r).some((l) => l.startsWith('remote control sessions')));
+});
+
+test('J13 ready without --to skips the step (rcSpawn null, no warning)', async () => {
+  const w = rcWorld();
+  fs.linkSync(w.live(1), join(w.fB.path, rname(1)));
+  const r = await w.run({ projects: w.projects });
+  assert.equal(r.rcSpawn, null);
+  assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
+});
