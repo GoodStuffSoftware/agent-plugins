@@ -12,6 +12,8 @@
  * Kinds and keys: after-switch `after-switch:<switchMs>`, artifacts `artifact:<id>:<status>`, restore-connectors `restore:<acct8>:<names>`,
  * task-connectors `taskconn:<switchMs>:<taskId>`, local-entry `localentry:<name>`, go-live `golive:<id>-<status>`, link-ask `linkask:<pairhash>`,
  * restart `restart:<acct8>`, session-report `sessrep:<sid>:<hash>`,
+ * connector-link `connector-link:<acct8>:<name>` (0.8.0: a `connector-add-web` is waiting for a sign-in; needsUser; the link is read from accounts/web-adds.json by `home check`),
+ * restore-connectors also for a NON-active account with a registered CLI profile (0.8.0; same key, plus `route: 'web'`),
  * comments-due `comments-due:<window>` (0.7.0: one window per comments.pollMin minutes while an artifact is due for a comment sweep, so the waiter exits `new`
  * once per window and `home ack` covers that window only).
  */
@@ -31,7 +33,9 @@ import { peekGoLiveReport } from '../accounts/golive.mjs';
 import { peek as peekArtifacts } from '../artifacts.mjs';
 import { readReports } from './state.mjs';
 import { readRegistry, dueEntries, windowOf, settingsOf } from './comments.mjs';
+import { readProfiles, pendingLinks } from '../accounts/cliprofiles.mjs';
 
+const lower = (s) => String(s ?? '').toLowerCase();
 const h = (s, n = 16) => createHash('sha256').update(s).digest('hex').slice(0, n);
 const DAY7 = 7 * 24 * 3600 * 1000;
 
@@ -65,7 +69,7 @@ export function collectItems(ctx, o = {}) {
   const active = typeof o.active === 'string' ? o.active.toLowerCase() : null;
   const S = dirname(ctx.acc);
   const out = [];
-  const add = (kind, key, summary, needsUser = false) => out.push({ kind, key, summary, needsUser });
+  const add = (kind, key, summary, needsUser = false, extra = {}) => out.push({ kind, key, summary, needsUser, ...extra });
   const parity = cfg.connectorParity?.enabled !== false;
 
   if (parity) safe(() => {
@@ -82,6 +86,20 @@ export function collectItems(ctx, o = {}) {
     const miss = restorePeek({ ctx, cfg, active });
     if (miss.length) add('restore-connectors', `restore:${active.slice(0, 8)}:${miss.map((m) => m.name).sort().join(',')}`, `account ${active.slice(0, 8)} is missing ${miss.length} connector(s): ${miss.map((m) => m.name).join(', ')}`);
   });
+  // 0.8.0: an account other than the app's that has a registered CLI profile: its missing connectors are added over the CLI profile route (no ask: registering
+  // the profile is the consent). Cached files only (the profile registry and the connector sets): no claude child is ever started here.
+  if (parity) safe(() => {
+    const seen = new Set();
+    for (const p of readProfiles(ctx).profiles) {
+      const acct = lower(p.acct);
+      if (!acct || acct === active || seen.has(acct)) continue;
+      seen.add(acct);
+      const miss = restorePeek({ ctx, cfg, active: acct });
+      if (miss.length) add('restore-connectors', `restore:${acct.slice(0, 8)}:${miss.map((m) => m.name).sort().join(',')}`, `account ${acct.slice(0, 8)} is missing ${miss.length} connector(s): ${miss.map((m) => m.name).join(', ')} (CLI profile route: run connector-add-web --all --to ${acct.slice(0, 8)})`, false, { route: 'web', account: acct.slice(0, 8) });
+    }
+  });
+  // 0.8.0: a link add is waiting for a person's sign-in; the link itself is read from accounts/web-adds.json by `home check`, never put in the key
+  safe(() => { for (const l of pendingLinks(ctx, now)) add('connector-link', `connector-link:${l.acct.slice(0, 8)}:${l.name}`, `connect ${l.name} for account ${l.acct.slice(0, 8)}: a sign-in link is waiting (the home hands it to the browser worker; only a hard stop goes to the user)`, true); });
   if (parity) safe(() => { for (const t of peekConnectorReport(ctx)) add('task-connectors', t.key, `scheduled task ${t.id} uses a connector missing on the new account`); });
   if (parity && cfg.connectorParity?.localEntries?.length) safe(() => { for (const e of peekLocalEntryNotice(ctx)) add('local-entry', `localentry:${e.name}`, `local connector ${e.name} needs a sign-in (type /mcp in a new session)`, true); });
   safe(() => { const g = peekGoLiveReport(ctx); if (g) add('go-live', `golive:${g.key}`, g.summary, g.status !== 'ok'); });

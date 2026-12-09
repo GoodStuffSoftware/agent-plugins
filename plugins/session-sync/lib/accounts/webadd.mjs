@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { claudeCommand, runClaude, SAFE_ARG, SAFE_SHIM } from './localentries.mjs';
 import { readSets, ownOrgOf } from './connsets.mjs';
+import { readProfiles } from './cliprofiles.mjs';
 
 export const WEB_TIMEOUT_MS = 11 * 60 * 1000;   // the CLI itself polls up to 10 minutes
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
@@ -22,7 +23,7 @@ const lower = (s) => String(s ?? '').toLowerCase();
 
 /** The CLI's own account: { ok, email, orgId, authMethod } or { ok:false, error }. Nothing else from the output is kept. */
 export async function cliAccount(o = {}) {
-  const r = await runClaude(['auth', 'status', '--json'], { claude: o.claude, claudePath: o.claudePath, timeoutMs: o.timeoutMs ?? 15000 });
+  const r = await runClaude(['auth', 'status', '--json'], { claude: o.claude, claudePath: o.claudePath, timeoutMs: o.timeoutMs ?? 15000, configDir: o.configDir });
   if (!r.ok) return { ok: false, error: r.error ?? (r.status !== null ? `exit ${r.status}` : 'no answer') };
   let j;
   try { j = JSON.parse(r.stdout); } catch { return { ok: false, error: 'the answer was not JSON' }; }
@@ -37,6 +38,21 @@ export async function cliAccount(o = {}) {
  * target = { org (the target account's org, 8 or more characters, or null), email, acct }; o.cli = an already read cliAccount() result.
  */
 export async function webRoute(target = {}, o = {}) {
+  const def = await webRouteOne(target, o);
+  if (def.available) return { ...def, profile: null };
+  // 0.8.0: the default CLI is not the target: try the registered CLI profiles (CLAUDE_CONFIG_DIR folders) that belong to it, live (auth status in that folder)
+  // identity: the profile must be registered for this very account (acct) and carry the registered email; an org-only match is never enough (another member of the same org)
+  const want = (p) => !!(target.acct && p.acct && p.email && lower(p.acct).slice(0, 8) === lower(target.acct).slice(0, 8));
+  let note = '';
+  for (const p of (o.profiles ?? []).filter(want)) {
+    const r = await webRouteOne(target, { ...o, cli: undefined, configDir: p.dir });
+    if (r.available && r.cliEmail && lower(r.cliEmail) === lower(p.email)) return { ...r, profile: p.dir, reason: `CLI profile ${p.dir}: ${r.reason}` };
+    note = r.available ? `; CLI profile ${p.dir}: signed in as ${r.cliEmail ?? 'another login'}, not the registered ${p.email}, so a --web add would land on another account` : `; CLI profile ${p.dir}: ${r.reason}`;
+  }
+  return { ...def, profile: null, reason: def.reason + note };
+}
+
+async function webRouteOne(target, o) {
   const cli = o.cli ?? await cliAccount(o);
   const base = { available: false, cliEmail: null, cliOrg: null, reason: '' };
   if (!cli.ok) return { ...base, reason: `the claude CLI's account could not be read (${cli.error}); use the pane route` };
@@ -57,11 +73,13 @@ export async function webRoute(target = {}, o = {}) {
 export async function webForAccount(ctx, acct, o = {}) {
   let org = null;
   try { org = ownOrgOf(ctx, lower(acct)) ?? (readSets(ctx).accounts[lower(acct)]?.org); } catch { org = null; }
-  try { return await webRoute({ org, email: o.email ?? null, acct: id8(acct) }, o); } catch (e) { return { available: false, cliEmail: null, cliOrg: null, reason: `not checked: ${String(e?.message ?? e).slice(0, 100)}` }; }
+  let profiles = [];
+  try { profiles = readProfiles(ctx).profiles; } catch { profiles = []; }
+  try { return await webRoute({ org, email: o.email ?? null, acct: id8(acct) }, { ...o, profiles }); } catch (e) { return { available: false, cliEmail: null, cliOrg: null, profile: null, reason: `not checked: ${String(e?.message ?? e).slice(0, 100)}` }; }
 }
 
 /** One line for `accounts ready` and `accounts status`. */
-export const webLine = (w) => `link adds (claude mcp add --web): ${w.available ? 'available' : 'not available'} (${w.reason})`;
+export const webLine = (w) => `link adds (claude mcp add --web): ${w.available ? (w.profile ? 'available through a CLI profile' : 'available') : 'not available'} (${w.reason})`;
 
 /** The https url of an item when it is usable for a link add: https, no user info, no fragment. null otherwise. */
 export function usableUrl(u) {
@@ -104,7 +122,7 @@ export function addWeb({ name, url }, o = {}) {
     const args = ['mcp', 'add', '--web', name, url];
     let argv = [...c.pre, ...args];
     // BROWSER=none: best effort so a CLI that honours it does not launch a browser; the docs say --web usually opens one, so this is not verified against the real CLI.
-    const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...(o.env ?? process.env), BROWSER: 'none' } };
+    const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...(o.env ?? process.env), ...(o.configDir ? { CLAUDE_CONFIG_DIR: String(o.configDir) } : {}), BROWSER: 'none' } };
     if (c.shim) {
       if (!SAFE_SHIM.test(c.shim) || args.some((a) => !SAFE_ARG.test(a))) return resolve({ ...done0, error: 'refused: the claude shim path or an argument holds a character that is not safe for cmd.exe' });
       argv = ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`];

@@ -403,7 +403,7 @@ export function formatReady(r) {
     out.push(`connectors: target ${cp.target.acct} has ${cp.target.count}, loaded ${cp.source.acct} has ${cp.source.count} (missing ${cp.missing.length}, waived ${cp.waived.length})`);
     for (const m of cp.missing) out.push(`  add ${cname(m)}: ${m.add.where}, signed in as ${m.add.email ?? `the ${cp.target.acct} account's email`}${m.add.org ? `, org ${m.add.org}` : ''}`);
   }
-  if (r.restore) out.push(`restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);
+  if (r.restore) out.push(r.web?.available && r.web.profile ? `restore: the CLI route will run through a CLI profile (next: accounts connector-add-web --all --to ${String(r.target).slice(0, 8)}) (${r.restore.reason})` : `restore: ${r.restore.possible ? (r.restore.browser ? 'the app browser pane can add them' : 'steps for a person') : 'not possible yet'} (${r.restore.reason})`);
   out.push(...formatRcNames(r.rc));
   for (const l of r.localEntries?.lines ?? []) out.push(l);
   if (r.web) out.push(webLine(r.web));

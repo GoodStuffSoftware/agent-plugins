@@ -63,8 +63,9 @@ import { readAck } from './home/state.mjs';
 import { homeCommand } from './home/cmd.mjs';
 import { commentsCommand } from './home/comments-cmd.mjs';
 import { readHookInput } from './home/hook.mjs';
-import { webRoute, webForAccount, webLine, pickItem, addWeb } from './accounts/webadd.mjs';
-import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf } from './accounts/connsets.mjs';
+import { webRoute, webForAccount, webLine, pickItem, addWeb, cliAccount } from './accounts/webadd.mjs';
+import { readProfiles, addProfile, removeProfile, checkProfiles, recordWebAdd, claimProfileRun } from './accounts/cliprofiles.mjs';
+import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf, ownOrgOf } from './accounts/connsets.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -941,7 +942,8 @@ async function planWithWeb(ctx, target) {
   try { email = active ? A.emailOf(cfg.artifactShare?.emails ?? {}, active) : null; } catch { email = null; }
   try { shareState = A.readShareState(A.QUEUE_DIR); } catch { shareState = null; }
   const r = restorePlan(ctx, { target, email, shareState });
-  const web = await webRoute({ org: r.org, email: r.email, acct: r.target }, { claudePath: readLocalRecord(ctx).claudePath });
+  let profiles = []; try { profiles = readProfiles(ctx).profiles; } catch { profiles = []; }
+  const web = await webRoute({ org: r.org, email: r.email, acct: r.target }, { claudePath: readLocalRecord(ctx).claudePath, profiles });
   return { r, web };
 }
 
@@ -949,19 +951,109 @@ async function planWithWeb(ctx, target) {
  * 0.5.25: `accounts connector-add-web <name> [--json]`: `claude mcp add --web <name> <url>` for one item of the current restore plan, only when the
  * CLI's login is the target account. Prints the first https link as soon as the child prints it (the user opens it; this never does), then waits for
  * the child's own poll and says connected or timed out. With --json: one line {"link"} when it appears, then the result.
+ * 0.8.0: `--to <acct>` plans for that account instead of the signed-in one (the route is the default CLI when it is that account, else a registered CLI
+ * profile that is); `--all` adds every missing item with a usable url one after the other. Each add records its state in accounts/web-adds.json (the link while
+ * it waits for a person, cleared when it ends).
  */
 async function connectorAddWebCommand(ctx, args) {
-  const name = args.find((a) => !a.startsWith('--'));
+  const toI = args.indexOf('--to');
+  const all = args.includes('--all');
+  const name = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--to');
+  const usage = 'Usage: accounts connector-add-web <name> [--to <acct>] [--json]  |  accounts connector-add-web --all [--to <acct>] [--json]';
   const fail = (msg) => { emit({ ok: false, command: 'connector-add-web', error: msg }, [`accounts connector-add-web: ${msg}`]); return 2; };
-  if (!name) return fail('Usage: accounts connector-add-web <name> [--json]');
-  const { r, web } = await planWithWeb(ctx, undefined);
-  const pick = pickItem(r, web, name);
-  if (!pick.ok) return fail(pick.error);
-  const res = await addWeb(pick, { claudePath: readLocalRecord(ctx).claudePath,
-    onLink: (link) => console.log(jsonOut ? JSON.stringify({ command: 'connector-add-web', name: pick.name, link }) : `Open this link in a browser signed in as ${r.email ?? 'the target account'}: ${link}`) });
-  const said = { connected: `${pick.name}: connected. Reload plugins or start a new session to use it.`, 'exited-after-link': `${pick.name}: the command ended after printing the link; finish connecting at the link, then reload.`, 'timed-out': `${pick.name}: timed out before it was connected.`, failed: `${pick.name}: failed (${res.error}).` }[res.outcome];
-  emit({ ok: res.outcome === 'connected' || res.outcome === 'exited-after-link', command: 'connector-add-web', name: pick.name, outcome: res.outcome, link: res.link, status: res.status, error: res.error }, [said]);
-  return res.outcome === 'connected' || res.outcome === 'exited-after-link' ? 0 : 1;
+  if (all === !!name) return fail(usage);
+  let target;
+  if (toI >= 0) {
+    if (args[toI + 1] === undefined || args[toI + 1].startsWith('--')) return fail('--to needs an account id (or the start of one)');
+    try { target = resolveWaiverAccount(ctx, args[toI + 1]); } catch (e) { return fail(String(e?.message ?? e)); }
+    if (target === '*') target = undefined;
+  }
+  const { r, web } = await planWithWeb(ctx, target);
+  const acct = r.target ?? null;
+  const configDir = web.profile ?? undefined;
+  const claudePath = readLocalRecord(ctx).claudePath;
+  if (all && !web.available) return fail(`link adds are not available: ${web.reason}`);
+  const names = all ? r.items.map((x) => x.name) : [name];
+  // 0.8.0: one claude child per config folder at a time (also across processes); the items of one run are added one after the other
+  let claim = null;
+  if (names.length && web.available) {
+    claim = claimProfileRun(ctx, configDir ?? '(default CLI login)');
+    if (!claim.ok) return fail(claim.error);
+  }
+  const results = [];
+  try {
+    for (const n of names) {
+      claim?.touch?.();   // a long run keeps its claim fresh: the TTL only takes over a claim whose owner stopped
+      const pick = pickItem(r, web, n);
+      if (!pick.ok) { if (!all) return fail(pick.error); results.push({ name: n, outcome: 'skipped', link: null, status: null, error: pick.error }); continue; }
+      // while the add waits for a person's sign-in, the link is recorded (accounts/web-adds.json) so `home check` can hand it to the browser worker; a finished add clears it
+      const rec = (status, link = null) => { try { if (acct) recordWebAdd(ctx, { acct, name: pick.name, status, link }); } catch { /* a state file problem never stops the add */ } };
+      let res;
+      try {
+        res = await addWeb(pick, { claudePath, configDir,
+          onLink: (link) => { rec('link', link); console.log(jsonOut ? JSON.stringify({ command: 'connector-add-web', name: pick.name, link }) : `Open this link in a browser signed in as ${r.email ?? 'the target account'}: ${link}`); } });
+      } catch (e) { res = { outcome: 'failed', link: null, status: null, error: `the add threw: ${String(e?.message ?? e).slice(0, 120)}` }; }
+      if (res.outcome === 'exited-after-link') rec('link', res.link); else rec(res.outcome, null);   // the CLI ended at the link: a person still has to finish it there, so it stays waiting
+      results.push({ name: pick.name, outcome: res.outcome, link: res.link, status: res.status, error: res.error });
+    }
+  } finally { claim?.release(); }
+  const said = (x) => ({ connected: `${x.name}: connected. Reload plugins or start a new session to use it.`, 'exited-after-link': `${x.name}: the command ended after printing the link; finish connecting at the link, then reload.`, 'timed-out': `${x.name}: timed out before it was connected.`, failed: `${x.name}: failed (${x.error}).`, skipped: `${x.name}: skipped (${x.error}).` }[x.outcome]);
+  const good = (x) => x.outcome === 'connected' || x.outcome === 'exited-after-link';
+  if (!all) {
+    const x = results[0];
+    emit({ ok: good(x), command: 'connector-add-web', name: x.name, outcome: x.outcome, link: x.link, status: x.status, error: x.error, route: configDir ? 'profile' : 'default' }, [said(x)]);
+    return good(x) ? 0 : 1;
+  }
+  const ran = results.filter((x) => x.outcome !== 'skipped');
+  const ok = results.length === 0 || (ran.length > 0 && ran.every(good));   // every item skipped is not a success
+  emit({ ok, command: 'connector-add-web', all: true, account: acct, route: configDir ? 'profile' : 'default', results },
+    results.length ? results.map(said) : [`Nothing to add for account ${acct ?? '?'}: no connector is missing.`]);
+  return ok ? 0 : 1;
+}
+
+/**
+ * 0.8.0: `accounts cli-profile add <folder> | remove <folder> | list | check  [--json]`: the claude CLI config folders signed in as another account
+ * (CLAUDE_CONFIG_DIR). `add` and `check` probe a folder with `claude auth status --json` run with CLAUDE_CONFIG_DIR set and keep only email, orgId and
+ * authMethod; no file inside the folder is ever opened. The account is found by the login's org (the captured connector sets, the app's own folders) or by a
+ * configured email (config artifactShare.email). `list` reads the registry only and starts nothing.
+ */
+async function cliProfileCommand(ctx, args) {
+  const sub = args[0];
+  const usage = 'Usage: accounts cli-profile add <absolute folder> | remove <absolute folder> | list | check  [--json]   (sign a folder in first: set CLAUDE_CONFIG_DIR to it, run `claude auth login`)';
+  const say = (facts, lines) => emit({ command: 'cli-profile', ...facts }, lines);
+  const short = (p) => ({ dir: p.dir, email: p.email, org: p.org8, account: p.acct ? p.acct.slice(0, 8) : null, checkedAt: p.checkedAt ? new Date(p.checkedAt).toISOString() : null });
+  const row = (p) => `${p.dir}: ${p.email ?? 'no email'}, org ${p.org8 ?? '?'}, account ${p.acct ? p.acct.slice(0, 8) : '?'}`;
+  const depsNow = () => {
+    const cfg = loadConfig();
+    let sets = { accounts: {} }; try { sets = readSets(ctx); } catch { /* none captured yet */ }
+    const stored = (() => { try { return ctx.store ? accountsOf(listFolders(ctx.store)).map((a) => a.toLowerCase()) : []; } catch { return []; } })();
+    return { cliAccount, known: [...new Set([...stored, ...Object.keys(sets.accounts)])], orgOf: (a) => { try { return ownOrgOf(ctx, a) ?? sets.accounts[a]?.org ?? null; } catch { return sets.accounts[a]?.org ?? null; } }, emails: cfg.artifactShare?.emails ?? {}, claudePath: readLocalRecord(ctx).claudePath };
+  };
+  if (sub === 'list') {
+    const ps = readProfiles(ctx).profiles;
+    say({ ok: true, action: 'list', profiles: ps.map(short) }, ps.length ? ps.map(row) : ['No CLI profile is registered. Sign a folder in as the other account, then: accounts cli-profile add <folder>']);
+    return 0;
+  }
+  if (sub === 'check') {
+    const rows = await checkProfiles(ctx, depsNow());
+    say({ ok: rows.every((x) => x.ok), action: 'check', profiles: rows.map((x) => ({ ...short(x.profile), ok: x.ok, error: x.error })) },
+      rows.length ? rows.map((x) => (x.ok ? `ok   ${row(x.profile)}` : `FAIL ${x.dir}: ${x.error}`)) : ['No CLI profile is registered.']);
+    return rows.every((x) => x.ok) ? 0 : 1;
+  }
+  const dir = args[1] && !args[1].startsWith('--') ? args[1] : null;
+  if (sub === 'add' && dir) {
+    const r = await addProfile(ctx, dir, depsNow());
+    if (!r.ok) { say({ ok: false, action: 'add', error: r.error }, [`accounts cli-profile add: ${r.error}`]); return 1; }
+    say({ ok: true, action: 'add', profile: short(r.profile) }, [`Registered ${row(r.profile)}. Missing connectors of that account are now added over this folder's login (accounts connector-add-web --all --to ${r.profile.acct.slice(0, 8)}).`]);
+    return 0;
+  }
+  if (sub === 'remove' && dir) {
+    const r = removeProfile(ctx, dir);
+    say({ ok: true, action: 'remove', removed: r.removed }, [r.removed ? `Removed ${dir}. The folder and its login are untouched.` : `${dir} was not registered.`]);
+    return 0;
+  }
+  console.error(usage);
+  return 2;
 }
 
 /**
@@ -1365,6 +1457,7 @@ async function accountsCommand(sub, args) {
   // 0.5.21: the captured connector set of each account, and the waivers that let a switch go with a connector missing
   if (sub === 'connectors') return connectorsCommand(ctx, args);
   if (sub === 'connector-add-web') return connectorAddWebCommand(ctx, args);
+  if (sub === 'cli-profile') return cliProfileCommand(ctx, args);
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
   if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
@@ -1429,7 +1522,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 

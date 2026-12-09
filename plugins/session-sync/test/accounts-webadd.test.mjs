@@ -113,7 +113,8 @@ test('cli: --restore-plan --json carries web (unavailable when the CLI is on ano
   const j = w.run(['accounts', 'connectors', '--restore-plan', '--json'], env(f, OTHER_ORG));
   assert.equal(j.status, 0, j.stderr);
   const out = JSON.parse(j.stdout);
-  assert.deepEqual(Object.keys(out.web), ['available', 'cliEmail', 'cliOrg', 'reason']);
+  assert.deepEqual(Object.keys(out.web), ['available', 'cliEmail', 'cliOrg', 'reason', 'profile']);
+  assert.equal(out.web.profile, null, 'no CLI profile is registered');
   assert.equal(out.web.available, false);
   assert.equal(out.web.cliOrg, '2ffc5480');
   assert.match(out.web.reason, /signed in as bee@example\.test .*would land on that other account/);
