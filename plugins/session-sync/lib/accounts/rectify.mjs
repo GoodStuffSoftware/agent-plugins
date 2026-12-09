@@ -32,8 +32,10 @@ import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, 
 import { AppRunningError, nameIsHeld, signedInNow } from './appstate.mjs';
 import { acquireLock, pidAlive } from '../lock.mjs';
 import { sameRecord } from './rcproject.mjs';
+import { liveSpawn } from './rcspawn.mjs';
 
 const TEN_MIB = 10 * 1024 * 1024;
+const STAMP = 'the copy could not be dated before its source';   // writeStamped failed: see applyProjected
 const TOMB_SKEW_MS = 2000;
 const OUR_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 const PULL_ACTIVE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -131,8 +133,10 @@ export function makeSummarizer() {
         cli: typeof o.cliSessionId === 'string' ? o.cliSessionId : null,
         bound: [...BOUND_FIELDS.filter((f) => o[f] !== undefined && o[f] !== null),
           ...Object.keys(o).some((x) => x.startsWith('remoteControl')) ? ['remoteControl*'] : []],
+        // 0.9.0: what the projector needs of the winner without reading it again: a live spawn (no detachedAt) and its id
+        rc: { live: liveSpawn(o), id: typeof o.remoteControlSpawn?.ccrSessionId === 'string' ? o.remoteControlSpawn.ccrSessionId : null },
       };
-    } catch { r = { ok: false, la: -Infinity, turns: 0, cli: null, bound: [] }; }
+    } catch { r = { ok: false, la: -Infinity, turns: 0, cli: null, bound: [], rc: { live: false, id: null } }; }
     if (SUMMARIES.size >= SUMMARY_CACHE_MAX) SUMMARIES.clear();
     SUMMARIES.set(k, r);
     return r;
@@ -464,7 +468,9 @@ function run(group, o, rep) {
     }
 
     // 0.9.0: a group the projector plans is kept by content (see applyProjected): its two inodes are no conflict
-    const pj = o.projector && !plan.unparseable && !plan.oversize ? o.projector.plan(plan) : null;
+    const pj = o.projector ? o.projector.plan(plan) : null;
+    // a projected session whose plan cannot be made now (W unreadable, undated, a format failure) is left exactly as it is: plain linking would relink across classes
+    if (pj?.held) { owe(plan.id, 'projection-held'); note(plan.id, `projection held (${pj.held}); left as it is, next pass`); return; }
     if (mode === 'targeted' && !pj) noteConflict(plan);
 
     const folders = new Set(plan.P);
@@ -641,7 +647,7 @@ function run(group, o, rep) {
       // a copy whose inode stays under another name (the legacy link) or that a later save of the winner's folder supersedes needs no backup
       const backup = !keep.has(cur.inoKey) && !saved.has(cur.inoKey) && !supersedes(cur);
       const r = replaceProjected(plan, cur, exp, backup);
-      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : 'relink-changed', F);
+      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : r === STAMP ? 'projection-stamp' : 'relink-changed', F);
     }
     for (const F of plan.add) {
       const exp = pj.expected.get(F);
@@ -650,6 +656,7 @@ function run(group, o, rep) {
       else {
         out.clean = false;
         done = pj.wClass === exp.cls && sameRecord(pj.wRec, exp.obj) ? addLink(W, F, plan.id) : addProjected(plan, F, exp);
+        if (done === STAMP) { owe(plan.id, 'projection-stamp', F); done = false; }
       }
       if (done) { folders.add(F); out.acted = true; rep.counts.add++; }
     }
@@ -662,8 +669,10 @@ function run(group, o, rep) {
     for (const back of [0, 1, 2000]) {   // float seconds can round a whole millisecond up by a few hundred ns: back off until it is not newer
       const ms = W.mtimeMs - back;
       utimesSync(tmp, ms / 1000, ms / 1000);
-      if (statSync(tmp, { bigint: true }).mtimeNs <= W.mtimeNs) return;
+      o.testHook?.('stamp', tmp);
+      if (statSync(tmp, { bigint: true }).mtimeNs <= W.mtimeNs) return true;
     }
+    return false;   // newer than its source whatever was tried: the caller drops the file (the old copy stays) and owes the group
   }
 
   /** Replace `cur` with a new file of exp.text (tmp + rename; never a write through a link). true: done. false: busy. A string: changed since it was read, left as it is. */
@@ -677,7 +686,7 @@ function run(group, o, rep) {
     const dst = cur.path;
     const tmp = join(dirname(dst), `.session-sync-link-${randomBytes(6).toString('hex')}`);
     try {
-      writeStamped(tmp, exp.text, W);
+      if (!writeStamped(tmp, exp.text, W)) { note(plan.id, `${cur.folder}: ${STAMP}; next pass`); return STAMP; }
       if (backup) backupCopy(ctx, dst, { reason: 'split-loser', folder: cur.folder, name: cur.name });
       const late = restat(cur) ?? wGone();
       if (late) { note(plan.id, `${cur.folder}: ${late}; next pass`); return late; }
@@ -705,7 +714,7 @@ function run(group, o, rep) {
     const dst = join(folderPath[F], W.name);
     const tmp = join(folderPath[F], `.session-sync-link-${randomBytes(6).toString('hex')}`);
     try {
-      writeStamped(tmp, exp.text, W);
+      if (!writeStamped(tmp, exp.text, W)) { note(plan.id, `${F}: ${STAMP}; next pass`); return STAMP; }
       linkSync(tmp, dst);
       try { const t = statSync(dst, { bigint: true }); recordOwn(plan.id, `${t.dev}:${t.ino}`, F, W.folder); } catch { /* recorded next time */ }
       return true;

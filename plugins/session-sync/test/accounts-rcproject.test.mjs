@@ -220,13 +220,13 @@ test('J1c a projection keeps the record\'s own format; a record that does not ro
   writeFileSync(target, JSON.stringify(rec).replace('"title":', '"title" :'));
   const odd = planOf(w);
   assert.equal(odd.plan({ id: id(1), W: { path: target } }), null);
-  assert.deepEqual(odd.report, { projected: [], undated: [], format: [id(1)] });
+  assert.deepEqual(odd.report, { projected: [], undated: [], format: [id(1)], held: [] });
   assert.equal(odd.sessions[id(1)], undefined, 'no ledger entry for a record that is not edited');
   // a text that is not JSON: nothing to say about it
   writeFileSync(target, '{"torn":');
   const torn = planOf(w);
   assert.equal(torn.plan({ id: id(1), W: { path: target } }), null);
-  assert.deepEqual(torn.report, { projected: [], undated: [], format: [] });
+  assert.deepEqual(torn.report, { projected: [], undated: [], format: [], held: [] });
 });
 
 test('J1d one pass already decides: planning writes nothing, a dry run reports the plan a real pass then carries out, every account undated stays unprojected', async () => {
@@ -243,15 +243,15 @@ test('J1d one pass already decides: planning writes nothing, a dry run reports t
   assert.equal(out.expected.get(w.fA.key).cls, 'owner');
   assert.equal(out.expected.get(w.fB.key).cls, 'proj');
   assert.deepEqual(out.expected.get(w.fB.key).obj.bridgeSessionIds, ['cse_b_old', 'session_keep']);
-  assert.deepEqual(out.entry.removed, [SPAWN_ID]);
+  assert.deepEqual(out.entry.removed, { [B]: [SPAWN_ID] });
   assert.equal(out.entry.owner, A);
-  assert.deepEqual(pj.report, { projected: [id(1)], undated: [], format: [] });
+  assert.deepEqual(pj.report, { projected: [id(1)], undated: [], format: [], held: [] });
   pj.finish(new Set([id(1)]), { dryRun: true });
   assert.deepEqual(snap(), before, 'planning and a dry finish write nothing');
   // the dry run (the whole pass on a clone of the state): the same plan, and still nothing written
   const dry = dryRectify(w.ctx, { projects: w.projects, rcLog: null });
   assert.deepEqual(snap(), before);
-  assert.deepEqual(dry.projection, { projected: [id(1)], undated: [], format: [] });
+  assert.deepEqual(dry.projection, { projected: [id(1)], undated: [], format: [], held: [] });
   assert.ok(dry.dry.some((d) => d.op === 'add' && d.folder === w.fB.key && d.projected === 'proj'), JSON.stringify(dry.dry));
   // the real pass does what the dry run said
   const real = await w.pass();
@@ -262,7 +262,7 @@ test('J1d one pass already decides: planning writes nothing, a dry run reports t
   putRecord(w.fA.path, 2, { createdAt: iso(w.clock.t - 60 * DAY), remoteControlSpawn: { ccrSessionId: 'cse_x', startedAt: 1 }, bridgeSessionIds: ['cse_x'] }, w.clock.tick());
   const un = planOf(w);
   assert.equal(un.plan({ id: id(2), W: { path: w.path(w.fA, 2) } }), null);
-  assert.deepEqual(un.report, { projected: [], undated: [id(2)], format: [] });
+  assert.deepEqual(un.report, { projected: [], undated: [id(2)], format: [], held: [] });
 });
 
 /* ------------------------------------------------------------------ J2 first live pass */
@@ -277,7 +277,7 @@ test('J2 first live pass, A loaded: B gets its own copy (the ledger\'s detachedA
   linkSync(w.path(w.fA), extra);   // a second name for A's inode outside the store: a write through any link of it would show here
   const p1 = await w.pass();
   assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
-  assert.deepEqual(p1.rectify.projection, { projected: [id(1)], undated: [], format: [] });
+  assert.deepEqual(p1.rectify.projection, { projected: [id(1)], undated: [], format: [], held: [] });
   assert.equal(p1.rectify.counts.add, 1);
   assert.equal(p1.rectify.counts.split, 0);
   // B: its own inode, one name
@@ -305,7 +305,7 @@ test('J2 first live pass, A loaded: B gets its own copy (the ledger\'s detachedA
   assert.equal(inoOf(extra), aIno);
   // no backup, the ledger fields, and the link ledger now holds A's id
   assert.deepEqual(w.backups(), []);
-  assert.deepEqual(w.ledger(), { version: 1, sessions: { [id(1)]: { spawnId: SPAWN_ID, at: ent.at, orig: IDS, removed: [SPAWN_ID], owner: A, since: ent.at } } });
+  assert.deepEqual(w.ledger(), { version: 1, sessions: { [id(1)]: { spawnId: SPAWN_ID, at: ent.at, orig: IDS, removed: { [B]: [SPAWN_ID] }, owner: A, since: ent.at } } });
   assert.equal(readLedger(w.ctx).links[SPAWN_ID]?.acct, A);
   // a derived copy is never newer than its source (compared to the millisecond)
   assert.ok(flooredMs(w.mtimeNs(w.fB)) <= flooredMs(w.mtimeNs(w.fA)));
@@ -424,7 +424,7 @@ test('J6 the app detaches A\'s copy itself (a detachedAt that is not the ledger\
   assert.equal(nlinkOf(w.path(w.fA)), 2);
   assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, 5);
   assert.equal(w.entry(), undefined);
-  assert.deepEqual(p.rectify.projection, { projected: [], undated: [], format: [] });
+  assert.deepEqual(p.rectify.projection, { projected: [], undated: [], format: [], held: [] });
   assert.deepEqual(w.backups(), [], 'the replaced copy was our own projection: no backup');
 });
 
@@ -482,7 +482,7 @@ test('J8 a spawn that cannot be dated to an account is not projected: the two co
   const aBytes = w.bytes(w.fA);
   const p1 = await w.pass();
   assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
-  assert.deepEqual(p1.rectify.projection, { projected: [], undated: [id(1)], format: [] });
+  assert.deepEqual(p1.rectify.projection, { projected: [], undated: [id(1)], format: [], held: [] });
   assert.equal(w.ino(w.fB), w.ino(w.fA));
   assert.equal(nlinkOf(w.path(w.fA)), 2);
   assert.ok(w.bytes(w.fB).equals(aBytes) && w.bytes(w.fA).equals(aBytes));
@@ -504,7 +504,7 @@ test('J9 rcRestore.spawnFix off: no projection and no ledger, in the live pass, 
   const aBytes = w.bytes(w.fA); const ino = w.ino(w.fA);
   // the contrast: the same store under the default (auto) plans a projection
   const auto = dryRectify(w.ctx, { projects: w.projects, rcLog: null });
-  assert.deepEqual(auto.projection, { projected: [id(1)], undated: [], format: [] });
+  assert.deepEqual(auto.projection, { projected: [id(1)], undated: [], format: [], held: [] });
   const off = dryRectify(w.ctx, { projects: w.projects, rcLog: null, spawnFix: 'off' });
   assert.equal(off.projection, undefined);
   assert.equal(off.dry.some((d) => d.projected), false, JSON.stringify(off.dry));

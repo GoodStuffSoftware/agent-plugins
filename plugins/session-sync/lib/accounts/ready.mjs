@@ -473,7 +473,7 @@ export function formatReady(r) {
   for (const l of r.localEntries?.lines ?? []) out.push(l);
   if (r.web) out.push(webLine(r.web));
   out.push(...formatCheckpoint(r.checkpoint));
-  if (r.rcSpawn?.own > 0) out.push(`remote control sessions: ${r.rcSpawn.own} under ${r.loaded ?? 'the loaded account'}, ${r.rcSpawn.safe} ready for ${r.target}, ${r.rcSpawn.pending.length} not yet${r.rcSpawn.unknown.length ? `, ${r.rcSpawn.unknown.length} undated` : ''}`);
+  if (r.rcSpawn && r.rcSpawn.own + r.rcSpawn.unknown.length > 0) out.push(`remote control sessions: ${r.rcSpawn.own} under ${r.loaded ?? 'the loaded account'}, ${r.rcSpawn.safe} ready for ${r.target}, ${r.rcSpawn.pending.length} not yet${r.rcSpawn.unknown.length ? `, ${r.rcSpawn.unknown.length} undated or unreadable` : ''}`);
   out.push(`${r.elapsedMs} ms`);
   return out;
 }

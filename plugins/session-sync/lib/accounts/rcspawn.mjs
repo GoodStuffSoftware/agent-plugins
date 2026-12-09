@@ -68,8 +68,11 @@ function byCreation(rec, history, cur) {
   return 'undated';   // older than the history (its first entry is only the oldest log line left) or after an unrecorded switch: never guessed
 }
 
-/** What is wrong with one parsed record: { spawnId, spawnForeign, foreignIds, undated }. */
-function decide(rec, fc, tp, cur) {
+/**
+ * What is wrong with one parsed record: { spawnId, spawnForeign, foreignIds, undated }. `spawnOnly` (the 0.9.0 projection): ownership comes
+ * from the spawn alone; a bridge id nobody can date is kept (never listed in foreignIds) and does not make the decision undated.
+ */
+function decide(rec, fc, tp, cur, spawnOnly = false) {
   const out = { spawnId: null, spawnForeign: false, foreignIds: [], undated: false };
   if (rec.remoteControlSpawn && typeof rec.remoteControlSpawn === 'object' && rec.remoteControlSpawn.detachedAt !== undefined) return out;   // already detached (by the app or by this module): never touched again
   const spawn = liveSpawn(rec) ? rec.remoteControlSpawn : null;
@@ -84,18 +87,19 @@ function decide(rec, fc, tp, cur) {
     let k = fc.classify(id, tp);
     if (k === 'undated' && id === out.spawnId && out.spawnForeign) k = 'foreign';   // the spawn's own id: the same verdict as the spawn
     if (k === 'foreign') out.foreignIds.push(id);
-    else if (k === 'undated') out.undated = true;
+    else if (k === 'undated' && !spawnOnly) out.undated = true;
   }
   return out;
 }
 
 /**
- * The one ownership rule, shared by the 0.5.9 repair (spawnPlan) and the 0.9.0 projection (rcproject.mjs): null (no live spawn), or
+ * The ownership rule of the 0.9.0 projection (rcproject.mjs) and the switch forecast (ready.mjs), the spawn's id alone (the 0.5.9 repair,
+ * spawnPlan, keeps judging the bridge ids too): null (no live spawn), or
  * { kind: 'foreign', spawnId, removeIds } | { kind: 'own' } | { kind: 'undated' } for the account folder `cur`.
  */
 export function spawnDecision(rec, fc, tp, cur) {
   if (!liveSpawn(rec)) return null;
-  const d = decide(rec, fc, tp, cur);
+  const d = decide(rec, fc, tp, cur, true);
   if (d.spawnForeign) return { kind: 'foreign', spawnId: d.spawnId, removeIds: d.foreignIds };
   return d.undated ? { kind: 'undated' } : { kind: 'own' };
 }
