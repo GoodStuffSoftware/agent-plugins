@@ -14,14 +14,14 @@
  * Everything outside the pure decisions is passed in (`deps`), so the tests run it against a fixture home with no process started.
  */
 
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, loadState, loadOwnLinks } from './state.mjs';
-import { listFolders, groupOf, accountsOf } from './folders.mjs';
+import { listFolders, groupOf, accountsOf, RECORD } from './folders.mjs';
 import { appState } from './appstate.mjs';
 import { desktopCopies } from './desktop.mjs';
 import { compareVersions, PLUGIN_VERSION } from './version.mjs';
@@ -38,6 +38,9 @@ import { localEntriesStatus } from './localentries.mjs';
 import { webForAccount, webLine } from './webadd.mjs';
 import { emailOf, readShareState, QUEUE_DIR } from '../artifacts.mjs';
 import { checkpointFacts, formatCheckpoint } from './checkpoint.mjs';
+import { spawnDecision, liveSpawn, roundTrips } from './rcspawn.mjs';
+import { makeForeign } from './rclinks.mjs';
+import { findTranscript, defaultProjects } from './rcrestore.mjs';
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const SELF_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -322,11 +325,73 @@ export async function runReady(ctx, o = {}) {
   let checkpoint = null;
   try { checkpoint = deps.checkpoint(ctx, loaded, { home, now, send: !!o.checkpoint, self: o.selfSessions ?? [], midTurnIds: midTurn.map((m) => m.id) }); } catch (e) { checkpoint = { windowMin: 60, checked: false, reason: String(e?.message ?? e).slice(0, 160), sessions: [], send: null }; }
 
+  // 10 (0.9.0): which Remote Control sessions under the loaded account the target would load still live (read only; WARN, never a NO-GO)
+  let rcSpawn = null;
+  if (o.to) {
+    try {
+      rcSpawn = rcSpawnForecast(ctx, { folders, loaded, target, projects: o.projects });
+      const n = rcSpawn.pending.length + rcSpawn.unknown.length;
+      if (n > 0) {
+        const total = rcSpawn.own + rcSpawn.unknown.length;
+        const when = after.alive ? 'The waiter writes the detached copy within seconds while it runs.' : 'The waiter is not running, so the copy is written at the next live pass or at quit.';
+        warn('rc-spawn-pending', `${total} session${total === 1 ? '' : 's'} on Remote Control under ${id8(loaded)}: ${rcSpawn.safe} ready for ${id8(target)}, ${n} not yet. Resuming ${n === 1 ? 'that one' : 'those'} under ${id8(target)} stops ${n === 1 ? 'it' : 'them'} ("policy") until the next quit. ${when}`);
+      }
+    } catch (e) { rcSpawn = null; warn('rc-spawn-unknown', `Remote Control sessions not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
+  }
+
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint, rcSpawn,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
   };
+}
+
+/**
+ * Step 10: the Remote Control sessions (a live `remoteControlSpawn`) in the LOADED account's folders, same record filters as spawnPlan, judged
+ * against the loaded account. { own, safe, pending:[{id,name,title}], unknown:[{id,name,title,reason}] }: `own` counts the sessions the loaded
+ * account owns; safe + pending.length === own; `unknown` (undated, or a record that does not round trip) is counted apart. Always an object when
+ * --to is given, zeros when there is none. An owned session is safe when the target has no copy or its copy's spawn is not live (a projection), else pending.
+ */
+export function rcSpawnForecast(ctx, { folders, loaded, target, projects }) {
+  const out = { own: 0, safe: 0, pending: [], unknown: [] };
+  const lc = (s) => String(s ?? '').toLowerCase();
+  const cur = lc(loaded);
+  const tgt = lc(target);
+  if (!cur || !tgt) return out;
+  const cands = new Map();
+  for (const f of folders) {
+    if (lc(f.acct) !== cur) continue;
+    let names; try { names = readdirSync(f.path); } catch { continue; }
+    for (const name of names) {
+      if (!RECORD.test(name) || cands.has(name)) continue;
+      let text; try { text = readFileSync(join(f.path, name), 'utf8'); } catch { continue; }
+      if (!text.includes('"remoteControlSpawn"')) continue;
+      let rec; try { rec = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { continue; }
+      if (!rec || typeof rec !== 'object' || rec.isArchived === true || rec.movedToCloud) continue;
+      if (rec.backend && rec.backend.kind && rec.backend.kind !== 'local') continue;
+      if (!liveSpawn(rec)) continue;
+      cands.set(name, { name, rec, text });
+    }
+  }
+  if (!cands.size) return out;
+  const fc = makeForeign(ctx, cur, { projects });
+  const proj = projects ?? defaultProjects();
+  const item = (c) => ({ id: c.rec.sessionId ?? c.name.replace(/\.json$/, ''), name: c.name, title: c.rec.title ?? '' });
+  const targetFolders = folders.filter((f) => lc(f.acct) === tgt);
+  for (const c of cands.values()) {
+    const d = spawnDecision(c.rec, fc, findTranscript(proj, c.rec), cur);
+    if (!d || d.kind === 'foreign') continue;   // another account's: not this one's to forecast
+    if (d.kind === 'undated' || !roundTrips(c.text)) { out.unknown.push({ ...item(c), reason: d.kind === 'undated' ? 'undated' : 'format' }); continue; }
+    out.own++;
+    let live = false;
+    for (const f of targetFolders) {
+      let tt; try { tt = readFileSync(join(f.path, c.name), 'utf8'); } catch { continue; }
+      let tr; try { tr = JSON.parse(tt.replace(/^\uFEFF/, '')); } catch { live = true; continue; }   // unreadable copy: assume it would load live
+      if (liveSpawn(tr)) live = true;
+    }
+    if (live) out.pending.push(item(c)); else out.safe++;
+  }
+  return out;
 }
 
 /** A connector as ready prints it: name and URL; a URL that was redacted for display (it held a secret) is never printed, only `urlHidden` says so. */
@@ -408,6 +473,7 @@ export function formatReady(r) {
   for (const l of r.localEntries?.lines ?? []) out.push(l);
   if (r.web) out.push(webLine(r.web));
   out.push(...formatCheckpoint(r.checkpoint));
+  if (r.rcSpawn?.own > 0) out.push(`remote control sessions: ${r.rcSpawn.own} under ${r.loaded ?? 'the loaded account'}, ${r.rcSpawn.safe} ready for ${r.target}, ${r.rcSpawn.pending.length} not yet${r.rcSpawn.unknown.length ? `, ${r.rcSpawn.unknown.length} undated` : ''}`);
   out.push(`${r.elapsedMs} ms`);
   return out;
 }
