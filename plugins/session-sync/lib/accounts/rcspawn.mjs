@@ -89,6 +89,17 @@ function decide(rec, fc, tp, cur) {
   return out;
 }
 
+/**
+ * The one ownership rule, shared by the 0.5.9 repair (spawnPlan) and the 0.9.0 projection (rcproject.mjs): null (no live spawn), or
+ * { kind: 'foreign', spawnId, removeIds } | { kind: 'own' } | { kind: 'undated' } for the account folder `cur`.
+ */
+export function spawnDecision(rec, fc, tp, cur) {
+  if (!liveSpawn(rec)) return null;
+  const d = decide(rec, fc, tp, cur);
+  if (d.spawnForeign) return { kind: 'foreign', spawnId: d.spawnId, removeIds: d.foreignIds };
+  return d.undated ? { kind: 'undated' } : { kind: 'own' };
+}
+
 const statKey = (p) => { try { const s = statSync(p, { bigint: true }); return { key: `${s.dev}:${s.ino}`, nlink: Number(s.nlink) }; } catch { return null; } };
 
 /** Every path under the store that is this record file's inode (any account folder): the links the edit must show on. */
@@ -169,7 +180,7 @@ export function overwriteInPlace(file, buf) {
 const parseText = (text) => JSON.parse(text.replace(/^\uFEFF/, ''));
 
 /** True when parsing and writing the record back (in its own format) gives the same text: the only kind of record the edit touches. */
-function roundTrips(text) { try { return serializeJson(parseText(text), detectFormat(text)) === text; } catch { return false; } }
+export function roundTrips(text) { try { return serializeJson(parseText(text), detectFormat(text)) === text; } catch { return false; } }
 
 /**
  * One inode: back it up, edit it in place, check it. Never throws.
