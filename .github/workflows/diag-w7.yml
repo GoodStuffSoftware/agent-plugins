@@ -1,0 +1,55 @@
+name: diag-w7
+
+on:
+  push:
+    branches: [diag/rcproj-w7]
+
+jobs:
+  w7:
+    name: w7 ${{ matrix.label }} run ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: head, sha: 67992257519e3432c0432cd53bdc0c77ac2f0fab, run: 1 }
+          - { label: head, sha: 67992257519e3432c0432cd53bdc0c77ac2f0fab, run: 2 }
+          - { label: prev, sha: eb403a8a21a90767555309fcbdc97d38d3f48da2, run: 1 }
+          - { label: prev, sha: eb403a8a21a90767555309fcbdc97d38d3f48da2, run: 2 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: tree under test
+        run: |
+          git checkout ${{ matrix.sha }} -- plugins/session-sync
+          node diag/patch.mjs
+          df -T "$RUNNER_TEMP" /tmp | cat
+      - name: full suite with the W7 trace
+        working-directory: plugins/session-sync
+        env:
+          DIAG_OUT: ${{ runner.temp }}/w7.trace
+          DIAG_LABEL: ${{ matrix.label }}${{ matrix.run }}
+        run: |
+          : > "$DIAG_OUT"
+          npm test > "$RUNNER_TEMP/npm.log" 2>&1 || true
+          grep -E "^# (pass|fail)|^not ok" "$RUNNER_TEMP/npm.log" | head -20
+          echo "---- W7 trace (full suite)"
+          cat "$DIAG_OUT"
+      - name: W7 alone, 10 runs
+        working-directory: plugins/session-sync
+        env:
+          DIAG_OUT: ${{ runner.temp }}/w7alone.trace
+          DIAG_LABEL: ${{ matrix.label }}${{ matrix.run }}alone
+        run: |
+          : > "$DIAG_OUT"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            node --import ./test/sandbox-env.mjs --test --test-name-pattern "W7 a parked" test/accounts-switch.test.mjs 2>&1 | grep -E "^# (pass|fail)" | tr '\n' ' '; echo
+          done
+          echo "---- W7 trace (alone), status lines"
+          grep -c "status-has-line=true" "$DIAG_OUT" || true
+          grep -c "status-has-line=false" "$DIAG_OUT" || true
+          grep -m14 "" "$DIAG_OUT"

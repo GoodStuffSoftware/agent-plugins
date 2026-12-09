@@ -1,0 +1,40 @@
+test('W7 a parked session keeps saving to the old account: its copy is held, never re-linked or deleted, and status lists it', async () => {
+  const w = await world();
+  const rid = id(2);
+  const snap = (label) => {
+    let a = 'gone'; let b = 'gone';
+    try { const s = lstatSync(join(w.fA.path, recordName(2)), { bigint: true }); a = `${s.dev}:${s.ino} nl=${s.nlink} m=${s.mtimeNs / 1000000n}`; } catch { /* none */ }
+    try { const s = lstatSync(join(w.fB.path, recordName(2)), { bigint: true }); b = `${s.dev}:${s.ino} nl=${s.nlink}`; } catch { /* none */ }
+    const st = w.state();
+    const own = loadOwnLinks(w.ctx);
+    const since = heldSinceOf(st, A, w.sim.startedAtMs ?? 0);
+    const line = `[W7 ${process.env.DIAG_LABEL ?? ''}] ${label} | A=${a} | B=${b} | records.ino=${st.records?.[rid]?.ino} win=${JSON.stringify(st.records?.[rid]?.win)} | held=${JSON.stringify(st.held?.[rid] ?? null)} | own=${JSON.stringify((own.links?.[rid] ?? []).map((x) => `${x.f.slice(-4)}:${x.ino}`))} | since=${since} now=${w.clock.t} unl=${st.signed?.unloadedAt?.[A]}\n`;
+    appendFileSync(process.env.DIAG_OUT, line);
+  };
+  w.sim.start(A, w.fA, w.r.userData);
+  await w.pass();
+  snap('after first pass');
+  w.sim.signIn(B, w.fB, { userData: w.r.userData, multi: true, running: [id(2)] });
+  await w.pass();                                         // the switch is seen: A cools
+  snap('after switch pass');
+  w.sim.tickParked({ title: 'parked session in the old account' });
+  snap('after parked write 0');
+  w.clock.tick(SW);
+  const lp = await w.pass();                              // A is now free, but the parked session writes it
+  snap('after pass (A free)');
+  assert.equal(lp.ok, true);
+  const held = lstatSync(join(w.fA.path, recordName(2)));
+  assert.equal(held.nlink, 1, 'the parked copy is not re-linked');
+  assert.equal(w.title(w.fA, 2), 'parked session in the old account');
+  for (let i = 0; i < 3; i++) {
+    w.sim.tickParked({ title: `parked ${i}` }); snap(`after parked write ${i + 1}`);
+    w.clock.tick(3000); await w.pass(); snap(`after pass ${i + 1}`);
+  }
+  assert.equal(w.title(w.fA, 2), 'parked 2');
+  assert.equal(existsSync(join(w.fA.path, recordName(2))), true);
+  assert.equal(w.title(w.fB, 2), 'A 2', 'B (loaded) keeps what it loaded');
+  const status = formatStatus(collectStatus(w.ctx, { probe: false }));
+  appendFileSync(process.env.DIAG_OUT, `[W7 ${process.env.DIAG_LABEL ?? ''}] status-has-line=${/is still running in/.test(status.join('\n'))}\n`);
+  assert.match(status.join('\n'), /Conversation cccccccc is still running in aaaaaaaa; an idle copy shows in bbbbbbbb/);
+});
+
