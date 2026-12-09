@@ -11,7 +11,7 @@ import './sandbox-env.mjs';   // must stay the first import: a run without --imp
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, relative } from 'node:path';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSync, statSync, lstatSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSync, statSync, lstatSync, utimesSync } from 'node:fs';
 import { makeRoot, makeClock, addFolder, putRecord, recordJson, recordName, uuid, inoOf, nlinkOf, readRecord, setMtime } from './fixtures/store.mjs';
 import { createSim } from './fixtures/appsim.mjs';
 import { fullPass, livePass, dryRectify } from '../lib/accounts/pass.mjs';
@@ -712,4 +712,64 @@ test('J16 a record with no live spawn is not read in full on a second pass: the 
   transcript(w, 2);
   assert.equal((await w.pass()).ok, true);
   assert.ok(projectStats.reads > before, 'a live spawn is read in full');
+});
+
+test('J17 three accounts: the ledger keeps what each projection left out, and unproject restores only that account\'s ids (N1)', async () => {
+  const w = await world({ third: true });
+  await projected(w);
+  const e = w.entry();
+  assert.deepEqual(Object.keys(e.removed).sort(), [B, C].sort(), 'one list per projected account');
+  assert.deepEqual(e.removed[B], [SPAWN_ID]);
+  assert.equal(e.owner, A);
+  // B's own id `cse_b_old` was never taken out of B's projection: a save of B's that drops it must not get it back
+  const bSave = { ...w.rec(w.fB), bridgeSessionIds: ['session_keep'] };
+  assert.deepEqual(unproject(bSave, e, B).bridgeSessionIds, [SPAWN_ID, 'session_keep']);
+  // the first ledger shape (one array, for every account) is still read
+  assert.deepEqual(unproject(bSave, { ...e, removed: [SPAWN_ID, 'cse_b_old'] }, B).bridgeSessionIds, ['cse_b_old', SPAWN_ID, 'session_keep']);
+  assert.deepEqual(unproject(bSave, { ...e, removed: [SPAWN_ID] }, B).bridgeSessionIds, [SPAWN_ID, 'session_keep']);
+});
+
+test('J18 a live spawn without a string id is never projected (a projection that cannot be recognized is never written): plain linking, reported (N2)', async () => {
+  const w = await world();
+  putRecord(w.fA.path, 1, liveRec(w, { remoteControlSpawn: { startedAt: w.T_A + DAY } }), w.clock.tick());
+  transcript(w, 1);
+  w.sim.start(A, w.fA, w.r.userData);
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.deepEqual(p.rectify.projection.undated, [id(1)]);
+  assert.deepEqual(p.rectify.projection.projected, []);
+  assert.equal(existsSync(projFile(w.ctx)), false, 'no ledger');
+  assert.equal(w.ino(w.fB), w.ino(w.fA), 'left to plain linking');
+});
+
+test('J19 a copy the pass cannot date before its source is never written: the old copy stays and the group is owed, on the add and the replace path (N5)', async () => {
+  const w = await world();
+  putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
+  transcript(w, 1);
+  w.sim.start(A, w.fA, w.r.userData);
+  const newer = (what, tmp) => { if (what === 'stamp') { const t = 4_000_000_000; utimesSync(tmp, t, t); } };   // the file system keeps it newer than its source
+  const stray = () => readdirSync(w.fB.path).filter((n) => n.startsWith('.session-sync-link-'));
+  // add path: B has no copy yet
+  const p1 = await w.pass({ testHook: newer });
+  assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
+  assert.ok(p1.rectify.owed.some((o) => o.id === id(1) && o.why === 'projection-stamp'), JSON.stringify(p1.rectify.owed));
+  assert.equal(existsSync(w.path(w.fB)), false, 'no copy that is newer than its source');
+  assert.deepEqual(stray(), [], 'and no tmp file left behind');
+  assert.equal(w.state().fullPassOwed, true);
+  // the next pass (the hook off) projects it
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);
+  assert.equal(liveSpawn(w.rec(w.fB)), false);
+  // replace path: A saves again, B's copy is to follow
+  const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB);
+  w.sim.save(w.fA, id(1), { title: 'v2' });
+  w.clock.tick();
+  const p2 = await w.pass({ testHook: newer });
+  assert.equal(p2.ok, true, JSON.stringify(p2).slice(0, 300));
+  assert.ok(p2.rectify.owed.some((o) => o.id === id(1) && o.why === 'projection-stamp' && o.folder === w.fB.key), JSON.stringify(p2.rectify.owed));
+  assert.ok(w.bytes(w.fB).equals(bBytes) && w.ino(w.fB) === bIno, 'B\'s old copy stays');
+  assert.deepEqual(stray(), []);
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);
+  assert.equal(w.rec(w.fB).title, 'v2', 'followed once it can be dated');
 });
