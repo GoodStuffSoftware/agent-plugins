@@ -29,7 +29,7 @@ import {
 import { homedir } from 'node:os';
 import { join, basename } from 'node:path';
 import { RC_DEFAULTS, rcSettings } from '../config.mjs';
-import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
 import { makeForeign } from './rclinks.mjs';
@@ -367,7 +367,8 @@ export function applyPlan(ctx, plan, o = {}) {
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
   }
 
-  const written = [];   // refreshed once after the loop (still under the caller's lock), not once per write
+  const written = [];   // identities taken right after each write, saved once after the loop (still under the caller's lock), not once per write
+  try {
   for (const t of due) {
     if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${t.id}: no marker, the app started`); break; }
     try {
@@ -377,12 +378,14 @@ export function applyPlan(ctx, plan, o = {}) {
         writeRecordInPlace(file, (rec) => {
           rec.remoteControlLiveAtUpdateQuit = { at: now, accountId: plan.acct };
           rec.remoteControlAutoEligible = true;
-        }, (f) => { written.push(f); });
+        }, (f) => { const id = takeIdentity(f); if (id) written.push(id); });
       }
       if (first) res.marked++; else res.refreshed++;
     } catch (e) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${t.id}: marker FAILED ${e?.message ?? e}`); }
   }
-  if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
+  } finally {   // a throw part way still brings the files already written up to date
+    if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
+  }
   pruneBackups(ctx, now);
   return res;
 }

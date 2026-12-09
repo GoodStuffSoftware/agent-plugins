@@ -34,7 +34,7 @@
 import { readFileSync, readdirSync, statSync, openSync, closeSync, writeSync, ftruncateSync, fsyncSync, copyFileSync, mkdirSync, existsSync, constants as FS } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig, rcSettings } from '../config.mjs';
-import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { readSignedIn, lockfilePresent } from './appstate.mjs';
 import { makeForeign, acctAt } from './rclinks.mjs';
@@ -271,9 +271,10 @@ export function applySpawnFix(ctx, plan, o = {}) {
   const backupDir = accPath(ctx, 'rc-restore', 'backup', stamp(now));
   const used = new Set();
   // the edit is in place (same inode, new mtime and size): the identity recorded for that inode follows it (`o.state`: a pass's own state, which it saves itself)
-  const written = [];   // refreshed once after the loop (still under the caller's lock), not once per write
-  const afterWrite = (file) => { written.push(file); };
+  const written = [];   // identities taken right after each write, saved once after the loop (still under the caller's lock), not once per write
+  const afterWrite = (file) => { const t = takeIdentity(file); if (t) written.push(t); };
   let appStarted = false;
+  try {
   for (const s of plan.flagged) {
     if (appStarted || !stopped()) { appStarted = true; res.status = 'partial'; res.pending.push({ id: s.id, title: s.title }); continue; }
     let bad = null; let edited = 0;
@@ -287,7 +288,9 @@ export function applySpawnFix(ctx, plan, o = {}) {
     else if (bad) { res.status = 'partial'; res.failed.push({ id: s.id, title: s.title, detail: bad }); }
     else if (edited) { res.fixed.push({ id: s.id, title: s.title }); if (res.backupDir === null) res.backupDir = backupDir; }   // none edited: it was already clean when read again
   }
-  if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
+  } finally {   // a throw part way still brings the files already written up to date
+    if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
+  }
   if (res.fixed.length) pruneBackups(ctx, now);
   return res;
 }
