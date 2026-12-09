@@ -428,3 +428,71 @@ test('J6 the app detaches A\'s copy itself (a detachedAt that is not the ledger\
   assert.deepEqual(w.backups(), [], 'the replaced copy was our own projection: no backup');
 });
 
+/* ------------------------------------------------------------------ J7-J12 the edges */
+
+test('J7 legacy hard link that B has loaded: the live pass leaves it alone, the full pass (app stopped) splits it, A keeps its live copy', async () => {
+  const w = await world();
+  // B signed in again a day ago: the history is B, A, B and the spawn (started in A's window) is A's
+  writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([
+    { at: iso(w.clock.t - 40 * DAY), acct: B }, { at: iso(w.T_A), acct: A }, { at: iso(w.clock.t - DAY), acct: B },
+  ]));
+  putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
+  transcript(w, 1);
+  linkSync(w.path(w.fA), w.path(w.fB));   // 0.8.x and older: one inode under both names
+  const aBytes = w.bytes(w.fA); const ino = w.ino(w.fA);
+  assert.equal(nlinkOf(w.path(w.fA)), 2);
+  w.sim.start(B, w.fB, w.r.userData);   // B's app loads the shared copy
+  assert.equal(liveSpawn(w.sim.memory.get(id(1))), true, 'the legacy copy B loads is still a live spawn');
+  w.clock.tick();
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(p.rectify.counts.split, 0);
+  assert.equal(w.ino(w.fB), ino, 'B\'s loaded copy is never replaced under the running app');
+  assert.equal(nlinkOf(w.path(w.fB)), 2);
+  assert.ok(w.bytes(w.fA).equals(aBytes) && w.bytes(w.fB).equals(aBytes));
+  assert.ok(p.rectify.owed.some((o) => o.id === id(1) && o.why === 'split-loser-loaded' && o.folder === w.fB.key), JSON.stringify(p.rectify.owed));
+  assert.equal(w.state().fullPassOwed, true, 'the split is owed to the next full pass');
+  const at = w.entry()?.at;   // the decision is ledgered, so the copy the full pass writes carries the same detachedAt
+  assert.equal(typeof at, 'number');
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, undefined, 'no copy carries it yet');
+  // the app stops: the full pass gives B its own copy; A's live copy keeps its bytes, inode and spawn
+  w.sim.stopApp();
+  w.clock.tick();
+  const f = await w.full();
+  assert.equal(f.ok, true, JSON.stringify(f).slice(0, 300));
+  assert.notEqual(w.ino(w.fB), w.ino(w.fA));
+  assert.equal(nlinkOf(w.path(w.fA)), 1);
+  assert.equal(nlinkOf(w.path(w.fB)), 1);
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, at);
+  assert.equal(w.entry().at, at);
+  assert.equal(liveSpawn(w.rec(w.fB)), false);
+  assert.deepEqual(w.rec(w.fB).bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  assert.ok(w.bytes(w.fA).equals(aBytes), 'A\'s copy is byte for byte what it was');
+  assert.equal(w.ino(w.fA), ino);
+  assert.equal(liveSpawn(w.rec(w.fA)), true, 'A keeps its live spawn');
+  assert.equal(f.spawn.found, 0, 'the older detach-in-place repair has nothing left to do');
+  assert.equal(w.state().fullPassOwed, false);
+});
+
+test('J8 a spawn that cannot be dated to an account is not projected: the two copies stay one inode and no ledger is written', async () => {
+  const w = await world();
+  const old = iso(w.clock.t - 60 * DAY);   // before the history starts: no account owned that time
+  putRecord(w.fA.path, 1, { createdAt: old, remoteControlSpawn: { ccrSessionId: 'cse_x', startedAt: w.clock.t - 60 * DAY }, bridgeSessionIds: ['cse_x'] }, w.clock.tick());
+  w.sim.start(A, w.fA, w.r.userData);
+  const aBytes = w.bytes(w.fA);
+  const p1 = await w.pass();
+  assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
+  assert.deepEqual(p1.rectify.projection, { projected: [], undated: [id(1)], format: [] });
+  assert.equal(w.ino(w.fB), w.ino(w.fA));
+  assert.equal(nlinkOf(w.path(w.fA)), 2);
+  assert.ok(w.bytes(w.fB).equals(aBytes) && w.bytes(w.fA).equals(aBytes));
+  assert.equal(existsSync(projFile(w.ctx)), false, 'no ledger file');
+  assert.deepEqual(w.backups(), []);
+  w.clock.tick();
+  const p2 = await w.pass();
+  assert.equal(p2.ok, true);
+  assert.deepEqual(p2.rectify.projection.undated, [id(1)], 'still reported, still left alone');
+  assert.equal(w.ino(w.fB), w.ino(w.fA));
+  assert.equal(existsSync(projFile(w.ctx)), false);
+});
+
