@@ -7,7 +7,7 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, statSync, readFileSync, existsSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, makeClock, addFolder, putRecord, recordId, recordName, uuid, inoOf, readRecord } from './fixtures/store.mjs';
 import { cleanupWorlds } from './fixtures/cliworld.mjs';
@@ -19,6 +19,8 @@ import {
 import { answerPairs, pairKey } from '../lib/accounts/folders.mjs';
 import { fullPass, livePass } from '../lib/accounts/pass.mjs';
 import { spawnFixCore } from '../lib/accounts/rcspawn.mjs';
+import { defaultProjects } from '../lib/accounts/rcrestore.mjs';
+import { heldConversations } from '../lib/accounts/report.mjs';
 import { rcQuitStep } from '../lib/accounts/rcrestore.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 
@@ -101,8 +103,8 @@ test('I5 own-links entries with identity: a reused inode with other identity is 
   assert.equal(nameIsHeld(st, entry(), 0, [ownEntry({ m: '1' }), ownEntry({ s: 1 })]), true, 'none matches');
   // an entry an older version wrote has no mtime or size: the inode alone decides, as it did
   assert.equal(nameIsHeld(st, entry({ mtimeNs: NS + 1n, size: 1 }), 0, [{ ino: INO, f: FOLDER, w: null, at: 1 }]), false);
-  // a plain set of inode keys (the test seam, older callers) is inode only, as it was
-  assert.equal(nameIsHeld(st, entry({ mtimeNs: NS + 1n }), 0, new Set([INO])), false);
+  // a bare inode key (no identity at all) is not ours: no caller hands one in, and the inode alone never makes a copy ours
+  assert.equal(nameIsHeld(st, entry({ mtimeNs: NS + 1n }), 0, new Set([INO])), true);
 });
 
 test('I6 own-links.json keeps the identity of each link through a save and a load; ownLinks narrows it to one folder', () => {
@@ -302,4 +304,93 @@ test('I10 a pass: the same inode with the identity a pass recorded for it is our
   const lp = await w.pass();
   assert.equal(lp.ok, true);
   assert.equal(w.state().held[id(2)]?.[w.fA.key], undefined, 'a copy matching its record is ours');
+});
+
+test('I11 a full pass: the spawn fix edit lands in the pass own state, so the state it saves keeps the new identity', async () => {
+  const w = world();
+  const st0 = emptyState(w.store); answerPairs(st0, [pairKey(ME, OLD)], 'yes', 'cli', NOW); saveState(w.ctx, st0);
+  const p = putRecord(w.fMe.path, 1, { createdAt: iso(SWITCH - 6 * DAY), bridgeSessionIds: ['cse_old', 'cse_new', 'session_keep'] });
+  transcript({ projects: defaultProjects() }, 1);   // the full pass reads the default projects dir (the sandboxed home here)
+  const before = identityOf(bigStat(p));
+  const sim = createSim({ clock: makeClock(NOW), appFile: join(w.root, 'app.json') });
+  sim.setApp({ running: false, signedIn: ME, startedAtMs: 0 });
+  let r;
+  try { r = await fullPass(w.ctx, { reasons: ['link'] }); } finally { sim.cleanup(); }
+  assert.equal(r.ok, true, JSON.stringify(r).slice(0, 400));
+  assert.equal(r.spawn?.fixed?.length, 1, JSON.stringify(r.spawn));
+  assert.deepEqual(readRecord(p).bridgeSessionIds, ['cse_new', 'session_keep']);
+  const after = identityOf(bigStat(p));
+  assert.notDeepEqual(after, before, 'the edit changed the mtime and the size');
+  const rec = loadState(w.ctx).records[ID];
+  assert.equal(rec.ino, keyOfFile(p), 'the record names the edited inode');
+  assert.deepEqual(rec.inoIdent, after, 'and the identity saved with it is the one the file has now, not the one before the edit');
+});
+
+const backupsOf = (w) => {
+  const f = join(w.r.acc, 'rectify-backups', 'index.jsonl');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+/**
+ * The app on A saves session 1 (a new inode); B still holds the inode the last pass linked. With `tamper`, B's copy keeps that inode number but is
+ * written in place afterwards (another mtime and size: a reused number would look like this). `keep` leaves only one way for B's copy to read as an
+ * ancestor of A's save ('win': the last winner's inode, 'link': our own-links entry), so each identity check is the only thing deciding.
+ */
+async function ancestorWorld(keep, tamper) {
+  const w = await pairWorld();
+  w.sim.start(A, w.fA, w.r.userData);
+  await w.pass();
+  w.sim.save(w.fA, id(1), { title: 'A1 saved by the app' });
+  w.clock.tick(2500);
+  const bFile = join(w.fB.path, recordName(1));
+  const inoB = w.ino(w.fB, 1);
+  const st = w.state();
+  if (keep !== 'snap') delete st.loadedSnapshot[w.fA.key];                              // the snapshot would also name it: not what is under test
+  else assert.equal(st.loadedSnapshot[w.fA.key][id(1).toLowerCase()], inoB, 'the snapshot names the inode B holds');
+  if (keep !== 'link') saveOwnLinks(w.ctx, { links: {} });
+  if (keep !== 'win') delete st.records[id(1)].win;
+  if (keep === 'win') assert.equal(st.records[id(1)].win.ino, inoB, 'the last winner inode is the one B holds');
+  saveState(w.ctx, st);
+  if (tamper) {
+    const rec = readRecord(bFile);
+    writeFileSync(bFile, JSON.stringify({ ...rec, padding: 'x'.repeat(40) }));   // in place: the same inode, a new size
+    const at = new Date(w.clock.t - 5000);
+    utimesSync(bFile, at, at);
+  }
+  assert.equal(w.ino(w.fB, 1), inoB, 'B keeps the inode number');
+  return w;
+}
+
+for (const keep of ['win', 'link', 'snap']) {
+  const what = { win: 'last winner', link: 'own link', snap: 'loaded snapshot' }[keep];
+  test(`I12 a pass: a loser with the inode of the ${what} but another mtime and size is no ancestor: it is backed up`, async () => {
+    const w = await ancestorWorld(keep, true);
+    const lp = await w.pass();
+    assert.equal(lp.ok, true);
+    assert.equal(readRecord(join(w.fB.path, recordName(1))).title, 'A1 saved by the app', 'the newer save still wins');
+    assert.equal(backupsOf(w).filter((b) => b.name === recordName(1) && b.folder === w.fB.key).length, 1, 'the replaced copy is backed up');
+  });
+  test(`I12 control: the same loser with the identity recorded for the ${what} is an ancestor: no backup`, async () => {
+    const w = await ancestorWorld(keep, false);
+    const lp = await w.pass();
+    assert.equal(lp.ok, true);
+    assert.equal(readRecord(join(w.fB.path, recordName(1))).title, 'A1 saved by the app');
+    assert.equal(backupsOf(w).length, 0, 'an ancestor of the app save needs no backup');
+  });
+}
+
+test('I13 accounts status and ready: our own copy (the inode, mtime and size a pass recorded) is not listed as held; a reused inode number is', () => {
+  const w = world();
+  const p = putRecord(w.fOld.path, 1, { title: 'ours' });
+  seed(w, p, w.fOld);
+  const group = [{ key: w.fMe.key, acct: ME, path: w.fMe.path }, { key: w.fOld.key, acct: OLD, path: w.fOld.path }];
+  const app = { running: true, signedIn: ME, startedAtMs: 0 };
+  const state = unloaded(loadState(w.ctx), OLD);
+  assert.deepEqual(heldConversations(group, state, app, loadOwnLinks(w.ctx)), [], 'our own copy is not mid-turn');
+  assert.deepEqual(heldConversations(group, state, app), [], 'nor by the record alone');
+  // the file system gives a parked session's new file the recorded inode number: another mtime and size, so it is held
+  const at = new Date(Date.now() + 5000);
+  writeFileSync(p, JSON.stringify({ ...readRecord(p), title: 'parked session', padding: 'x'.repeat(50) }));
+  utimesSync(p, at, at);
+  assert.equal(heldConversations(group, state, app, loadOwnLinks(w.ctx)).length, 1, 'a reused inode number is a parked session copy');
 });

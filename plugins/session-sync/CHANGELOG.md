@@ -17,7 +17,7 @@
 ### Fixed
 
 * **session-sync:** a full pass honours `rcRestore.spawnFix: off`.
-* **session-sync:** a copy counts as ours only when its inode, mtime and size all match what a pass recorded; a reused inode number no longer hides a parked session.
+* **session-sync:** a copy (and the copy the app loaded at a switch) counts as ours only when its inode, mtime and size all match what a pass recorded; a reused inode number no longer hides a parked session.
 
 ## 0.8.2 - 2026-12-08
 

@@ -23,7 +23,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
-import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, identityOf } from './state.mjs';
 
 export class AppRunningError extends Error {
   constructor(msg = 'the Claude desktop app is running') { super(msg); this.name = 'AppRunningError'; }
@@ -335,14 +335,14 @@ export function liveFolders(app, folders, state) {
 export const G_SWITCH_MS = 15 * 1000;
 
 /** The record names in a folder as `{id: dev:ino}`: what the app most likely loads when it opens the folder. */
-export function snapshotFolder(path) {
+export function snapshotFolder(path, idents = null) {   // idents (optional, filled): {id: {m, s}}, the mtime and size each inode had, so a reused inode number is told apart
   const out = {};
   let names;
   try { names = readdirSync(path); } catch { return out; }
   for (const n of names) {
     const m = /^(local_[0-9a-f-]{36})\.json$/i.exec(n);
     if (!m) continue;
-    try { const s = statSync(join(path, n), { bigint: true }); out[m[1].toLowerCase()] = `${s.dev}:${s.ino}`; } catch { /* vanished */ }
+    try { const s = statSync(join(path, n), { bigint: true }); out[m[1].toLowerCase()] = `${s.dev}:${s.ino}`; if (idents) idents[m[1].toLowerCase()] = identityOf(s); } catch { /* vanished */ }
   }
   return out;
 }
@@ -424,10 +424,10 @@ export function identityHolds(rec, e) {
  * session's next save. A copy is ours only when its inode AND the mtime and size recorded with it match; a mismatch is not ours and falls to the
  * held test. A record without them (state an older version wrote) keeps the inode-only test.
  * @param {{id:string, folder:string, inoKey:string, nlink:number, mtimeMs:number, mtimeNs?:bigint, size?:number}} e
- * @param {Iterable<string|{ino:string, m?:string, s?:number}>} [own] recent links of ours for this id: inode keys (inode only) or own-links entries (with mtime and size)
+ * @param {Iterable<{ino:string, m?:string, s?:number}>} [own] recent links of ours for this id: own-links entries (with mtime and size)
  */
 export function nameIsHeld(state, e, appStartedAtMs = 0, own = null) {
-  if (own) for (const x of own) { if (typeof x === 'string' ? x === e.inoKey : (x?.ino === e.inoKey && identityHolds(x, e))) return false; }
+  if (own) for (const x of own) { if (x && typeof x === 'object' && x.ino === e.inoKey && identityHolds(x, e)) return false; }   // a bare inode string is inode-only, so it never counts as ours
   const since = heldSinceOf(state, String(e.folder).split('/')[0], appStartedAtMs);
   if (state.held?.[e.id]?.[e.folder] === e.inoKey) return e.mtimeMs > since;
   const rec = state.records?.[e.id];

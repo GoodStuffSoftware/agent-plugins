@@ -229,11 +229,6 @@ export function loadOwnLinks(ctx) {
   return { links };
 }
 
-/** The inode keys of recent links of ours for one id (a Set); with a folder, only the names we linked IN that folder (the winner's own name shares the inode but is not ours). */
-export function ownInos(own, id, folder = null) {
-  return new Set((own?.links?.[id] ?? []).filter((x) => folder === null || x.f === folder).map((x) => x.ino));
-}
-
 /**
  * The recent links of ours for one id with what each was when we made it ({ino, f, w, at, m, s}); with a folder, only the names we linked IN that
  * folder. nameIsHeld takes these and counts a copy as ours only when its inode, mtime and size all match (a reused inode number is not ours).
@@ -258,14 +253,17 @@ export const identityOf = (st) => ({ m: String(st.mtimeNs), s: Number(st.size) }
 export function refreshRecordedIdentity(ctx, file, o = {}) {
   let n = 0;
   try {
-    const st = statSync(file, { bigint: true });
-    const key = `${st.dev}:${st.ino}`;
-    const id = identityOf(st);
+    // `file` may be a list (the quit step writes many files, then refreshes once: one state.json and one own-links.json write, not one per file)
+    const ids = new Map();   // dev:ino -> identity, so a hard link of the same inode counts once
+    for (const f of Array.isArray(file) ? file : [file]) {
+      try { const st = statSync(f, { bigint: true }); ids.set(`${st.dev}:${st.ino}`, identityOf(st)); } catch { /* vanished: nothing to refresh */ }
+    }
+    if (!ids.size) return 0;
     const touch = (state) => {
       let c = 0;
       for (const rec of Object.values(state?.records ?? {})) {
-        if (rec?.ino === key) { rec.inoIdent = { ...id }; c++; }
-        if (rec?.win?.ino === key) { rec.win = { ...rec.win, ...id }; c++; }
+        const a = ids.get(rec?.ino); if (a) { rec.inoIdent = { ...a }; c++; }
+        const b = ids.get(rec?.win?.ino); if (b) { rec.win = { ...rec.win, ...b }; c++; }
       }
       return c;
     };
@@ -273,7 +271,7 @@ export function refreshRecordedIdentity(ctx, file, o = {}) {
     else { const state = loadState(ctx); const c = touch(state); if (c) { saveState(ctx, state); n += c; } }
     const own = loadOwnLinks(ctx);
     let c2 = 0;
-    for (const list of Object.values(own.links)) for (const x of list) if (x.ino === key) { Object.assign(x, id); c2++; }
+    for (const list of Object.values(own.links)) for (const x of list) { const a = ids.get(x.ino); if (a) { Object.assign(x, a); c2++; } }
     if (c2) { saveOwnLinks(ctx, own); n += c2; }
   } catch { /* advisory */ }
   return n;

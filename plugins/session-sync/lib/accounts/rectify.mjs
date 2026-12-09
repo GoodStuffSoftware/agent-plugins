@@ -295,6 +295,9 @@ function run(group, o, rep) {
   // 0.5.16: the inode each link of ours actually got (side file; see state.mjs). Kept apart from state.json.
   const own = loadOwnLinks(ctx);
   const ownOf = (id, folder = null) => ownLinks(own, id, folder);
+  // is this copy the one the app loaded in folder L at the snapshot: its inode AND the mtime and size taken with it (a reused inode number is not it);
+  // a snapshot an older version took has no identity and stays inode-only
+  const isSnap = (L, sid, e) => state.loadedSnapshot?.[L]?.[sid] === e.inoKey && identityHolds(state.loadedSnapshotIdent?.[L]?.[sid], e);
   // `st`: the stat of the name just made. The inode alone is not what we remember: the mtime and size go with it (a reused inode number is not ours).
   // `w`: the folder of the winner the link was made from (a copy of a link from that folder is what a later save there supersedes)
   const recordOwn = (id, st, f, w = null) => {
@@ -328,7 +331,7 @@ function run(group, o, rep) {
       for (const [sid, sino] of Object.entries(state.loadedSnapshot?.[L] ?? {})) {
         if (lb[L]?.[sid]) continue;
         const e = inv.byId.get(sid)?.get(L) ?? [...inv.byId.entries()].find(([k]) => k.toLowerCase() === sid)?.[1]?.get(L);
-        if (e && e.inoKey === sino) { const s = summarize(e); if (s.ok) (lb[L] ||= {})[sid] = { la: s.la, turns: s.turns }; }
+        if (e && isSnap(L, sid, e)) { const s = summarize(e); if (s.ok) (lb[L] ||= {})[sid] = { la: s.la, turns: s.turns }; }
       }
     }
   }
@@ -520,7 +523,7 @@ function run(group, o, rep) {
     const prevWin = state.records?.[plan.id]?.win;
     if (prevWin && prevWin.f === Wf && prevWin.ino === loser.inoKey && identityHolds(prevWin, loser)) return true;
     if ((own.links[plan.id] ?? []).some((x) => x.f === loser.folder && x.ino === loser.inoKey && x.w === Wf && identityHolds(x, loser))) return true;
-    return roles.loaded.has(Wf) && state.loadedSnapshot?.[Wf]?.[plan.id.toLowerCase()] === loser.inoKey;
+    return roles.loaded.has(Wf) && isSnap(Wf, plan.id.toLowerCase(), loser);
   }
 
   /** Does this copy hold work the base lacks (a later record timestamp, or the same one and more completed turns) and differ from the winner's bytes? */
@@ -541,13 +544,13 @@ function run(group, o, rep) {
     for (const L of roles.loaded) {
       const snap = state.loadedSnapshot?.[L]?.[plan.id.toLowerCase()];
       const mine = plan.entries.get(L);
-      if (!snap || !mine || mine.inoKey === snap || mine.inoKey !== plan.W.inoKey) continue;
+      if (!snap || !mine || isSnap(L, plan.id.toLowerCase(), mine) || mine.inoKey !== plan.W.inoKey) continue;
       // 0.5.16: a conflict only when another copy holds work the winner was continued FROM lacks: a later record timestamp, or the same
       // one and more completed turns, than the copy the app loaded (loadedBase, read when the folder was loaded; the winner's own time
       // has moved to now and proves nothing), and its content differs from the winner's. A copy that is an older save, or an ancestor
       // of the loaded one (an ordinary save of an up-to-date conversation), is not one. Without a base the winner's record stands in.
       const base = state.loadedBase?.[L]?.[plan.id.toLowerCase()] ?? plan.summary;
-      const displaced = plan.losers.filter((loser) => loser.folder !== L && loser.inoKey !== snap && !superseded(plan, loser) && holdsNewerWork(loser, plan.W, base));
+      const displaced = plan.losers.filter((loser) => loser.folder !== L && !isSnap(L, plan.id.toLowerCase(), loser) && !superseded(plan, loser) && holdsNewerWork(loser, plan.W, base));
       if (!displaced.length) continue;
       state.conflicts ||= {};
       const prev = state.conflicts[plan.id];

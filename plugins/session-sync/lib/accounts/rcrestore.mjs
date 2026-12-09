@@ -367,6 +367,7 @@ export function applyPlan(ctx, plan, o = {}) {
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
   }
 
+  const written = [];   // refreshed once after the loop (still under the caller's lock), not once per write
   for (const t of due) {
     if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${t.id}: no marker, the app started`); break; }
     try {
@@ -376,11 +377,12 @@ export function applyPlan(ctx, plan, o = {}) {
         writeRecordInPlace(file, (rec) => {
           rec.remoteControlLiveAtUpdateQuit = { at: now, accountId: plan.acct };
           rec.remoteControlAutoEligible = true;
-        }, (f) => refreshRecordedIdentity(ctx, f, { state: o.state }));
+        }, (f) => { written.push(f); });
       }
       if (first) res.marked++; else res.refreshed++;
     } catch (e) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${t.id}: marker FAILED ${e?.message ?? e}`); }
   }
+  if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
   pruneBackups(ctx, now);
   return res;
 }

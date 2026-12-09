@@ -271,7 +271,8 @@ export function applySpawnFix(ctx, plan, o = {}) {
   const backupDir = accPath(ctx, 'rc-restore', 'backup', stamp(now));
   const used = new Set();
   // the edit is in place (same inode, new mtime and size): the identity recorded for that inode follows it (`o.state`: a pass's own state, which it saves itself)
-  const afterWrite = (file) => refreshRecordedIdentity(ctx, file, { state: o.state });
+  const written = [];   // refreshed once after the loop (still under the caller's lock), not once per write
+  const afterWrite = (file) => { written.push(file); };
   let appStarted = false;
   for (const s of plan.flagged) {
     if (appStarted || !stopped()) { appStarted = true; res.status = 'partial'; res.pending.push({ id: s.id, title: s.title }); continue; }
@@ -286,6 +287,7 @@ export function applySpawnFix(ctx, plan, o = {}) {
     else if (bad) { res.status = 'partial'; res.failed.push({ id: s.id, title: s.title, detail: bad }); }
     else if (edited) { res.fixed.push({ id: s.id, title: s.title }); if (res.backupDir === null) res.backupDir = backupDir; }   // none edited: it was already clean when read again
   }
+  if (written.length) refreshRecordedIdentity(ctx, written, { state: o.state });
   if (res.fixed.length) pruneBackups(ctx, now);
   return res;
 }

@@ -748,7 +748,7 @@ test('0.5.16 own links: the inode each link got is recorded in own-links.json (n
   st.records[id(1)].ino = 'x:y';
   const e = { id: id(1), folder: w.fB.key, inoKey: w.ino(w.fB, 1), nlink: 1, mtimeMs: 1e13 };
   assert.equal(nameIsHeld(st, e, 0), true);
-  assert.equal(nameIsHeld(st, e, 0, new Set([e.inoKey])), false);
+  assert.equal(nameIsHeld(st, e, 0, [{ ino: e.inoKey, f: w.fB.key, w: w.fA.key, at: 1 }]), false);
 });
 
 test('0.5.16 a stale continuation is logged once per real conflict, not once per save', async () => {
