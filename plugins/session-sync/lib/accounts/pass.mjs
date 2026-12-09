@@ -153,8 +153,8 @@ function runFull(ctx, o, { state, app, group }, rep) {
  */
 function retakeSnapshot(state, app, group, sw) {
   if (!(app.signedIn && (sw.changed || state.signed.snapRun !== app.startedAtMs))) return;
-  state.loadedSnapshot = {}; state.loadedBase = {};
-  for (const f of group) if (f.acct === app.signedIn) state.loadedSnapshot[f.key] = snapshotFolder(f.path);
+  state.loadedSnapshot = {}; state.loadedSnapshotIdent = {}; state.loadedBase = {};
+  for (const f of group) if (f.acct === app.signedIn) state.loadedSnapshot[f.key] = snapshotFolder(f.path, (state.loadedSnapshotIdent[f.key] = {}));
   state.signed.snapRun = app.startedAtMs;
   state.snapEpoch = (state.snapEpoch ?? 0) + 1;
 }
@@ -298,7 +298,7 @@ export async function unlink(ctx, o = {}) {
       const yes = Object.entries(state.pairs ?? {}).filter(([, v]) => v?.answer === 'yes').map(([k]) => k);
       answerPairs(state, yes, 'no', 'unlink', ctx.now());
       state.linked = false; state.group = []; state.records = {}; state.tasksWritten = {};
-      state.live = { startedAtMs: 0, folders: [] }; state.loadedSnapshot = {}; state.loadedBase = {}; state.conflicts = {};
+      state.live = { startedAtMs: 0, folders: [] }; state.loadedSnapshot = {}; state.loadedSnapshotIdent = {}; state.loadedBase = {}; state.conflicts = {};
       state.fullPassOwed = false; state.lastUnlink = iso(ctx);
       journalClear(ctx);
       return { ...rep, ok: true };
