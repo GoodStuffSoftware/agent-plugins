@@ -60,7 +60,7 @@ export function claudeCommand(o = {}, env = process.env, platform = process.plat
 /** 0.8.0: the child's environment for a CLI profile: the current one with CLAUDE_CONFIG_DIR set to `configDir`; nothing else changes. */
 export const claudeEnv = (configDir, base = process.env) => ({ ...base, CLAUDE_CONFIG_DIR: String(configDir) });
 
-export const SAFE_ARG =/^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
+export const SAFE_ARG = /^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
 export const SAFE_SHIM =/^[A-Za-z]:[\\/][^"%&|<>^!\r\n]+$/;   // an absolute drive path (spaces allowed: it is quoted)
 
 /**

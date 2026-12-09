@@ -15,6 +15,7 @@ import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint } from './items.mjs';
+import { pendingLinks } from '../accounts/cliprofiles.mjs';
 import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
 import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
 
@@ -115,8 +116,11 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
       } catch { /* the claim is a courtesy */ }
     }
     const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
-    emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: its, text: texts, ...(note ? { note } : {}) },
-      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...its.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}`)].join('\n'));
+    // 0.8.0: a connector-link item carries its sign-in link here (read from accounts/web-adds.json); the link is never part of the key or the fingerprint
+    const links = new Map(); try { for (const l of pendingLinks(ctx, now())) links.set(`connector-link:${l.acct.slice(0, 8)}:${l.name}`, l.link); } catch { /* no links */ }
+    const shown = its.map((i) => (i.kind === 'connector-link' && links.has(i.key) ? { ...i, link: links.get(i.key) } : i));
+    emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: shown, text: texts, ...(note ? { note } : {}) },
+      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}`)].join('\n'));
     return 0;
   }
 

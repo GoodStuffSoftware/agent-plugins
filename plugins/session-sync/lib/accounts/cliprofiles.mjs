@@ -12,6 +12,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { accPath, readJson, writeJsonAtomic, sleepSync } from './state.mjs';
 import { pidAlive } from '../lock.mjs';
 
@@ -148,6 +149,30 @@ export async function checkProfiles(ctx, deps) {
     writeProfiles(ctx, cur);
   });
   return rows;
+}
+
+/**
+ * One `claude` child per config folder at a time, across processes: an exclusive claim file per folder (pid and time). A claim whose owner is gone, or that is
+ * older than `ttlMs`, is taken over. { ok:true, release() } or { ok:false, error }. (A run in this process is sequential already; this guards a second run.)
+ */
+export function claimProfileRun(ctx, dir, { ttlMs = 12 * 60 * 1000 } = {}) {
+  const file = accPath(ctx, `web-run-${createHash('sha1').update(isAbsolute(String(dir)) ? (process.platform === 'win32' ? resolve(String(dir)).toLowerCase() : resolve(String(dir))) : String(dir)).digest('hex').slice(0, 10)}.lock`);
+  try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the write below reports it */ }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, JSON.stringify({ pid: process.pid, at: ctx.now() }), { flag: 'wx' });
+      return { ok: true, release: () => { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } } };
+    } catch (e) {
+      if (e.code !== 'EEXIST') return { ok: false, error: `could not claim ${dir}: ${e.code ?? e.message}` };
+    }
+    try {
+      const raw = readFileSync(file, 'utf8');
+      const cur = JSON.parse(raw);
+      if (pidAlive(cur?.pid) && ctx.now() - (cur?.at || 0) < ttlMs) return { ok: false, error: `another connector add is already running with ${dir} (pid ${cur.pid}); two claude children never share one config folder` };
+      try { if (readFileSync(file, 'utf8') === raw) unlinkSync(file); } catch { /* taken over first by another run */ }
+    } catch { try { unlinkSync(file); } catch { /* gone */ } }
+  }
+  return { ok: false, error: `could not claim ${dir}: the claim file kept changing` };
 }
 
 /* ------------------------------------------------------------------ the link hand-off (web-adds.json) */
