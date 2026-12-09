@@ -68,9 +68,13 @@ const putSets = (w) => {
   const C1 = { name: 'Gmail', url: 'https://gmail.example.test/mcp' }; const C2 = { name: 'Drive', url: 'https://drive.example.test/mcp' };
   writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: entry([{ ...C1, uuid: uuid('e', 1) }, { ...C2, uuid: uuid('e', 2) }]), [B]: entry([{ ...C2, uuid: uuid('f', 2) }], { org: OB }) } }));
 };
-const putTaskFlags = (w) => {
+/** Flags for one task. By default the account switched to has a settled set captured after the switch (so the flag is confirmed); `settled: false` leaves it without. */
+const putTaskFlags = (w, { settled = true } = {}) => {
   const sw = iso(w.now - 20 * MIN);
-  writeFileSync(join(w.acc, 'connector-flags.json'), JSON.stringify({ v: 1, switchAt: sw, from: A, to: B, tasks: { 'task-one': { displayName: 'Task one', findings: [{ kind: 'missing', name: 'Grocery Run' }], at: sw } } }));
+  writeFileSync(join(w.acc, 'connector-flags.json'), JSON.stringify({ v: 1, switchAt: sw, from: A, to: B, tasks: { 'task-one': { displayName: 'Task one', findings: [{ kind: 'missing', name: 'Grocery Run', uuid: uuid('e', 7) }], at: sw } } }));
+  if (settled && !existsSync(join(w.acc, 'connector-sets.json'))) {
+    writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [B]: entry([{ name: 'Drive', url: 'https://drive.example.test/mcp', uuid: uuid('f', 2) }], { org: OB, eventAt: iso(w.now - 10 * MIN) }) } }));
+  }
   return Date.parse(sw);
 };
 const putLocalEntry = (w) => writeFileSync(join(w.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { 'grocery-run': { url: 'https://grocery.example.test/mcp', origin: 'added' } } }));
@@ -168,6 +172,22 @@ test('task-connectors: peek lists what takeConnectorReport emits, and the once-t
   assert.match(text, /task-one/);
   assert.deepEqual(w.peek(), [], 'told once');
   assert.equal(takeConnectorReport(w.ctx), null);
+});
+
+test('task-connectors 0.9.1: with no settled set the item is unconfirmed; it clears at the next check once the set lists the connector, or a waiver covers it', () => {
+  const w = world();
+  const sw = putTaskFlags(w, { settled: false });
+  const got = w.peek();
+  assert.deepEqual(got.map((i) => i.key), [`taskconn:${sw}:task-one:unconfirmed`]);
+  assert.match(got[0].summary, /unconfirmed/);
+  // the account's set settles after the switch and lists the connector (same name, another uuid): the item is gone, nothing was ever "told"
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [B]: entry([{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: uuid('f', 9) }], { org: OB, eventAt: iso(w.now - 5 * MIN) }) } }));
+  assert.deepEqual(w.peek(), []);
+  // a waiver of the connector for that account does the same
+  rmSync(join(w.acc, 'connector-sets.json'));
+  assert.equal(w.peek().length, 1);
+  writeFileSync(join(w.acc, 'connector-waivers.json'), JSON.stringify({ v: 1, waivers: [{ account: B, key: 'name:grocery run', name: 'Grocery Run', since: iso(w.now), reason: 'covered by another connector' }] }));
+  assert.deepEqual(w.peek(), []);
 });
 
 test('local-entry: peek lists the recorded entry the take tells about; told hides it; only with a configured local entry', () => {

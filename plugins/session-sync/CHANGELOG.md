@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.1 - 2026-12-09
+
+### Fixed
+
+* **session-sync:** the task-connectors warning no longer claims a task "will fail silently" on a connector that is in fact connected. After the 2026-12-09 switch, `home check` raised "grocery-run-daily-check uses a connector missing on the new account (Grocery Run, Gmail, workspace-bridge)" although Grocery Run and workspace-bridge were connected there and Gmail was waived on purpose. The check compared the task's connectors with the tool list of the first run after the switch, which is taken before the account's connectors have all arrived, and it never read the connector sets or the waivers. Now a suspect connector is dropped when the account's waivers cover it, or when the account's settled connector set captured after the switch lists it (by uuid, URL or name). A suspect that is still missing from a settled set is flagged as before.
+* **session-sync:** with no settled set for the account yet (not captured, not settled, withheld, or captured before the switch), the finding is worded "unconfirmed" in `CONNECTORS-MISSING.md`, in the next session's context line and in the home item (key `taskconn:<switchMs>:<taskId>:unconfirmed`), and there is no toast. It clears itself once the set settles.
+* **session-sync:** a flagged task no longer stays flagged. The stored flags are re-judged at every `home check` and every context take; an item whose connectors are now in the settled set, or waived, disappears, and the notice and flags files go with the last one. The peek (`home show`, `home check` listing, the waiter poll) judges in memory and writes nothing. A task that was told as unconfirmed and later turns out to be missing is told again as confirmed.
+
+### Tests
+
+* **session-sync:** `accounts-connectors-settled` (the live case, confirmed and unconfirmed states, waivers of another account, the peek writing nothing, flags clearing on read, the matching rules). `accounts-connectors` and `home-items` fixtures now give the account a settled set.
+
+### Not changed
+
+* **session-sync:** watches that fail to arm at resume time (a harness re-arm) are not added to the comment sweep. The transcript that was to show the failure alert holds no such alert: its only record of the lost watches is the generic "Artifact watches may have dropped on resume" note, and every artifact-comment-monitor record in it is `armed`. There is nothing to match yet; see the PR notes.
+
 ## 0.8.2 - 2026-12-08
 
 ### Fixed

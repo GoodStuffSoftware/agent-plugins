@@ -10,7 +10,7 @@
  * `active` is the app's signed-in account (lower case), passed in so the whole collection stays synchronous.
  *
  * Kinds and keys: after-switch `after-switch:<switchMs>`, artifacts `artifact:<id>:<status>`, restore-connectors `restore:<acct8>:<names>`,
- * task-connectors `taskconn:<switchMs>:<taskId>`, local-entry `localentry:<name>`, go-live `golive:<id>-<status>`, link-ask `linkask:<pairhash>`,
+ * task-connectors `taskconn:<switchMs>:<taskId>` (0.9.1: `taskconn:<switchMs>:<taskId>:unconfirmed` while the new account's connector list has not settled), local-entry `localentry:<name>`, go-live `golive:<id>-<status>`, link-ask `linkask:<pairhash>`,
  * restart `restart:<acct8>`, session-report `sessrep:<sid>:<hash>`,
  * connector-link `connector-link:<acct8>:<name>` (0.8.0: a `connector-add-web` is waiting for a sign-in; needsUser; the link is read from accounts/web-adds.json by `home check`),
  * restore-connectors also for a NON-active account with a registered CLI profile (0.8.0; same key, plus `route: 'web'`),
@@ -100,7 +100,7 @@ export function collectItems(ctx, o = {}) {
   });
   // 0.8.0: a link add is waiting for a person's sign-in; the link itself is read from accounts/web-adds.json by `home check`, never put in the key
   safe(() => { for (const l of pendingLinks(ctx, now)) add('connector-link', `connector-link:${l.acct.slice(0, 8)}:${l.name}`, `connect ${l.name} for account ${l.acct.slice(0, 8)}: a sign-in link is waiting (the home hands it to the browser worker; only a hard stop goes to the user)`, true); });
-  if (parity) safe(() => { for (const t of peekConnectorReport(ctx)) add('task-connectors', t.key, `scheduled task ${t.id} uses a connector missing on the new account`); });
+  if (parity) safe(() => { for (const t of peekConnectorReport(ctx)) add('task-connectors', t.key, t.unconfirmed ? `scheduled task ${t.id} may use a connector missing on the new account (unconfirmed: the account's connector list has not settled yet; it clears itself)` : `scheduled task ${t.id} uses a connector missing on the new account`); });
   if (parity && cfg.connectorParity?.localEntries?.length) safe(() => { for (const e of peekLocalEntryNotice(ctx)) add('local-entry', `localentry:${e.name}`, `local connector ${e.name} needs a sign-in (type /mcp in a new session)`, true); });
   safe(() => { const g = peekGoLiveReport(ctx); if (g) add('go-live', `golive:${g.key}`, g.summary, g.status !== 'ok'); });
   safe(() => {
