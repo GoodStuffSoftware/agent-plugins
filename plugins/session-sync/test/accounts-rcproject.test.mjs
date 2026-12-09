@@ -12,13 +12,13 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, relative } from 'node:path';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSync, statSync, lstatSync } from 'node:fs';
-import { makeRoot, makeClock, addFolder, putRecord, recordName, uuid, inoOf, nlinkOf, readRecord, setMtime } from './fixtures/store.mjs';
+import { makeRoot, makeClock, addFolder, putRecord, recordJson, recordName, uuid, inoOf, nlinkOf, readRecord, setMtime } from './fixtures/store.mjs';
 import { createSim } from './fixtures/appsim.mjs';
 import { fullPass, livePass, dryRectify } from '../lib/accounts/pass.mjs';
 import { projFile, makeProjector, project, unproject, isProjected, sameRecord } from '../lib/accounts/rcproject.mjs';
-import { switchHistoryFile, observeLinks } from '../lib/accounts/rclinks.mjs';
+import { switchHistoryFile, observeLinks, readLedger } from '../lib/accounts/rclinks.mjs';
 import { liveSpawn } from '../lib/accounts/rcspawn.mjs';
-import { emptyState, saveState, loadState, resetMutations, readJson } from '../lib/accounts/state.mjs';
+import { emptyState, saveState, loadState, resetMutations, readJson, detectFormat, serializeJson } from '../lib/accounts/state.mjs';
 import { answerPairs, pairKey } from '../lib/accounts/folders.mjs';
 import { G_SWITCH_MS } from '../lib/accounts/appstate.mjs';
 
@@ -143,19 +143,182 @@ function watched(w) {
   };
 }
 
+const deepFreeze = (o) => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); for (const v of Object.values(o)) deepFreeze(v); } return o; };
+const flooredMs = (ns) => ns / 1_000_000n;
+const planOf = (w) => makeProjector(w.ctx, { group: w.group, projects: w.projects, rcLog: null, now: () => w.clock.t });
+
 /* ------------------------------------------------------------------ J1 the pure functions */
 
-test('J2 live pass, A loaded: B\'s hard link becomes its own inode with the ledger\'s detachedAt and without A\'s ids; A is untouched; no backup', async () => {
+test('J1a sameRecord: key order is ignored, array order counts, undefined keys are ignored', () => {
+  assert.equal(sameRecord({ a: 1, b: { c: [1, 2], d: 'x' } }, { b: { d: 'x', c: [1, 2] }, a: 1 }), true);
+  assert.equal(sameRecord([1, 2], [2, 1]), false);
+  assert.equal(sameRecord([1, 2], [1, 2, 3]), false);
+  assert.equal(sameRecord({ a: 1, b: undefined }, { a: 1 }), true);
+  assert.equal(sameRecord({ a: 1 }, { a: 1, b: undefined }), true);
+  assert.equal(sameRecord({ a: 1, b: undefined }, { a: 1, c: 3 }), false);
+  assert.equal(sameRecord({ a: 1 }, { a: 1, b: 2 }), false);
+  assert.equal(sameRecord({ a: null }, { a: {} }), false);
+  assert.equal(sameRecord({ a: [] }, { a: {} }), false);
+  assert.equal(sameRecord(1, '1'), false);
+  assert.equal(sameRecord(null, null), true);
+});
+
+test('J1b project and unproject: the input is never mutated, the ids are filtered and come back in order', () => {
+  const rec = deepFreeze({ title: 'T', remoteControlSpawn: { ccrSessionId: SPAWN_ID, startedAt: 5 }, bridgeSessionIds: [...IDS] });
+  const entry = { spawnId: SPAWN_ID, at: 777, orig: [...IDS], removed: [SPAWN_ID], owner: A, since: 700 };
+  const p = project(rec, { removeIds: [SPAWN_ID] }, entry);
+  assert.equal(p.remoteControlSpawn.detachedAt, 777);
+  assert.equal(p.remoteControlSpawn.ccrSessionId, SPAWN_ID);
+  assert.deepEqual(p.bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  assert.equal(rec.remoteControlSpawn.detachedAt, undefined);   // a frozen input: a write would have thrown, and nothing changed
+  assert.deepEqual(rec.bridgeSessionIds, IDS);
+  assert.equal('bridgeSessionIds' in project({ remoteControlSpawn: { ccrSessionId: SPAWN_ID } }, { removeIds: [] }, entry), false);
+  assert.equal(isProjected(p, entry), true);
+  assert.equal(isProjected(rec, entry), false);
+  // the round trip: the spawn live again, the ids in the owner's order
+  const back = unproject(p, entry);
+  assert.deepEqual(back, rec);
+  assert.equal('detachedAt' in back.remoteControlSpawn, false);
+  assert.deepEqual(back.bridgeSessionIds, ['cse_b_old', 'cse_a', 'session_keep']);
+  // an id added on the projected side lands after the restored ones; one dropped there stays dropped
+  assert.deepEqual(unproject({ ...p, bridgeSessionIds: [...p.bridgeSessionIds, 'cse_new'] }, entry).bridgeSessionIds, ['cse_b_old', 'cse_a', 'session_keep', 'cse_new']);
+  assert.deepEqual(unproject({ ...p, bridgeSessionIds: ['cse_b_old'] }, entry).bridgeSessionIds, ['cse_b_old', 'cse_a']);
+  // a detachedAt that is not the ledger's, or another spawn: not a projection, and unproject hands the same object back
+  for (const other of [{ ...entry, at: 778 }, { ...entry, spawnId: 'cse_zzz' }, undefined]) {
+    assert.equal(isProjected(p, other), false);
+    assert.equal(unproject(p, other), p);
+  }
+});
+
+test('J1c a projection keeps the record\'s own format; a record that does not round-trip is left alone and reported', async () => {
   const w = await world();
-  const aBefore = null;
+  transcript(w, 1);
+  observeLinks(w.ctx, { [SPAWN_ID]: { acct: A, firstSeen: w.T_A + DAY } });   // the link ledger knows A's id: B decides foreign without a first pass
+  const rec = recordJson(1, liveRec(w));
+  const pretty = JSON.stringify(rec, null, 2);
+  const variants = {
+    compact: JSON.stringify(rec),
+    pretty,
+    'pretty+newline': `${pretty}\n`,
+    crlf: `${pretty.replace(/\n/g, '\r\n')}\r\n`,
+    tab: JSON.stringify(rec, null, '\t'),
+    bom: `﻿${pretty}`,
+  };
+  const target = w.path(w.fA);
+  for (const [name, text] of Object.entries(variants)) {
+    writeFileSync(target, text);
+    const out = planOf(w).plan({ id: id(1), W: { path: target } });
+    assert.ok(out, `${name}: planned`);
+    const b = out.expected.get(w.fB.key);
+    assert.equal(b.cls, 'proj', name);
+    assert.equal(b.text, serializeJson(b.obj, detectFormat(text)), `${name}: B's text is in the record's own format`);
+    assert.equal(b.obj.remoteControlSpawn.detachedAt, out.entry.at, name);
+    assert.equal(out.expected.get(w.fA.key).cls, 'owner', name);
+    assert.equal(out.expected.get(w.fA.key).text, text, `${name}: the owner's text is the file's bytes`);
+  }
+  // a text the format cannot reproduce (a space before a colon): never edited, and said so
+  writeFileSync(target, JSON.stringify(rec).replace('"title":', '"title" :'));
+  const odd = planOf(w);
+  assert.equal(odd.plan({ id: id(1), W: { path: target } }), null);
+  assert.deepEqual(odd.report, { projected: [], undated: [], format: [id(1)] });
+  assert.equal(odd.sessions[id(1)], undefined, 'no ledger entry for a record that is not edited');
+  // a text that is not JSON: nothing to say about it
+  writeFileSync(target, '{"torn":');
+  const torn = planOf(w);
+  assert.equal(torn.plan({ id: id(1), W: { path: target } }), null);
+  assert.deepEqual(torn.report, { projected: [], undated: [], format: [] });
+});
+
+test('J1d one pass already decides: planning writes nothing, a dry run reports the plan a real pass then carries out, every account undated stays unprojected', async () => {
+  const w = await world();
   putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
   transcript(w, 1);
   w.sim.start(A, w.fA, w.r.userData);
+  const snap = () => ({ store: tree(w.r.store), acc: tree(w.r.acc) });
+  const before = snap();
+  // the unit: A dates the spawn to itself; B has no ledger entry and its history entry is not the last, so B cannot date it, but B holds a foreign copy of A's spawn
+  const pj = planOf(w);
+  const out = pj.plan({ id: id(1), W: { path: w.path(w.fA) } });
+  assert.ok(out, 'planned on the first sight');
+  assert.equal(out.expected.get(w.fA.key).cls, 'owner');
+  assert.equal(out.expected.get(w.fB.key).cls, 'proj');
+  assert.deepEqual(out.expected.get(w.fB.key).obj.bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  assert.deepEqual(out.entry.removed, [SPAWN_ID]);
+  assert.equal(out.entry.owner, A);
+  assert.deepEqual(pj.report, { projected: [id(1)], undated: [], format: [] });
+  pj.finish(new Set([id(1)]), { dryRun: true });
+  assert.deepEqual(snap(), before, 'planning and a dry finish write nothing');
+  // the dry run (the whole pass on a clone of the state): the same plan, and still nothing written
+  const dry = dryRectify(w.ctx, { projects: w.projects, rcLog: null });
+  assert.deepEqual(snap(), before);
+  assert.deepEqual(dry.projection, { projected: [id(1)], undated: [], format: [] });
+  assert.ok(dry.dry.some((d) => d.op === 'add' && d.folder === w.fB.key && d.projected === 'proj'), JSON.stringify(dry.dry));
+  // the real pass does what the dry run said
+  const real = await w.pass();
+  assert.equal(real.ok, true, JSON.stringify(real).slice(0, 300));
+  assert.deepEqual(real.rectify.projection, dry.projection);
+  assert.notEqual(w.ino(w.fA), w.ino(w.fB));
+  // every account undated (older than the switch history, no transcript): the group stays as it is and is reported
+  putRecord(w.fA.path, 2, { createdAt: iso(w.clock.t - 60 * DAY), remoteControlSpawn: { ccrSessionId: 'cse_x', startedAt: 1 }, bridgeSessionIds: ['cse_x'] }, w.clock.tick());
+  const un = planOf(w);
+  assert.equal(un.plan({ id: id(2), W: { path: w.path(w.fA, 2) } }), null);
+  assert.deepEqual(un.report, { projected: [], undated: [id(2)], format: [] });
+});
+
+/* ------------------------------------------------------------------ J2 first live pass */
+
+test('J2 first live pass, A loaded: B gets its own copy (the ledger\'s detachedAt, without A\'s ids), A is untouched, no hard link, no backup', async () => {
+  const w = await world();
+  putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
+  transcript(w, 1);
+  w.sim.start(A, w.fA, w.r.userData);
+  const aBytes = w.bytes(w.fA); const aIno = w.ino(w.fA); const aM = w.mtimeNs(w.fA);
+  const extra = join(w.r.acc, 'extra-link-of-A.json');
+  linkSync(w.path(w.fA), extra);   // a second name for A's inode outside the store: a write through any link of it would show here
   const p1 = await w.pass();
-  console.log('p1', JSON.stringify(p1.rectify.projection), JSON.stringify(p1.rectify.counts), w.ino(w.fA) === w.ino(w.fB), w.entry());
+  assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
+  assert.deepEqual(p1.rectify.projection, { projected: [id(1)], undated: [], format: [] });
+  assert.equal(p1.rectify.counts.add, 1);
+  assert.equal(p1.rectify.counts.split, 0);
+  // B: its own inode, one name
+  assert.notEqual(w.ino(w.fB), aIno);
+  assert.equal(nlinkOf(w.path(w.fB)), 1);
+  assert.equal(nlinkOf(w.path(w.fA)), 2);   // A's name and the extra one, nothing else
+  const ent = w.entry();
+  assert.equal(typeof ent.at, 'number');
+  const b = w.rec(w.fB);
+  assert.equal(b.remoteControlSpawn.detachedAt, ent.at);
+  assert.equal(b.remoteControlSpawn.ccrSessionId, SPAWN_ID);
+  assert.deepEqual(b.bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  const { remoteControlSpawn: bs, bridgeSessionIds: _bi, ...bRest } = b;
+  const { remoteControlSpawn: as, bridgeSessionIds: _ai, ...aRest } = w.rec(w.fA);
+  assert.deepEqual(bRest, aRest, 'everything else is A\'s record');
+  assert.equal(bs.startedAt, as.startedAt);
+  assert.equal(liveSpawn(b), false);
+  // A: the same bytes, inode and mtime, live spawn, all three ids; the extra link unchanged
+  assert.ok(w.bytes(w.fA).equals(aBytes));
+  assert.equal(w.ino(w.fA), aIno);
+  assert.equal(w.mtimeNs(w.fA), aM);
+  assert.equal(liveSpawn(w.rec(w.fA)), true);
+  assert.deepEqual(w.rec(w.fA).bridgeSessionIds, IDS);
+  assert.ok(readFileSync(extra).equals(aBytes));
+  assert.equal(inoOf(extra), aIno);
+  // no backup, the ledger fields, and the link ledger now holds A's id
+  assert.deepEqual(w.backups(), []);
+  assert.deepEqual(w.ledger(), { version: 1, sessions: { [id(1)]: { spawnId: SPAWN_ID, at: ent.at, orig: IDS, removed: [SPAWN_ID], owner: A, since: ent.at } } });
+  assert.equal(readLedger(w.ctx).links[SPAWN_ID]?.acct, A);
+  // a derived copy is never newer than its source (compared to the millisecond)
+  assert.ok(flooredMs(w.mtimeNs(w.fB)) <= flooredMs(w.mtimeNs(w.fA)));
+  // the second pass has nothing to do
+  const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB);
   w.clock.tick();
   const p2 = await w.pass();
-  console.log('p2', JSON.stringify(p2.rectify.projection), JSON.stringify(p2.rectify.counts), w.ino(w.fA) === w.ino(w.fB), w.entry());
-  console.log(JSON.stringify(w.rec(w.fB)), JSON.stringify(w.rec(w.fA)), w.backups().length);
-  void aBefore;
+  assert.equal(p2.ok, true);
+  assert.equal(p2.rectify.counts.add, 0);
+  assert.equal(p2.rectify.counts.split, 0);
+  assert.ok(w.bytes(w.fB).equals(bBytes));
+  assert.equal(w.ino(w.fB), bIno);
+  assert.ok(w.bytes(w.fA).equals(aBytes));
+  assert.equal(w.ledger().sessions[id(1)].at, ent.at);
 });
+

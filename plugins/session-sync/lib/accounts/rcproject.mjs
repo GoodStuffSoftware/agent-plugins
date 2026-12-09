@@ -95,6 +95,16 @@ export function makeProjector(ctx, o = {}) {
       const acct = acctOf.get(key);
       if (!decs.has(acct)) decs.set(acct, spawnDecision(U, fcOf(acct), tp, acct));
     }
+    // Ownership belongs to the spawn, not to a folder's account: when one account decides `own`, an account that cannot date the spawn
+    // itself (its link ledger does not hold the id yet, or the switch history ends on the other account) is a foreign copy of it. It takes
+    // the owner's decision as its own, so one pass already projects. Read-only: nothing is written while planning.
+    const owner = [...decs.entries()].find(([, d]) => d?.kind === 'own')?.[0] ?? null;
+    const liveId = U.remoteControlSpawn.ccrSessionId;
+    if (owner && typeof liveId === 'string') {
+      const ownIds = (Array.isArray(U.bridgeSessionIds) ? U.bridgeSessionIds : [])
+        .filter((x) => typeof x === 'string' && x.startsWith('cse_') && (x === liveId || fcOf(owner).classify(x, tp) === 'own'));
+      for (const [acct, d] of decs) if (d?.kind === 'undated') decs.set(acct, { kind: 'foreign', spawnId: liveId, removeIds: [...new Set(ownIds)] });
+    }
     const kinds = [...decs.values()];
     if (kinds.some((d) => d?.kind === 'undated')) { report.undated.push(id); return null; }
     const foreign = kinds.filter((d) => d?.kind === 'foreign');
@@ -103,7 +113,6 @@ export function makeProjector(ctx, o = {}) {
     const spawnId = foreign[0].spawnId;
     const removed = [...new Set(foreign.flatMap((d) => d.removeIds))];
     if (!ent || ent.spawnId !== spawnId) {
-      const owner = [...decs.entries()].find(([, d]) => d?.kind === 'own')?.[0] ?? null;
       ent = sessions[id] = { spawnId, at: now(), orig: Array.isArray(U.bridgeSessionIds) ? [...U.bridgeSessionIds] : [], removed, owner, since: now() };
       dirty = true;
     } else if (U === rec) {
