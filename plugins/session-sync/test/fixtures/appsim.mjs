@@ -22,11 +22,19 @@ import { setMtime, recordName } from './store.mjs';
 const msOf = (v) => (typeof v === 'number' ? v : Date.parse(v) || 0);
 const folderPath = (f) => (typeof f === 'string' ? f : f.path);
 
+const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** tmp + fsync + rename. On Windows the rename can hit a file another process still has open (parallel test files): retry it a few times. */
 function atomicWrite(path, text) {
   const tmp = `${path}.tmp`;
   const fd = openSync(tmp, 'wx');
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(tmp, path);
+  for (let i = 0; ; i++) {
+    try { renameSync(tmp, path); return; } catch (e) {
+      if (i >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) { try { unlinkSync(tmp); } catch { /* gone */ } throw e; }
+      nap(25 * (i + 1));
+    }
+  }
 }
 
 export function createSim({ clock, appFile }) {

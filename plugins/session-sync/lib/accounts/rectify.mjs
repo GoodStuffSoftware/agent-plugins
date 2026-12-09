@@ -643,14 +643,18 @@ function run(group, o, rep) {
     // the projection and the owner's new copy would be linked to it.
     for (const F of plan.add) {
       const exp = pj.expected.get(F);
-      let done;
+      let done; let linked = true;   // linked: the new name is a link of the winner's inode
       if (!exp) done = addLink(W, F, plan.id);
       else {
         out.clean = false;
-        done = pj.wClass === exp.cls && sameRecord(pj.wRec, exp.obj) ? addLink(W, F, plan.id) : addProjected(plan, F, exp);
+        linked = pj.wClass === exp.cls && sameRecord(pj.wRec, exp.obj);
+        done = linked ? addLink(W, F, plan.id) : addProjected(plan, F, exp);
         if (done === STAMP) { owe(plan.id, 'projection-stamp', F); done = false; }
       }
-      if (done) { folders.add(F); out.acted = true; rep.counts.add++; }
+      if (done) {
+        folders.add(F); out.acted = true; rep.counts.add++;
+        if (linked) keep.add(W.inoKey);   // the winner's content now stays under the new name: replacing the winner's own name loses nothing, no backup
+      }
     }
     const saved = new Set();
     for (const { F, cur, exp } of todo) {

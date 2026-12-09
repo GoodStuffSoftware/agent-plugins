@@ -11,7 +11,9 @@
  * Ownership comes from the spawn's id alone (rcspawn.mjs spawnDecision): a bridge id nobody can date is kept, never removed, and never
  * makes the decision undated. A session already projected (a ledger entry) is never handed back to plain linking, which would relink across
  * classes (the owner's free copy onto the projection's inode, or the projection onto the owner's live one): when the plan cannot be made
- * for any reason other than "the spawn is no longer live", `plan` answers { held: why } and the engine leaves the group untouched.
+ * for any reason other than "the spawn is no longer live", `plan` answers { held: why } and the engine leaves the group untouched. The one
+ * exception is a spawn no account of the group can date: while the ledger names the owner of that very spawn, every other account is foreign
+ * to it, so the group is projected, not held for good (the owner may have left the group).
  *
  * Ledger `accounts/rc-spawn-proj.json`: { version: 1, sessions: { <sessionId>: { spawnId, at, orig, removed, owner, since } } }.
  * `removed` is per account: { <acct>: [ids] }, the ids that account's projection leaves out (an array, the first shape, applies to every account).
@@ -146,10 +148,17 @@ export function makeProjector(ctx, o = {}) {
     // itself (its link ledger does not hold the id yet, or the switch history ends on the other account) is a foreign copy of it. It takes
     // the owner's decision as its own, so one pass already projects. Read-only: nothing is written while planning.
     const owner = [...decs.entries()].find(([, d]) => d?.kind === 'own')?.[0] ?? null;
+    const ownedBy = (acct) => [...new Set((Array.isArray(U.bridgeSessionIds) ? U.bridgeSessionIds : [])
+      .filter((x) => typeof x === 'string' && x.startsWith('cse_') && (x === liveId || (acct && fcOf(acct).classify(x, tp) === 'own'))))];
     if (owner) {
-      const ownIds = (Array.isArray(U.bridgeSessionIds) ? U.bridgeSessionIds : [])
-        .filter((x) => typeof x === 'string' && x.startsWith('cse_') && (x === liveId || fcOf(owner).classify(x, tp) === 'own'));
-      for (const [acct, d] of decs) if (d?.kind === 'undated') decs.set(acct, { kind: 'foreign', spawnId: liveId, removeIds: [...new Set(ownIds)] });
+      for (const [acct, d] of decs) if (d?.kind === 'undated') decs.set(acct, { kind: 'foreign', spawnId: liveId, removeIds: ownedBy(owner) });
+    } else if (ent && ent.spawnId === liveId && (ent.owner === null || typeof ent.owner === 'string')) {
+      // No account of the group dates itself as the owner, but the ledger already names it for this very spawn (an owner that left the group, or
+      // one that can no longer date it): every account but that owner is foreign to the spawn, so the others are projected instead of the group
+      // held for good (a projected copy unprojects to a live spawn, so a held group's spawn could never end). The owner itself, if it is still
+      // in the group and cannot date the spawn, stays undated: the group is held until its own copy changes.
+      const led = ent.owner === null ? null : ent.owner.toLowerCase();
+      for (const [acct, d] of decs) if (d?.kind === 'undated' && acct !== led) decs.set(acct, { kind: 'foreign', spawnId: liveId, removeIds: ownedBy(led) });
     }
     const kinds = [...decs.values()];
     if (kinds.some((d) => d?.kind === 'undated')) return stop('undated', 'undated');

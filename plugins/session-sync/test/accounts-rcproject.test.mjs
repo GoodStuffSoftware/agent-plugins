@@ -17,7 +17,9 @@ import { createSim } from './fixtures/appsim.mjs';
 import { fullPass, livePass, dryRectify } from '../lib/accounts/pass.mjs';
 import * as RP from '../lib/accounts/rcproject.mjs';
 const { projFile, makeProjector, project, unproject, isProjected, sameRecord } = RP;
-const projectStats = RP.projectStats ?? { reads: Number.NaN };   // a lib without the counter: the F2 test fails instead of the whole file
+// a lib without the counter: a stand-in that has always moved since it was last read, so the F2 test fails on its main assertion (a NaN
+// counter is equal to itself under assert.equal and let the old code pass it)
+const projectStats = RP.projectStats ?? (() => { let n = 0; return { get reads() { return n++; } }; })();
 import { switchHistoryFile, observeLinks, readLedger } from '../lib/accounts/rclinks.mjs';
 import { liveSpawn } from '../lib/accounts/rcspawn.mjs';
 import { emptyState, saveState, loadState, resetMutations, readJson, detectFormat, serializeJson } from '../lib/accounts/state.mjs';
@@ -807,6 +809,8 @@ test('J20 the winner is the signed-in account\'s copy and the spawn is the other
   assert.deepEqual(a.bridgeSessionIds, ['session_keep'], 'the spawn\'s own ids are left out of the projection');
   assert.equal(nlinkOf(w.path(w.fA)), 1);
   assert.notEqual(w.ino(w.fA), aIno, 'replaced by a new file');
+  // the original inode now lives under the owner's name: replacing the old name loses no content, so it needs no backup
+  assert.deepEqual(w.backups(), [], 'no backup of the winner\'s folder copy');
   // the next pass settles nothing more
   w.clock.tick();
   const again = await w.full();
@@ -814,4 +818,60 @@ test('J20 the winner is the signed-in account\'s copy and the spawn is the other
   assert.equal(again.rectify.counts.add, 0);
   assert.equal(again.rectify.counts.split, 0);
   assert.equal(liveSpawn(w.rec(w.fB)), true);
+});
+
+/* ------------------------------------------------------------------ J21 the re-review of the fix round */
+
+test('J21 the owner\'s folder leaves a group whose spawn only its creation dated: the accounts left project it, nothing is held for good, no copy outside the owner carries a live spawn', async () => {
+  const w = await world({ third: true });
+  // no transcript: nothing dates the spawn id but the record's creation. A (signed in since T_A) owns it; B and C cannot date it, the
+  // switch history ends on A, and the owner propagation of the first pass makes them foreign to it.
+  putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
+  w.sim.start(A, w.fA, w.r.userData);
+  assert.equal((await w.pass()).ok, true);
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);
+  const e0 = w.entry();
+  assert.equal(e0?.owner, A, 'A owns the spawn, by its creation');
+  assert.equal(liveSpawn(w.rec(w.fB)), false);
+  assert.equal(liveSpawn(w.rec(w.fC)), false);
+  const aBytes = w.bytes(w.fA); const aIno = w.ino(w.fA);
+  // the owner's folder leaves the group: A is unlinked from B and C, which stay linked to each other
+  const st = w.state();
+  answerPairs(st, [pairKey(A, B), pairKey(A, C)], 'no', 'cli', w.clock.t);
+  saveState(w.ctx, st);
+  w.sim.stopApp();
+  // a change reaches B's projection (a sync from another machine): the projection's marker is kept
+  w.sim.save(w.fB, id(1), { title: 'B changed' });
+  w.clock.tick();
+  const p = await w.full();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.deepEqual(p.rectify.projection.held, [], 'a projected group whose owner left is not held');
+  assert.equal(p.rectify.owed.some((o) => o.id === id(1) && o.why === 'projection-held'), false, JSON.stringify(p.rectify.owed));
+  assert.deepEqual(p.rectify.projection.projected, [id(1)]);
+  // C follows B's change, as a projection; neither copy carries the live spawn
+  for (const f of [w.fB, w.fC]) {
+    const r = w.rec(f);
+    assert.equal(liveSpawn(r), false, `the copy in ${f.key} has no live spawn`);
+    assert.equal(r.remoteControlSpawn.detachedAt, e0.at);
+    assert.equal(r.title, 'B changed');
+    assert.equal(nlinkOf(w.path(f)), 1);
+  }
+  assert.notEqual(w.ino(w.fB), w.ino(w.fC));
+  assert.equal(w.entry().owner, A, 'the ledger still names the owner');
+  assert.ok(w.bytes(w.fA).equals(aBytes) && w.ino(w.fA) === aIno, 'A\'s copy, outside the group, is not touched');
+  // stable now (the first quiet pass only stamps the backup prune)
+  w.clock.tick();
+  assert.equal((await w.full()).ok, true);
+  w.clock.tick();
+  const before = watched(w);
+  assert.equal((await w.full()).ok, true);
+  assert.deepEqual(watched(w), before, 'a stable pass writes nothing');
+  // and the projection ends when the app detaches the spawn itself: the ledger entry goes and plain linking takes over
+  w.sim.save(w.fB, id(1), { remoteControlSpawn: { ...w.rec(w.fB).remoteControlSpawn, detachedAt: e0.at + 12345 } });
+  w.clock.tick();
+  const q = await w.full();
+  assert.equal(q.ok, true, JSON.stringify(q).slice(0, 300));
+  assert.equal(w.entry(), undefined, 'the ledger entry is dropped once the spawn is no longer live');
+  assert.equal(w.ino(w.fB), w.ino(w.fC), 'B and C share one inode again');
 });
