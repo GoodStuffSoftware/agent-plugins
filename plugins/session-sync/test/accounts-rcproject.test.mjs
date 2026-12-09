@@ -15,7 +15,9 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, linkSy
 import { makeRoot, makeClock, addFolder, putRecord, recordJson, recordName, uuid, inoOf, nlinkOf, readRecord, setMtime } from './fixtures/store.mjs';
 import { createSim } from './fixtures/appsim.mjs';
 import { fullPass, livePass, dryRectify } from '../lib/accounts/pass.mjs';
-import { projFile, makeProjector, project, unproject, isProjected, sameRecord } from '../lib/accounts/rcproject.mjs';
+import * as RP from '../lib/accounts/rcproject.mjs';
+const { projFile, makeProjector, project, unproject, isProjected, sameRecord } = RP;
+const projectStats = RP.projectStats ?? { reads: Number.NaN };   // a lib without the counter: the F2 test fails instead of the whole file
 import { switchHistoryFile, observeLinks, readLedger } from '../lib/accounts/rclinks.mjs';
 import { liveSpawn } from '../lib/accounts/rcspawn.mjs';
 import { emptyState, saveState, loadState, resetMutations, readJson, detectFormat, serializeJson } from '../lib/accounts/state.mjs';
@@ -644,3 +646,70 @@ test('J12 A deletes the session: B\'s projection goes with it, the tombstone rea
   }
 });
 
+/* ------------------------------------------------------------------ J14-J16 the fix round after the review */
+
+test('J14 B resumes and saves an id minted under B that no ledger can date: A follows with its spawn live, never linked to B\'s inode (F1a)', async () => {
+  const w = await world();
+  await projected(w);
+  const at = w.entry().at;
+  w.sim.signIn(B, w.fB, { userData: w.r.userData });
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);   // the pass that sees the switch: A cools from here
+  w.sim.saveFromMemory(id(1), { title: 'B resumed', bridgeSessionIds: ['cse_b_old', 'session_keep', 'cse_b_new'] });
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);
+  w.clock.tick(SW);   // the cooling ends
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.notEqual(w.ino(w.fA), w.ino(w.fB), 'A is never linked to B\'s inode');
+  assert.equal(nlinkOf(w.path(w.fA)), 1);
+  const a = w.rec(w.fA);
+  assert.equal(liveSpawn(a), true, 'the owner keeps a live spawn');
+  assert.equal(a.title, 'B resumed', 'and follows B\'s save');
+  assert.deepEqual(a.bridgeSessionIds, [...IDS, 'cse_b_new'], 'the undated id is kept, not removed');
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, at, 'B keeps its projection');
+  assert.deepEqual(w.rec(w.fB).bridgeSessionIds, ['cse_b_old', 'session_keep', 'cse_b_new']);
+  assert.deepEqual(p.rectify.projection.undated, [], 'an id nobody can date does not make the decision undated');
+  assert.deepEqual(p.rectify.projection.held, []);
+});
+
+test('J15 a torn winner on a projected group: nothing is relinked, the group is held and owed, in the live pass and in the full pass (F1b)', async () => {
+  const w = await world();
+  await projected(w);
+  const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB);
+  const torn = '{"title": "torn';
+  writeFileSync(w.path(w.fA), torn);   // A's save in progress: the newest copy, and no JSON
+  setMtime(w.path(w.fA), w.clock.tick());
+  const held = (rep) => {
+    assert.deepEqual(rep.rectify.projection.held, [{ id: id(1), why: 'unreadable' }]);
+    assert.ok(rep.rectify.owed.some((o) => o.id === id(1) && o.why === 'projection-held'), JSON.stringify(rep.rectify.owed));
+    assert.ok(w.bytes(w.fB).equals(bBytes) && w.ino(w.fB) === bIno, 'B\'s projection is not relinked');
+    assert.equal(readFileSync(w.path(w.fA), 'utf8'), torn, 'and A\'s file is not touched');
+    assert.notEqual(w.ino(w.fA), w.ino(w.fB));
+  };
+  const live = await w.pass();
+  assert.equal(live.ok, true, JSON.stringify(live).slice(0, 300));
+  held(live);
+  assert.equal(w.state().fullPassOwed, true, 'the group is owed');
+  w.sim.stopApp();
+  w.clock.tick();
+  const full = await w.full();
+  assert.equal(full.ok, true, JSON.stringify(full).slice(0, 300));
+  held(full);   // owed in the report like any other group a full pass could not settle; it does not fall back to plain linking either
+});
+
+test('J16 a record with no live spawn is not read in full on a second pass: the summary cache answers (F2)', async () => {
+  const w = await world();
+  putRecord(w.fA.path, 1, liveRec(w, { remoteControlSpawn: { ccrSessionId: SPAWN_ID, startedAt: w.T_A, detachedAt: 5 } }), w.clock.tick());
+  w.sim.start(A, w.fA, w.r.userData);
+  assert.equal((await w.pass()).ok, true);
+  const before = projectStats.reads;
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);
+  assert.equal(projectStats.reads, before, 'a detached-only record costs a cache hit, not a read');
+  // the control: a record whose spawn is live is read
+  putRecord(w.fA.path, 2, liveRec(w), w.clock.tick());
+  transcript(w, 2);
+  assert.equal((await w.pass()).ok, true);
+  assert.ok(projectStats.reads > before, 'a live spawn is read in full');
+});
