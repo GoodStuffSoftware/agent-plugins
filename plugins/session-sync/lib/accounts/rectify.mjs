@@ -638,17 +638,9 @@ function run(group, o, rep) {
       if (!exp || !cur) continue;
       if (inSync(cur, exp)) keep.add(cur.inoKey); else todo.push({ F, cur, exp });
     }
-    const saved = new Set();
-    for (const { F, cur, exp } of todo) {
-      out.clean = false;
-      if (mode === 'live' && live.has(F)) { owe(plan.id, 'split-loser-live', F); continue; }
-      const why = blockedWhy(cur);
-      if (why) { owe(plan.id, roles.loaded.has(F) ? 'split-loser-loaded' : 'split-loser-pinned', F); continue; }
-      // a copy whose inode stays under another name (the legacy link) or that a later save of the winner's folder supersedes needs no backup
-      const backup = !keep.has(cur.inoKey) && !saved.has(cur.inoKey) && !supersedes(cur);
-      const r = replaceProjected(plan, cur, exp, backup);
-      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : r === STAMP ? 'projection-stamp' : 'relink-changed', F);
-    }
+    // The adds come first: they link from, or are dated by, the winner, and the winner's own folder may be one of the copies replaced below (a
+    // spawn that belongs to another account, the signed-in account's copy being the winner). Replaced first, the winner's path would hold
+    // the projection and the owner's new copy would be linked to it.
     for (const F of plan.add) {
       const exp = pj.expected.get(F);
       let done;
@@ -659,6 +651,17 @@ function run(group, o, rep) {
         if (done === STAMP) { owe(plan.id, 'projection-stamp', F); done = false; }
       }
       if (done) { folders.add(F); out.acted = true; rep.counts.add++; }
+    }
+    const saved = new Set();
+    for (const { F, cur, exp } of todo) {
+      out.clean = false;
+      if (mode === 'live' && live.has(F)) { owe(plan.id, 'split-loser-live', F); continue; }
+      const why = blockedWhy(cur);
+      if (why) { owe(plan.id, roles.loaded.has(F) ? 'split-loser-loaded' : 'split-loser-pinned', F); continue; }
+      // a copy whose inode stays under another name (the legacy link) or that a later save of the winner's folder supersedes needs no backup
+      const backup = !keep.has(cur.inoKey) && !saved.has(cur.inoKey) && !supersedes(cur);
+      const r = replaceProjected(plan, cur, exp, backup);
+      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : r === STAMP ? 'projection-stamp' : 'relink-changed', F);
     }
     return out;
   }
