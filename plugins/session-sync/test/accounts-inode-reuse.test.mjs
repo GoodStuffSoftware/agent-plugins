@@ -7,14 +7,14 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, statSync, readFileSync, existsSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, statSync, readFileSync, existsSync, utimesSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, makeClock, addFolder, putRecord, recordId, recordName, uuid, inoOf, readRecord } from './fixtures/store.mjs';
 import { cleanupWorlds } from './fixtures/cliworld.mjs';
 import { createSim } from './fixtures/appsim.mjs';
 import { nameIsHeld, identityHolds, G_SWITCH_MS } from '../lib/accounts/appstate.mjs';
 import {
-  emptyState, saveState, loadState, loadOwnLinks, saveOwnLinks, ownLinks, identityOf, resetMutations,
+  emptyState, saveState, loadState, loadOwnLinks, saveOwnLinks, ownLinks, identityOf, resetMutations, refreshRecordedIdentity, takeIdentity,
 } from '../lib/accounts/state.mjs';
 import { answerPairs, pairKey } from '../lib/accounts/folders.mjs';
 import { fullPass, livePass } from '../lib/accounts/pass.mjs';
@@ -336,7 +336,7 @@ const backupsOf = (w) => {
  * written in place afterwards (another mtime and size: a reused number would look like this). `keep` leaves only one way for B's copy to read as an
  * ancestor of A's save ('win': the last winner's inode, 'link': our own-links entry), so each identity check is the only thing deciding.
  */
-async function ancestorWorld(keep, tamper) {
+async function ancestorWorld(keep, tamper, more = {}) {   // more.newer: the tampered copy also holds newer work; more.record: the identity it has now is recorded for the snapshot
   const w = await pairWorld();
   w.sim.start(A, w.fA, w.r.userData);
   await w.pass();
@@ -353,9 +353,11 @@ async function ancestorWorld(keep, tamper) {
   saveState(w.ctx, st);
   if (tamper) {
     const rec = readRecord(bFile);
-    writeFileSync(bFile, JSON.stringify({ ...rec, padding: 'x'.repeat(40) }));   // in place: the same inode, a new size
+    const later = more.newer ? { lastActivityAt: new Date(Date.parse(rec.lastActivityAt) + 60_000).toISOString(), completedTurns: (rec.completedTurns ?? 0) + 3 } : {};
+    writeFileSync(bFile, JSON.stringify({ ...rec, ...later, padding: 'x'.repeat(40) }));   // in place: the same inode, a new size
     const at = new Date(w.clock.t - 5000);
     utimesSync(bFile, at, at);
+    if (more.record) { const s2 = w.state(); s2.loadedSnapshotIdent[w.fA.key][id(1).toLowerCase()] = identityOf(bigStat(bFile)); saveState(w.ctx, s2); }
   }
   assert.equal(w.ino(w.fB, 1), inoB, 'B keeps the inode number');
   return w;
@@ -393,4 +395,124 @@ test('I13 accounts status and ready: our own copy (the inode, mtime and size a p
   writeFileSync(p, JSON.stringify({ ...readRecord(p), title: 'parked session', padding: 'x'.repeat(50) }));
   utimesSync(p, at, at);
   assert.equal(heldConversations(group, state, app, loadOwnLinks(w.ctx)).length, 1, 'a reused inode number is a parked session copy');
+});
+
+const conflictsOf = (lp) => (lp.rectify?.conflicts ?? []).length;
+
+test('I14a the displaced filter (noteConflict): a loser that keeps the snapshot inode number with another mtime and size and holds newer work is a conflict', async () => {
+  const w = await ancestorWorld('snap', true, { newer: true });
+  const lp = await w.pass();
+  assert.equal(lp.ok, true);
+  assert.equal(conflictsOf(lp), 1, 'one conflict is recorded');
+  assert.equal(Object.keys(w.state().conflicts ?? {}).length, 1);
+});
+test('I14a control: the same loser with the identity recorded for the snapshot is the copy the app loaded: no conflict', async () => {
+  const w = await ancestorWorld('snap', true, { newer: true, record: true });
+  const lp = await w.pass();
+  assert.equal(lp.ok, true);
+  assert.equal(conflictsOf(lp), 0);
+  assert.equal(Object.keys(w.state().conflicts ?? {}).length, 0);
+});
+
+/** A and B hold one inode of session 1 (the snapshot's). B then gets a newer copy (a new inode); the app then writes A's copy in place (same inode number, new mtime and size). */
+async function reusedWinnerWorld(record) {
+  const w = await pairWorld();
+  w.sim.start(A, w.fA, w.r.userData);
+  await w.pass();
+  const sid = id(1).toLowerCase();
+  const aFile = join(w.fA.path, recordName(1));
+  const bFile = join(w.fB.path, recordName(1));
+  const inoA = w.ino(w.fA, 1);
+  const st = w.state();
+  assert.equal(st.loadedSnapshot[w.fA.key][sid], inoA, 'the snapshot names the inode A holds');
+  assert.ok(st.loadedBase?.[w.fA.key]?.[sid], 'the base was taken from the snapshot copy');
+  const rec = readRecord(aFile);
+  const bNew = `${bFile}.new`;
+  writeFileSync(bNew, JSON.stringify({ ...rec, title: 'B newer', lastActivityAt: new Date(Date.parse(rec.lastActivityAt) + 60_000).toISOString(), completedTurns: (rec.completedTurns ?? 0) + 3 }));
+  renameSync(bNew, bFile);   // a new inode in B: B no longer shares A's
+  const bAt = new Date(w.clock.t + 1000); utimesSync(bFile, bAt, bAt);
+  writeFileSync(aFile, JSON.stringify({ ...rec, padding: 'x'.repeat(40) }));   // in place: the snapshot inode number, a new size
+  const aAt = new Date(w.clock.t + 3000); utimesSync(aFile, aAt, aAt);
+  assert.equal(w.ino(w.fA, 1), inoA, 'A keeps the inode number');
+  if (record) { st.loadedSnapshotIdent[w.fA.key][sid] = identityOf(bigStat(aFile)); saveState(w.ctx, st); }
+  w.clock.tick(5000);
+  return { w, sid };
+}
+test('I14b the mine check (noteConflict): a winner in the loaded folder that keeps the snapshot inode number with another mtime and size is the app\'s continuation: one conflict', async () => {
+  const { w } = await reusedWinnerWorld(false);
+  const lp = await w.pass();
+  assert.equal(lp.ok, true);
+  assert.equal(conflictsOf(lp), 1, 'one conflict is recorded');
+});
+test('I14b control: the same winner with the identity recorded for the snapshot is still the snapshot copy: no conflict', async () => {
+  const { w } = await reusedWinnerWorld(true);
+  const lp = await w.pass();
+  assert.equal(lp.ok, true);
+  assert.equal(conflictsOf(lp), 0);
+});
+
+test('I14c loadedBase: a copy that keeps the snapshot inode number with another mtime and size is not the copy the app loaded, so no base is read from it', async () => {
+  const w = await pairWorld();
+  w.sim.start(A, w.fA, w.r.userData);
+  const sid = id(1).toLowerCase();
+  const aFile = join(w.fA.path, recordName(1));
+  await w.pass();                                                  // the snapshot is taken (and the base with it)
+  const s1 = w.state();
+  delete s1.loadedBase; saveState(w.ctx, s1);                      // retake the base on the next pass
+  const rec = readRecord(aFile);
+  writeFileSync(aFile, JSON.stringify({ ...rec, padding: 'x'.repeat(40) }));
+  const at = new Date(w.clock.t + 2000); utimesSync(aFile, at, at);
+  w.clock.tick(5000);
+  await w.pass();
+  assert.equal(w.state().loadedBase?.[w.fA.key]?.[sid], undefined, 'no base from a reused number');
+});
+test('I14c control: the copy with the identity the snapshot recorded gives the base', async () => {
+  const w = await pairWorld();
+  w.sim.start(A, w.fA, w.r.userData);
+  const sid = id(1).toLowerCase();
+  await w.pass();
+  const s1 = w.state();
+  assert.ok(s1.loadedBase?.[w.fA.key]?.[sid], 'the first pass took the base');
+  delete s1.loadedBase; saveState(w.ctx, s1);
+  w.clock.tick(5000);
+  await w.pass();
+  assert.ok(w.state().loadedBase?.[w.fA.key]?.[sid], 'and so does a retake');
+});
+
+/** A file in a temp store, written once, plus a state that records it as the loaded folder's snapshot copy. */
+function snapFile() {
+  const r = makeRoot('inoreuse-r');
+  const f = join(r.root, 'x.json');
+  writeFileSync(f, JSON.stringify({ a: 1 }));
+  const t0 = takeIdentity(f);
+  const state = { records: {}, loadedSnapshot: { F1: { sid: t0.key } }, loadedSnapshotIdent: { F1: { sid: { ...t0.ident } } } };
+  return { r, f, t0, state };
+}
+const rewrite = (f) => { writeFileSync(f, JSON.stringify({ a: 1, padding: 'y'.repeat(30) })); const at = new Date(Date.now() + 7000); utimesSync(f, at, at); };
+
+test('I15 a file our own write changed in place still reads as the snapshot copy: the snapshot identity follows it', () => {
+  const { r, f, t0, state } = snapFile();
+  rewrite(f);
+  const now = takeIdentity(f);
+  assert.notDeepEqual(now.ident, t0.ident, 'the write changed the identity');
+  assert.equal(refreshRecordedIdentity(r.ctx, f, { state }), 1);
+  assert.deepEqual(state.loadedSnapshotIdent.F1.sid, now.ident);
+});
+test('I15 control: a snapshot entry of another inode is left alone', () => {
+  const { r, f, state } = snapFile();
+  const before = { ...state.loadedSnapshotIdent.F1.sid };
+  state.loadedSnapshot.F1.sid = '1:999999';
+  rewrite(f);
+  assert.equal(refreshRecordedIdentity(r.ctx, f, { state }), 0);
+  assert.deepEqual(state.loadedSnapshotIdent.F1.sid, before);
+});
+
+test('I16 the batched refresh uses the identity taken right after each write, not the one the file has when the batch is saved', () => {
+  const { r, f, state } = snapFile();
+  rewrite(f);
+  const taken = takeIdentity(f);                                  // right after our write
+  const at = new Date(Date.now() + 9000); utimesSync(f, at, at);  // the app saves the name later in the loop
+  assert.notDeepEqual(takeIdentity(f).ident, taken.ident);
+  refreshRecordedIdentity(r.ctx, [taken], { state });
+  assert.deepEqual(state.loadedSnapshotIdent.F1.sid, taken.ident, 'the identity recorded is ours, so the newer app file reads as not ours');
 });

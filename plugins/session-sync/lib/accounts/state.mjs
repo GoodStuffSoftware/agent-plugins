@@ -244,6 +244,11 @@ export function ownLinks(own, id, folder = null) {
  */
 export const identityOf = (st) => ({ m: String(st.mtimeNs), s: Number(st.size) });
 
+/** The `{key: 'dev:ino', ident}` of a file as it is now (right after our write), or null when it vanished. */
+export function takeIdentity(file) {
+  try { const st = statSync(file, { bigint: true }); return { key: `${st.dev}:${st.ino}`, ident: identityOf(st) }; } catch { return null; }
+}
+
 /**
  * After a write IN PLACE (same inode, new mtime and size) to a record file: bring every identity recorded for that inode up to date, so our own
  * copy keeps matching what we recorded and never reads as a parked session's. `o.state`: the caller's in-memory state (the caller saves it); without
@@ -253,10 +258,12 @@ export const identityOf = (st) => ({ m: String(st.mtimeNs), s: Number(st.size) }
 export function refreshRecordedIdentity(ctx, file, o = {}) {
   let n = 0;
   try {
-    // `file` may be a list (the quit step writes many files, then refreshes once: one state.json and one own-links.json write, not one per file)
+    // `file` may be a list (the quit step writes many files, then refreshes once: one state.json and one own-links.json write, not one per file).
+    // An item is a path (stat now) or a {key, ident} taken by `takeIdentity` right after its write (the app may save the name later in the loop).
     const ids = new Map();   // dev:ino -> identity, so a hard link of the same inode counts once
     for (const f of Array.isArray(file) ? file : [file]) {
-      try { const st = statSync(f, { bigint: true }); ids.set(`${st.dev}:${st.ino}`, identityOf(st)); } catch { /* vanished: nothing to refresh */ }
+      if (f && typeof f === 'object') { if (f.key && f.ident) ids.set(f.key, f.ident); continue; }
+      const t = takeIdentity(f); if (t) ids.set(t.key, t.ident);
     }
     if (!ids.size) return 0;
     const touch = (state) => {
@@ -264,6 +271,13 @@ export function refreshRecordedIdentity(ctx, file, o = {}) {
       for (const rec of Object.values(state?.records ?? {})) {
         const a = ids.get(rec?.ino); if (a) { rec.inoIdent = { ...a }; c++; }
         const b = ids.get(rec?.win?.ino); if (b) { rec.win = { ...rec.win, ...b }; c++; }
+      }
+      // the snapshot copy of the app's loaded folder: a file our own write changed in place still reads as the snapshot copy (isSnap, rectify.mjs)
+      for (const [L, byId] of Object.entries(state?.loadedSnapshot ?? {})) {
+        for (const [sid, key] of Object.entries(byId ?? {})) {
+          const d = ids.get(key); if (!d) continue;
+          ((state.loadedSnapshotIdent ||= {})[L] ||= {})[sid] = { ...d }; c++;
+        }
       }
       return c;
     };
