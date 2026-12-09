@@ -30,6 +30,7 @@ import { loadConfig, connectorParitySettings } from '../config.mjs';
 import { spawnFixCore } from './rcspawn.mjs';
 import { appState, makeS1Guard, noteSignedIn, AppRunningError, noteSwitch, folderRoles, snapshotFolder } from './appstate.mjs';
 import { rectify, inventory } from './rectify.mjs';
+import { makeProjector } from './rcproject.mjs';
 import { takeBackup, backupCopy } from './backup.mjs';
 import { mergeTasks, mergeBacklog, splitByOrigin } from './tasks.mjs';
 import { mergeSettings, computePathAreas } from './settings.mjs';
@@ -56,6 +57,11 @@ function underLock(ctx, o, cur) {
   const state = loadState(ctx);
   const folders = o.folders ?? listFolders(ctx.store);
   return { ...cur, state, folders, group: groupOf(state, folders) };
+}
+
+/** 0.9.0: one projector per pass (rcproject.mjs; null when rcRestore.spawnFix is 'off'). Never throws: a pass without it is the plain one. */
+function projectorFor(ctx, group, o) {
+  try { return makeProjector(ctx, { group, projects: o.projects, rcLog: o.rcLog, spawnFix: o.spawnFix }); } catch { return null; }
 }
 
 const save = (ctx, state, o) => { if (o.save !== false) saveState(ctx, state); };
@@ -111,7 +117,8 @@ function runFull(ctx, o, { state, app, group }, rep) {
       }
     }
 
-    const rec = rectify(group, { mode: 'full', ctx, state, guard, locked: true, remoteList: o.remoteList });
+    const projector = projectorFor(ctx, group, o);
+    const rec = rectify(group, { mode: 'full', ctx, state, guard, locked: true, remoteList: o.remoteList, projector });
     rep.rectify = rec;
     if (rec.skipped) return { ...rep, reason: rec.skipped };
     if (rec.aborted) { state.fullPassOwed = true; return { ...rep, aborted: true, reason: 'app-started' }; }
@@ -122,7 +129,7 @@ function runFull(ctx, o, { state, app, group }, rep) {
     rep.memory = mergeCoworkMemory(group, common);
     // sessions started from claude.ai under another account (a switch left their Remote Control spawn pointing at the old org): detached now,
     // while the app is stopped and the pass holds the lock (rcspawn.mjs; rcRestore.spawnFix 'off' skips it; never throws)
-    rep.spawn = spawnFixCore(ctx, { acct: app.signedIn, apply: true, log: o.log });
+    rep.spawn = spawnFixCore(ctx, { acct: app.signedIn, apply: true, log: o.log, spawnFix: o.spawnFix, state });   // state: its in-place edits bring the recorded identity up to date in this pass's own state
 
     state.linked = true;
     state.group = keys;
@@ -146,8 +153,8 @@ function runFull(ctx, o, { state, app, group }, rep) {
  */
 function retakeSnapshot(state, app, group, sw) {
   if (!(app.signedIn && (sw.changed || state.signed.snapRun !== app.startedAtMs))) return;
-  state.loadedSnapshot = {}; state.loadedBase = {};
-  for (const f of group) if (f.acct === app.signedIn) state.loadedSnapshot[f.key] = snapshotFolder(f.path);
+  state.loadedSnapshot = {}; state.loadedSnapshotIdent = {}; state.loadedBase = {};
+  for (const f of group) if (f.acct === app.signedIn) state.loadedSnapshot[f.key] = snapshotFolder(f.path, (state.loadedSnapshotIdent[f.key] = {}));
   state.signed.snapRun = app.startedAtMs;
   state.snapEpoch = (state.snapEpoch ?? 0) + 1;
 }
@@ -162,13 +169,13 @@ export function dryRectify(ctx, o = {}) {
   const { state: loaded, group } = setup(ctx, { ...o, app });
   const state = structuredClone(loaded);
   if (!state.linked) return { skipped: 'not-linked' };
-  if (!app.running) return rectify(group, { mode: 'full', ctx, state, dryRun: true, remoteList: o.remoteList });
+  if (!app.running) return rectify(group, { mode: 'full', ctx, state, dryRun: true, remoteList: o.remoteList, projector: projectorFor(ctx, group, o) });
   const now = ctx.now();
   noteSignedIn(state, app.signedIn, now);
   const sw = noteSwitch(state, app.signedIn, now);
   const roles = folderRoles(app, group, state, now, group.filter((f) => !(state.group ?? []).includes(f.key)).map((f) => f.key));
   retakeSnapshot(state, app, group, sw);
-  return rectify(group, { mode: 'targeted', ctx, state, roles, remoteList: o.remoteList, appStartedAtMs: app.startedAtMs, dryRun: true });
+  return rectify(group, { mode: 'targeted', ctx, state, roles, remoteList: o.remoteList, appStartedAtMs: app.startedAtMs, dryRun: true, projector: projectorFor(ctx, group, o) });
 }
 
 export async function livePass(ctx, o = {}) {
@@ -203,7 +210,7 @@ export async function livePass(ctx, o = {}) {
       retakeSnapshot(state, app, group, sw);
       const pinned = new Set([...roles.loaded, ...roles.cooling]);
       rep.live = [...roles.loaded]; rep.cooling = [...roles.cooling]; rep.switched = sw.changed;
-      const rec = rectify(group, { mode: 'targeted', roles, ctx, state, locked: true, remoteList: o.remoteList, appStartedAtMs: app.startedAtMs, signedIn: app.signedIn, testHook: o.testHook });
+      const rec = rectify(group, { mode: 'targeted', roles, ctx, state, locked: true, remoteList: o.remoteList, appStartedAtMs: app.startedAtMs, signedIn: app.signedIn, testHook: o.testHook, projector: projectorFor(ctx, group, o) });
       rep.rectify = rec;
       if (rec.skipped) return { ...rep, skipped: rec.skipped };
       // a group that gained a folder (an account linked later) needs a full pass: it takes the safety backup and finishes the new folders
@@ -291,7 +298,7 @@ export async function unlink(ctx, o = {}) {
       const yes = Object.entries(state.pairs ?? {}).filter(([, v]) => v?.answer === 'yes').map(([k]) => k);
       answerPairs(state, yes, 'no', 'unlink', ctx.now());
       state.linked = false; state.group = []; state.records = {}; state.tasksWritten = {};
-      state.live = { startedAtMs: 0, folders: [] }; state.loadedSnapshot = {}; state.loadedBase = {}; state.conflicts = {};
+      state.live = { startedAtMs: 0, folders: [] }; state.loadedSnapshot = {}; state.loadedSnapshotIdent = {}; state.loadedBase = {}; state.conflicts = {};
       state.fullPassOwed = false; state.lastUnlink = iso(ctx);
       journalClear(ctx);
       return { ...rep, ok: true };

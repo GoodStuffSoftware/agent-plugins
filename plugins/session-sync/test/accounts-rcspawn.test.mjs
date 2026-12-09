@@ -20,7 +20,8 @@ import { rcQuitStep, rcLogonStep } from '../lib/accounts/rcrestore.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { collectStatus, formatStatus } from '../lib/accounts/report.mjs';
 import { fullPass } from '../lib/accounts/pass.mjs';
-import { emptyState, saveState, resetMutations } from '../lib/accounts/state.mjs';
+import { projFile } from '../lib/accounts/rcproject.mjs';
+import { emptyState, saveState, resetMutations, readJson } from '../lib/accounts/state.mjs';
 import { answerPairs, pairKey } from '../lib/accounts/folders.mjs';
 
 after(cleanupWorlds);
@@ -373,7 +374,7 @@ test('P13 spawnLine, spawnStatus and the status text: pending sessions, the off 
 
 /* ------------------------------------------------------------------ the account pass (a switch, a link) */
 
-test('P14 the full account pass repairs the spawn after the switch: the signed-in account\'s record, every link, a backup first', async () => {
+test('P14 the full account pass projects the spawn after the switch: the signed-in account\'s copy has no live spawn, the owner\'s copy keeps it, nothing is left for the in-place repair', async () => {
   const r = makeRoot('spawnpass');
   const clock = makeClock();
   const sim = createSim({ clock, appFile: join(r.root, 'app.json') });
@@ -394,13 +395,21 @@ test('P14 the full account pass repairs the spawn after the switch: the signed-i
   const logs = [];
   const rep = await fullPass(r.ctx, { log: (l) => logs.push(l) });
   assert.equal(rep.ok, true, JSON.stringify(rep).slice(0, 400));
-  assert.equal(rep.spawn.found, 1);
-  assert.equal(rep.spawn.fixed.length, 1);
-  const rec = readRecord(p);
-  assert.equal(typeof rec.remoteControlSpawn.detachedAt, 'number');
-  assert.deepEqual(rec.bridgeSessionIds, ['cse_new', 'session_keep']);
-  for (const f of [fA, fB]) { const q = join(f.path, recordName(1)); if (existsSync(q)) assert.equal(readRecord(q).remoteControlSpawn.detachedAt, rec.remoteControlSpawn.detachedAt, 'every copy shows it'); }
-  assert.ok(logs.some((l) => /^rc-spawn: found 1, fixed 1/.test(l)), logs.join('\n'));
+  // 0.9.0: the projection (rcproject.mjs) already took the foreign spawn out of the signed-in account's copy, so the 0.5.9 in-place repair has
+  // nothing left to fix (that path keeps its direct tests: P1 to P13 and P18 drive spawnFixCore, applySpawnFix and the quit step)
+  assert.equal(rep.spawn.fixed.length, 0, 'the projection handled it');
+  const entry = readJson(projFile(r.ctx), null)?.sessions?.[recordName(1).slice(0, -5)];
+  assert.ok(entry, 'the projection ledger holds the session');
+  const rec = readRecord(p);   // the signed-in account's copy (a projection: its own inode)
+  assert.equal(rec.remoteControlSpawn.detachedAt, entry.at, 'detached at the ledger time');
+  assert.equal(liveSpawn(rec), false, 'no live spawn for the account that is signed in');
+  assert.deepEqual(rec.bridgeSessionIds, ['cse_new', 'session_keep'], 'the foreign id is left out of the projection');
+  const owner = readRecord(join(fB.path, recordName(1)));   // the owner account's copy (cse_old was minted under B)
+  assert.equal(liveSpawn(owner), true, 'the owner keeps its live spawn');
+  assert.equal(owner.remoteControlSpawn.detachedAt, undefined);
+  assert.deepEqual(owner.bridgeSessionIds, foreignRec.bridgeSessionIds, 'and its ids');
+  assert.notEqual(inoOf(p), inoOf(join(fB.path, recordName(1))), 'two inodes: the copies are no longer one file');
+  assert.ok(!logs.some((l) => /^rc-spawn: found 1, fixed 1/.test(l)), logs.join('\n'));
 });
 
 /* ------------------------------------------------------------------ the command */
@@ -431,7 +440,7 @@ test('P15 accounts rc-spawn-fix --dry-run reports the flagged session and writes
 
 /* ------------------------------------------------------------------ the watcher */
 
-test('P16 the watcher: while the app runs it only reports (once per change); at the stop the spawn is repaired, with rc restore off', async () => {
+test('P16 the watcher: while the app runs it only reports (once per change); at the stop the spawn is projected, with rc restore off', async () => {
   const r = makeRoot('spawnwait');
   const clock = makeClock();
   const A = ME; const B = OLD;
@@ -470,8 +479,14 @@ test('P16 the watcher: while the app runs it only reports (once per change); at 
   assert.ok(whileRunning.equals(pre), 'nothing is written while the app runs');
   assert.equal(logsWhileRunning.length, 1, `reported once while it runs: ${logsWhileRunning.join(' | ')}`);
   assert.match(logsWhileRunning[0], /^rc-spawn: found 1, fixed 0, pending 1/);
-  assert.equal(typeof readRecord(p).remoteControlSpawn.detachedAt, 'number', 'repaired at the stop');
-  assert.ok(logs.some((l) => /^rc-spawn: found 1, fixed 1/.test(l)), logs.join('\n'));
+  // 0.9.0: at the stop the full pass projects the spawn (rcproject.mjs), so the in-place repair finds nothing left to fix
+  const entry = readJson(projFile(r.ctx), null)?.sessions?.[recordName(1).slice(0, -5)];
+  assert.ok(entry, 'the projection ledger holds the session');
+  assert.equal(readRecord(p).remoteControlSpawn.detachedAt, entry.at, 'projected at the stop: the signed-in account\'s copy has no live spawn');
+  assert.equal(liveSpawn(readRecord(p)), false);
+  const owner = readRecord(join(fB.path, recordName(1)));
+  assert.equal(liveSpawn(owner), true, 'the owner account keeps its live spawn');
+  assert.ok(!logs.some((l) => /^rc-spawn: found 1, fixed 1/.test(l)), logs.join('\n'));
 });
 
 test('P17 the rc-wake hook looks (report only, throttled) on a real prompt and not on a slash command', () => {

@@ -11,7 +11,7 @@
 
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadState, accPath, readJson, rollbackActive, loadOwnLinks, ownInos } from './state.mjs';
+import { loadState, accPath, readJson, rollbackActive, loadOwnLinks, ownLinks } from './state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, RECORD } from './folders.mjs';
 import { appState, nameIsHeld } from './appstate.mjs';
 import { owedWork } from './pass.mjs';
@@ -158,7 +158,7 @@ export function heldConversations(group, state, app, own = null) {
       const st = stat(join(f.path, n));
       if (!st) continue;
       // the same rule the engine uses (appstate.nameIsHeld): recorded as held, or alone and written after an unload seen in this app run
-      if (!nameIsHeld(state, { id, folder: f.key, inoKey: `${st.dev}:${st.ino}`, nlink: Number(st.nlink), mtimeMs: Number(st.mtimeNs / 1000000n) }, app.startedAtMs ?? 0, ownInos(own, id, f.key))) continue;
+      if (!nameIsHeld(state, { id, folder: f.key, inoKey: `${st.dev}:${st.ino}`, nlink: Number(st.nlink), mtimeMs: Number(st.mtimeNs / 1000000n), mtimeNs: st.mtimeNs, size: Number(st.size) }, app.startedAtMs ?? 0, ownLinks(own, id, f.key))) continue;
       out.push({ id: id8(id.slice(6)), runningIn: id8(f.acct), idleCopyIn: inLoaded.has(id) ? id8(app.signedIn) : null });
     }
   }
