@@ -35,7 +35,8 @@ const haveRclone = !!findRclone();
 const skipReason = haveRclone ? false : 'rclone is not installed on this machine';
 
 // The real path, verbatim, that the unanchored match dropped from live backups.
-const MARKETPLACE_DIR = 'plugins/marketplaces/goodstuff/plugins/session-sync';
+// (0.8.2: plugins/marketplaces is now excluded on purpose, so the probe lives under another plugins/ folder.)
+const MARKETPLACE_DIR = 'plugins/data/goodstuff/session-sync';
 const MARKETPLACE_FILE = `${MARKETPLACE_DIR}/lib/cli.mjs`;
 const MARKETPLACE_MANIFEST = `${MARKETPLACE_DIR}/.claude-plugin/plugin.json`;
 // A user's own directory that just happens to share the name.
