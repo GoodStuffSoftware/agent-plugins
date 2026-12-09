@@ -322,3 +322,109 @@ test('J2 first live pass, A loaded: B gets its own copy (the ledger\'s detachedA
   assert.equal(w.ledger().sessions[id(1)].at, ent.at);
 });
 
+/* ------------------------------------------------------------------ J3-J6 after the projection */
+
+test('J3 A saves again: B follows with the same detachedAt and never a newer mtime; a stable pass then writes nothing at all', async () => {
+  const w = await world();
+  await projected(w);
+  const at = w.entry().at;
+  w.sim.save(w.fA, id(1), { title: 'v2' });
+  w.clock.tick();
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(p.rectify.counts.split, 1);
+  const b = w.rec(w.fB);
+  assert.equal(b.title, 'v2');
+  assert.equal(b.remoteControlSpawn.detachedAt, at);
+  assert.deepEqual(b.bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  assert.equal(w.rec(w.fA).title, 'v2');
+  assert.equal(liveSpawn(w.rec(w.fA)), true);
+  assert.deepEqual(w.rec(w.fA).bridgeSessionIds, IDS);
+  assert.notEqual(w.ino(w.fA), w.ino(w.fB));
+  assert.ok(flooredMs(w.mtimeNs(w.fB)) <= flooredMs(w.mtimeNs(w.fA)), 'B is never newer than A');
+  assert.equal(w.entry().at, at, 'the ledger keeps one detachedAt per spawn');
+  assert.deepEqual(w.backups(), [], 'the copy replaced was our own projection: no backup');
+  // a stable pass: no write anywhere (store, ledgers, backups) and nothing counted
+  const snap = watched(w);
+  w.clock.tick();
+  const q = await w.pass();
+  assert.equal(q.ok, true);
+  assert.equal(q.rectify.counts.split, 0);
+  assert.equal(q.rectify.counts.add, 0);
+  assert.deepEqual(watched(w), snap);
+});
+
+test('J4 B signs in: the copy B loads has no live spawn, and the next pass leaves A\'s live copy and B\'s alone', async () => {
+  const w = await world();
+  await projected(w);
+  const at = w.entry().at;
+  const aBytes = w.bytes(w.fA); const aIno = w.ino(w.fA); const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB);
+  w.sim.signIn(B, w.fB, { userData: w.r.userData });
+  const loaded = w.sim.memory.get(id(1));
+  assert.ok(loaded, 'the app loaded the session from B\'s folder');
+  assert.equal(liveSpawn(loaded), false, 'what B loads is not a live spawn: the app has nothing to resume or stop');
+  assert.equal(loaded.remoteControlSpawn.detachedAt, at);
+  assert.deepEqual(loaded.bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  w.clock.tick();
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(p.rectify.counts.split, 0);
+  assert.equal(p.rectify.counts.add, 0);
+  assert.equal(liveSpawn(w.rec(w.fA)), true);
+  assert.equal(w.rec(w.fA).remoteControlSpawn.detachedAt, undefined);
+  assert.ok(w.bytes(w.fA).equals(aBytes) && w.ino(w.fA) === aIno, 'A\'s copy untouched');
+  assert.ok(w.bytes(w.fB).equals(bBytes) && w.ino(w.fB) === bIno, 'B\'s projection untouched');
+  assert.equal(w.entry().at, at);
+  assert.deepEqual(w.backups(), []);
+});
+
+test('J5 B resumes the session: A\'s copy follows with the spawn live again, only once A stops cooling, never through a link', async () => {
+  const w = await world();
+  await projected(w);
+  const at = w.entry().at;
+  const aBytes = w.bytes(w.fA); const aIno = w.ino(w.fA);
+  const extra = join(w.r.acc, 'extra-link-of-A.json');
+  linkSync(w.path(w.fA), extra);   // a second name for A's old inode: a write through the link would change it
+  w.sim.signIn(B, w.fB, { userData: w.r.userData });
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);   // the pass that sees the switch: A cools from here
+  w.sim.saveFromMemory(id(1), { title: 'B resumed' });
+  w.clock.tick();
+  const p1 = await w.pass();
+  assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
+  assert.ok(p1.rectify.owed.some((o) => o.id === id(1) && o.why === 'split-loser-pinned' && o.folder === w.fA.key), JSON.stringify(p1.rectify.owed));
+  assert.ok(w.bytes(w.fA).equals(aBytes) && w.ino(w.fA) === aIno, 'A is untouched while it cools');
+  assert.equal(w.rec(w.fB).title, 'B resumed');
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, at, 'B keeps its projection');
+  const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB);
+  w.clock.tick(SW);   // the cooling ends
+  const p2 = await w.pass();
+  assert.equal(p2.ok, true, JSON.stringify(p2).slice(0, 300));
+  const a = w.rec(w.fA);
+  assert.equal(liveSpawn(a), true, 'the owner\'s copy has its live spawn again');
+  assert.equal(a.remoteControlSpawn.detachedAt, undefined);
+  assert.deepEqual(a.bridgeSessionIds, IDS, 'and its ids in the original order');
+  assert.equal(a.title, 'B resumed');
+  assert.notEqual(w.ino(w.fA), aIno);
+  assert.ok(flooredMs(w.mtimeNs(w.fA)) <= flooredMs(w.mtimeNs(w.fB)), 'A is never newer than B');
+  assert.ok(w.bytes(w.fB).equals(bBytes) && w.ino(w.fB) === bIno, 'B is untouched');
+  assert.ok(readFileSync(extra).equals(aBytes), 'the old inode was replaced by a new file, not written through');
+  assert.equal(inoOf(extra), aIno);
+  assert.equal(w.entry().at, at);
+});
+
+test('J6 the app detaches A\'s copy itself (a detachedAt that is not the ledger\'s): the projection ends, B shares A\'s inode again, the ledger entry goes', async () => {
+  const w = await world();
+  await projected(w);
+  w.sim.save(w.fA, id(1), { remoteControlSpawn: { ccrSessionId: SPAWN_ID, startedAt: w.T_A + DAY, detachedAt: 5 } });
+  w.clock.tick();
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(w.ino(w.fB), w.ino(w.fA));
+  assert.equal(nlinkOf(w.path(w.fA)), 2);
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, 5);
+  assert.equal(w.entry(), undefined);
+  assert.deepEqual(p.rectify.projection, { projected: [], undated: [], format: [] });
+  assert.deepEqual(w.backups(), [], 'the replaced copy was our own projection: no backup');
+});
+
