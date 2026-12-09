@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2 - 2026-12-08
+
+### Fixed
+
+* **session-sync:** the push and the pull skip `plugins/marketplaces/**`, `plugins/cache/**` and `plugins/repos/**` under `~/.claude`. They rebuild from the marketplace git repos, and an open rclone handle there made `claude plugin marketplace update` and `claude plugin update` fail with EPERM on Windows until the push exited. A pull no longer writes stale plugin caches from the remote and never deletes local plugin folders. `installed_plugins.json` and `known_marketplaces.json` still sync.
+* **session-sync:** test `plugin-folder-excludes` (push and pull argument lists carry the excludes; the incremental scan skips the folders). `pull` takes a `runner` option like `push`.
+
 ## 0.8.1 - 2026-12-08
 
 ### Fixed

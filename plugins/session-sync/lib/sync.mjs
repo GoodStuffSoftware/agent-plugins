@@ -85,7 +85,7 @@ export const SCAN_EXCLUDES = Object.freeze({
   excludeDirs: ['cache', 'shell-snapshots', 'statsig', 'node_modules'],
   excludeRootDirs: ['session-sync'],
   // agent-companion working files change mid-copy and cause most sync.log errors (mirrors the rclone excludes in paths.mjs)
-  excludeRootPaths: ['agent-companion/state', 'agent-companion/ci-budget'],
+  excludeRootPaths: ['agent-companion/state', 'agent-companion/ci-budget', 'plugins/marketplaces', 'plugins/cache', 'plugins/repos'],
   excludeFiles: ['.credentials.json', '.claude.json', 'mcp.json',
                  '.deckhand-bus-token', '.deckhand-machine-oauth.json'],
 });
@@ -551,7 +551,7 @@ export async function pull(remote, opts = {}) {
   }
 }
 
-async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, map: mapOverride = null } = {}) {
+async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, map: mapOverride = null, runner = runRclone } = {}) {
   const { map } = mapOverride ? { map: mapOverride } : buildMap(remote);
   const paced = !isLocalRemote(remote);
   if (!quiet) notify('Restoring your conversations…', 'Pulling the latest from your remote. Please wait before asking anything — history is still loading.', { persist: true, tag: 'sync' });
@@ -572,7 +572,7 @@ async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 
       ['copy', m.remote, m.local, ...copyFlags({ paced }), '--backup-dir', join(backupDir, m.label.replace(/[^\w.-]/g, '_'))],
       m.excludes,
     );
-    const { code } = await runRclone(args, { onLine: (l) => l && onLog(`  ${l}`) });
+    const { code } = await runner(args, { onLine: (l) => l && onLog(`  ${l}`) });
     if (code !== 0) { failed++; onLog(`ERROR (${code}): ${m.label}`); } else onLog(`ok: ${m.label}`);
   }
 
