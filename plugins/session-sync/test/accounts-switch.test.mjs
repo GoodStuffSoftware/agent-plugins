@@ -220,6 +220,19 @@ test('W7 a parked session keeps saving to the old account: its copy is held, nev
   assert.match(status.join('\n'), /Conversation cccccccc is still running in aaaaaaaa; an idle copy shows in bbbbbbbb/);
 });
 
+test('W7a the app sim never hands a save an inode number an earlier copy had (NTFS and APFS never do; ext4 would): copies stay told apart by inode', async () => {
+  const w = await world();
+  w.sim.start(A, w.fA, w.r.userData);
+  const seen = new Set([w.ino(w.fA, 2)]);
+  for (let i = 0; i < 12; i++) {
+    w.sim.save(w.fA, id(2), { title: `save ${i}` });
+    const ino = w.ino(w.fA, 2);
+    assert.equal(seen.has(ino), false, `save ${i} came back with the inode number of an earlier copy (${ino})`);
+    seen.add(ino);
+  }
+  assert.equal(nlinkOf(join(w.fA.path, recordName(2))), 1, 'the pin is a link outside the store: the copy in the folder still has one name');
+});
+
 test('W10 a delete: a free folder follows it (backup, tombstone); a loaded folder keeps its copy until the quit', async () => {
   const w = await world();
   w.sim.start(A, w.fA, w.r.userData);
