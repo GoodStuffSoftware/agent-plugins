@@ -773,3 +773,39 @@ test('J19 a copy the pass cannot date before its source is never written: the ol
   assert.equal((await w.pass()).ok, true);
   assert.equal(w.rec(w.fB).title, 'v2', 'followed once it can be dated');
 });
+
+test('J20 the winner is the signed-in account\'s copy and the spawn is the other account\'s: the owner\'s new copy is added first, so it keeps its live spawn on its own inode and is never linked to the projection', async () => {
+  const w = await world();
+  const BID = 'cse_b_old';   // minted under B (named in the transcript before A signed in)
+  const orig = [BID, 'session_keep'];
+  // the only copy sits in A's folder (A is the account signed in, the app stopped): B owns the spawn and has no copy yet
+  putRecord(w.fA.path, 1, liveRec(w, { createdAt: iso(w.T_A - 10 * DAY), remoteControlSpawn: { ccrSessionId: BID, startedAt: w.T_A - 10 * DAY }, bridgeSessionIds: orig }), w.clock.tick());
+  transcript(w, 1);
+  const aIno = w.ino(w.fA);
+  const full = await w.full();
+  assert.equal(full.ok, true, JSON.stringify(full).slice(0, 300));
+  assert.deepEqual(full.rectify.projection.projected, [id(1)]);
+  assert.equal(w.entry().owner, B);
+  // B (the owner): a new file with the live spawn and every id, on its own inode
+  const b = w.rec(w.fB);
+  assert.equal(liveSpawn(b), true, 'the owner\'s new copy keeps its live spawn');
+  assert.equal(b.remoteControlSpawn.detachedAt, undefined);
+  assert.deepEqual(b.bridgeSessionIds, orig);
+  assert.equal(nlinkOf(w.path(w.fB)), 1, 'the owner\'s copy is its own file');
+  assert.notEqual(w.ino(w.fB), w.ino(w.fA), 'never linked to the projection');
+  assert.equal(w.ino(w.fB), aIno, 'it is the original file, kept when the other name was replaced');
+  // A (signed in): the projection, replaced after the add (a new inode)
+  const a = w.rec(w.fA);
+  assert.equal(liveSpawn(a), false);
+  assert.equal(a.remoteControlSpawn.detachedAt, w.entry().at);
+  assert.deepEqual(a.bridgeSessionIds, ['session_keep'], 'the spawn\'s own ids are left out of the projection');
+  assert.equal(nlinkOf(w.path(w.fA)), 1);
+  assert.notEqual(w.ino(w.fA), aIno, 'replaced by a new file');
+  // the next pass settles nothing more
+  w.clock.tick();
+  const again = await w.full();
+  assert.equal(again.ok, true);
+  assert.equal(again.rectify.counts.add, 0);
+  assert.equal(again.rectify.counts.split, 0);
+  assert.equal(liveSpawn(w.rec(w.fB)), true);
+});
