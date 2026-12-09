@@ -496,3 +496,151 @@ test('J8 a spawn that cannot be dated to an account is not projected: the two co
   assert.equal(existsSync(projFile(w.ctx)), false);
 });
 
+test('J9 rcRestore.spawnFix off: no projection and no ledger, in the live pass, the dry run and the full pass; auto projects the same store', async () => {
+  const w = await world();
+  putRecord(w.fA.path, 1, liveRec(w), w.clock.tick());
+  transcript(w, 1);
+  w.sim.start(A, w.fA, w.r.userData);
+  const aBytes = w.bytes(w.fA); const ino = w.ino(w.fA);
+  // the contrast: the same store under the default (auto) plans a projection
+  const auto = dryRectify(w.ctx, { projects: w.projects, rcLog: null });
+  assert.deepEqual(auto.projection, { projected: [id(1)], undated: [], format: [] });
+  const off = dryRectify(w.ctx, { projects: w.projects, rcLog: null, spawnFix: 'off' });
+  assert.equal(off.projection, undefined);
+  assert.equal(off.dry.some((d) => d.projected), false, JSON.stringify(off.dry));
+  // the live pass: the plain hard link of the group, as before 0.9.0
+  const p1 = await w.pass({ spawnFix: 'off' });
+  assert.equal(p1.ok, true, JSON.stringify(p1).slice(0, 300));
+  assert.equal(p1.rectify.projection, undefined);
+  assert.equal(p1.rectify.counts.add, 1);
+  assert.equal(w.ino(w.fB), ino);
+  assert.equal(nlinkOf(w.path(w.fA)), 2);
+  assert.ok(w.bytes(w.fB).equals(aBytes) && w.bytes(w.fA).equals(aBytes));
+  assert.equal(existsSync(projFile(w.ctx)), false, 'no ledger file');
+  w.clock.tick();
+  const p2 = await w.pass({ spawnFix: 'off' });
+  assert.equal(p2.ok, true);
+  assert.equal(p2.rectify.projection, undefined);
+  assert.equal(w.ino(w.fB), ino);
+  assert.equal(existsSync(projFile(w.ctx)), false);
+  // the full pass with the app stopped and B signed in last: the in-place repair of 0.8.x is off too, so the link and the live spawn stay as they are
+  w.sim.stopApp();
+  w.sim.writeConfig(w.r.userData, B);
+  w.clock.tick();
+  const f = await w.full({ spawnFix: 'off' });
+  assert.equal(f.ok, true, JSON.stringify(f).slice(0, 300));
+  assert.equal(f.rectify.projection, undefined);
+  assert.equal(f.spawn.mode, 'off');
+  assert.equal(f.spawn.ran, false);
+  assert.equal(w.ino(w.fB), ino);
+  assert.equal(nlinkOf(w.path(w.fA)), 2);
+  assert.ok(w.bytes(w.fA).equals(aBytes), 'nothing was written');
+  assert.equal(liveSpawn(w.rec(w.fB)), true);
+  assert.equal(existsSync(projFile(w.ctx)), false);
+  assert.deepEqual(w.backups(), []);
+});
+
+test('J10 the owner saves between the plan and the write: B is not rewritten from stale content, nothing is backed up, the next pass follows', async () => {
+  const w = await world();
+  await projected(w);
+  const at = w.entry().at;
+  w.sim.save(w.fA, id(1), { title: 'v2' });
+  w.clock.tick();
+  const bBytes = w.bytes(w.fB); const bIno = w.ino(w.fB); const oldTitle = w.rec(w.fB).title;
+  assert.notEqual(oldTitle, 'v2');
+  let fired = 0;
+  const p = await w.pass({
+    testHook: (what) => { if (what === 'before-act' && !fired++) w.sim.save(w.fA, id(1), { title: 'v3' }); },   // the app saves right before the pass acts
+  });
+  assert.ok(fired >= 1, 'the hook ran');
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(p.rectify.counts.split, 0);
+  assert.ok(p.rectify.owed.some((o) => o.id === id(1) && o.why === 'relink-changed' && o.folder === w.fB.key), JSON.stringify(p.rectify.owed));
+  assert.ok(w.bytes(w.fB).equals(bBytes) && w.ino(w.fB) === bIno, 'B was not rewritten');
+  assert.equal(w.rec(w.fB).title, oldTitle, 'and not from the v2 the pass had read');
+  assert.equal(w.rec(w.fA).title, 'v3');
+  assert.equal(liveSpawn(w.rec(w.fA)), true);
+  assert.deepEqual(w.backups(), [], 'nothing of A was backed up or replaced');
+  // the next pass follows the newest save
+  w.clock.tick();
+  const q = await w.pass();
+  assert.equal(q.ok, true, JSON.stringify(q).slice(0, 300));
+  assert.equal(q.rectify.counts.split, 1);
+  assert.equal(w.rec(w.fB).title, 'v3');
+  assert.equal(w.rec(w.fB).remoteControlSpawn.detachedAt, at);
+  assert.deepEqual(w.rec(w.fB).bridgeSessionIds, ['cse_b_old', 'session_keep']);
+  assert.notEqual(w.ino(w.fB), w.ino(w.fA));
+  assert.ok(flooredMs(w.mtimeNs(w.fB)) <= flooredMs(w.mtimeNs(w.fA)));
+  assert.equal(w.entry().at, at);
+  assert.deepEqual(w.backups(), []);
+});
+
+test('J11 a session of A keeps saving after the switch (cooling, then held): A\'s file is never replaced, whatever B saves, and the pass owes it', async () => {
+  const w = await world();
+  await projected(w);
+  w.sim.signIn(B, w.fB, { userData: w.r.userData, multi: true, running: [id(1)] });   // B's app, A's session still running and saving to A's folder
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);   // the pass that sees the switch: A cools from here
+  const pinnedA = (p) => p.rectify.owed.some((o) => o.id === id(1) && o.why === 'split-loser-pinned' && o.folder === w.fA.key);
+  // cooling: the parked session saves (drift), B saves a newer copy: A's copy has to follow B's but A still cools
+  w.sim.tickParked({ title: 'drift' });
+  w.sim.saveFromMemory(id(1), { title: 'B first' });
+  w.clock.tick();
+  const c = w.bytes(w.fA); const cIno = w.ino(w.fA);
+  const pc = await w.pass();
+  assert.equal(pc.ok, true, JSON.stringify(pc).slice(0, 300));
+  assert.ok(pinnedA(pc), JSON.stringify(pc.rectify.owed));
+  assert.ok(w.bytes(w.fA).equals(c) && w.ino(w.fA) === cIno, 'A is untouched while it cools');
+  // held: the cooling is over, the parked session saves again (a file that is not ours, alone, written after the unload): the pass sees it
+  w.clock.tick(SW);
+  w.sim.tickParked({ title: 'parked' });
+  w.clock.tick();
+  const ph = await w.pass();
+  assert.equal(ph.ok, true, JSON.stringify(ph).slice(0, 300));
+  const aBytes = w.bytes(w.fA); const aIno = w.ino(w.fA); const aM = w.mtimeNs(w.fA);
+  assert.notEqual(aIno, cIno, 'the parked session replaced the file with a save of its own');
+  const extra = join(w.r.acc, 'extra-link-of-A.json');
+  linkSync(w.path(w.fA), extra);   // a link of the parked session's inode: the hold does not depend on the link count
+  const same = () => w.bytes(w.fA).equals(aBytes) && w.ino(w.fA) === aIno && w.mtimeNs(w.fA) === aM && readFileSync(extra).equals(aBytes);
+  assert.ok(ph.rectify.owed.some((o) => o.id === id(1) && o.folder === w.fB.key), 'B (loaded) follows A\'s newer save later: ' + JSON.stringify(ph.rectify.owed));
+  assert.equal(ph.rectify.counts.split, 0);
+  // B saves a newer copy now: A's copy would have to follow, but it is a parked session's file
+  w.sim.saveFromMemory(id(1), { title: 'B newer' });
+  w.clock.tick();
+  const pf = await w.pass();
+  assert.equal(pf.ok, true, JSON.stringify(pf).slice(0, 300));
+  assert.ok(pinnedA(pf), JSON.stringify(pf.rectify.owed));
+  assert.equal(pf.rectify.counts.split, 0);
+  assert.ok(same(), 'A\'s file is not replaced under its running session');
+  w.clock.tick();
+  assert.equal((await w.pass()).ok, true);   // and again, with nothing new
+  assert.ok(same());
+  assert.equal(w.rec(w.fA).title, 'parked');
+  assert.equal(liveSpawn(w.rec(w.fA)), true);
+  assert.equal(w.rec(w.fB).title, 'B newer');
+  assert.deepEqual(w.backups(), []);
+});
+
+test('J12 A deletes the session: B\'s projection goes with it, the tombstone reaches B, the ledger entry goes and nothing comes back', async () => {
+  const w = await world();
+  await projected(w);
+  const uuidOf = id(1).slice('local_'.length);
+  w.sim.del(w.fA, id(1));
+  w.clock.tick();
+  const p = await w.pass();
+  assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
+  assert.equal(existsSync(w.path(w.fA)), false);
+  assert.equal(existsSync(w.path(w.fB)), false, 'B\'s projection is deleted');
+  assert.equal(existsSync(join(w.fB.path, `deleted_${uuidOf}`)), true, 'the tombstone reaches B');
+  // the ledger is pruned against the inventory the pass read before it deleted, so the entry goes with the next pass
+  for (let i = 0; i < 2; i++) {   // a later live pass and the full pass do not bring it back
+    w.clock.tick();
+    const q = i ? await w.full() : await w.pass();
+    assert.equal(q.ok, true, JSON.stringify(q).slice(0, 300));
+    assert.equal(existsSync(w.path(w.fA)), false);
+    assert.equal(existsSync(w.path(w.fB)), false);
+    assert.equal(w.entry(), undefined);
+    if (!i) w.sim.stopApp();
+  }
+});
+
