@@ -234,6 +234,51 @@ export function ownInos(own, id, folder = null) {
   return new Set((own?.links?.[id] ?? []).filter((x) => folder === null || x.f === folder).map((x) => x.ino));
 }
 
+/**
+ * The recent links of ours for one id with what each was when we made it ({ino, f, w, at, m, s}); with a folder, only the names we linked IN that
+ * folder. nameIsHeld takes these and counts a copy as ours only when its inode, mtime and size all match (a reused inode number is not ours).
+ */
+export function ownLinks(own, id, folder = null) {
+  return (own?.links?.[id] ?? []).filter((x) => folder === null || x.f === folder);
+}
+
+/**
+ * What identifies a file we recorded an inode for, besides the inode number: its mtime (ns, as a decimal string so it survives JSON) and its size.
+ * A file system may give a parked session's new file the number of a copy of ours that was replaced, so the number alone never makes a copy ours.
+ * `st` is a bigint stat or an inventory entry ({mtimeNs, size}). Spread into every record of an inode: state.records[id].inoIdent, .win, an own-links entry.
+ */
+export const identityOf = (st) => ({ m: String(st.mtimeNs), s: Number(st.size) });
+
+/**
+ * After a write IN PLACE (same inode, new mtime and size) to a record file: bring every identity recorded for that inode up to date, so our own
+ * copy keeps matching what we recorded and never reads as a parked session's. `o.state`: the caller's in-memory state (the caller saves it); without
+ * it the saved state.json is updated. own-links.json is updated in its file. Advisory: a failure leaves the copy reading as "not ours" (the safe
+ * side: held, not touched) until a pass records it again. Returns how many records were brought up to date.
+ */
+export function refreshRecordedIdentity(ctx, file, o = {}) {
+  let n = 0;
+  try {
+    const st = statSync(file, { bigint: true });
+    const key = `${st.dev}:${st.ino}`;
+    const id = identityOf(st);
+    const touch = (state) => {
+      let c = 0;
+      for (const rec of Object.values(state?.records ?? {})) {
+        if (rec?.ino === key) { rec.inoIdent = { ...id }; c++; }
+        if (rec?.win?.ino === key) { rec.win = { ...rec.win, ...id }; c++; }
+      }
+      return c;
+    };
+    if (o.state) n += touch(o.state);
+    else { const state = loadState(ctx); const c = touch(state); if (c) { saveState(ctx, state); n += c; } }
+    const own = loadOwnLinks(ctx);
+    let c2 = 0;
+    for (const list of Object.values(own.links)) for (const x of list) if (x.ino === key) { Object.assign(x, id); c2++; }
+    if (c2) { saveOwnLinks(ctx, own); n += c2; }
+  } catch { /* advisory */ }
+  return n;
+}
+
 export function saveOwnLinks(ctx, own) { writeJsonAtomic(accPath(ctx, 'own-links.json'), own); }
 
 /** The one-time hold reset is done once this small file EXISTS (whatever it holds): a missing or corrupt own-links.json never repeats it. */

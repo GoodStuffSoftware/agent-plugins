@@ -29,7 +29,7 @@ import {
 import { homedir } from 'node:os';
 import { join, basename } from 'node:path';
 import { RC_DEFAULTS, rcSettings } from '../config.mjs';
-import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
 import { makeForeign } from './rclinks.mjs';
@@ -320,15 +320,20 @@ export function appendClearLine(file, cliSessionId) {
 /**
  * Edit a record file in place (open r+, write, truncate): the inode stays, so the hard links the account link made survive.
  * The format (indent, newline, BOM) is kept. Not atomic, so the callers only use it while the app is stopped, after a backup.
+ * `after(file)` runs once the write is done (or failed part way): the mtime and size changed, and the caller brings the identity recorded for
+ * that inode up to date so our own copy keeps counting as ours.
  */
-export function writeRecordInPlace(file, mutate) {
+export function writeRecordInPlace(file, mutate, after = null) {
   const text = readFileSync(file, 'utf8');
   const fmt = detectFormat(text);
   const obj = JSON.parse(fmt.bom ? text.slice(1) : text);
   mutate(obj);
   const out = serializeJson(obj, fmt);
   const fd = openSync(file, 'r+');
-  try { writeSync(fd, out, 0); ftruncateSync(fd, Buffer.byteLength(out)); try { fsyncSync(fd); } catch { /* best effort */ } } finally { closeSync(fd); }
+  try { writeSync(fd, out, 0); ftruncateSync(fd, Buffer.byteLength(out)); try { fsyncSync(fd); } catch { /* best effort */ } } finally {
+    closeSync(fd);
+    if (after) { try { after(file); } catch { /* advisory */ } }
+  }
 }
 
 /**
@@ -371,7 +376,7 @@ export function applyPlan(ctx, plan, o = {}) {
         writeRecordInPlace(file, (rec) => {
           rec.remoteControlLiveAtUpdateQuit = { at: now, accountId: plan.acct };
           rec.remoteControlAutoEligible = true;
-        });
+        }, (f) => refreshRecordedIdentity(ctx, f, { state: o.state }));
       }
       if (first) res.marked++; else res.refreshed++;
     } catch (e) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${t.id}: marker FAILED ${e?.message ?? e}`); }

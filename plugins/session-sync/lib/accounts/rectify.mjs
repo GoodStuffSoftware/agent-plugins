@@ -28,8 +28,8 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { RECORD, TOMB, OURTMP, homeOf } from './folders.mjs';
 import { backupCopy, resetBackupCache, sha256File, pruneBackups } from './backup.mjs';
-import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, ownInos, saveOwnLinks, OWN_LINKS_CAP, holdsResetDone, markHoldsReset } from './state.mjs';
-import { AppRunningError, nameIsHeld, signedInNow } from './appstate.mjs';
+import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, ownLinks, identityOf, saveOwnLinks, OWN_LINKS_CAP, holdsResetDone, markHoldsReset } from './state.mjs';
+import { AppRunningError, nameIsHeld, identityHolds, signedInNow } from './appstate.mjs';
 import { acquireLock, pidAlive } from '../lock.mjs';
 import { sameRecord } from './rcproject.mjs';
 import { liveSpawn } from './rcspawn.mjs';
@@ -294,11 +294,13 @@ function run(group, o, rep) {
   if (!dryRun) { try { rep.pruned = pruneBackups(ctx, { days: 14 }).pruned; } catch { /* retention is best effort */ } }
   // 0.5.16: the inode each link of ours actually got (side file; see state.mjs). Kept apart from state.json.
   const own = loadOwnLinks(ctx);
-  const ownOf = (id, folder = null) => ownInos(own, id, folder);
+  const ownOf = (id, folder = null) => ownLinks(own, id, folder);
+  // `st`: the stat of the name just made. The inode alone is not what we remember: the mtime and size go with it (a reused inode number is not ours).
   // `w`: the folder of the winner the link was made from (a copy of a link from that folder is what a later save there supersedes)
-  const recordOwn = (id, ino, f, w = null) => {
+  const recordOwn = (id, st, f, w = null) => {
+    const ino = `${st.dev}:${st.ino}`;
     const list = (own.links[id] ||= []).filter((x) => !(x.ino === ino && x.f === f));
-    list.push({ ino, f, w, at: ctx.now() });
+    list.push({ ino, f, w, at: ctx.now(), ...identityOf(st) });
     own.links[id] = list.slice(-OWN_LINKS_CAP);
   };
   // the one-time reset (case b): copies the old waiter linked have no inode record and read as a parked session's. The first pass of
@@ -385,7 +387,7 @@ function run(group, o, rep) {
   const restat = (e) => {
     try {
       const st = lstatSync(e.path, { bigint: true });
-      if (`${st.dev}:${st.ino}` !== e.inoKey || st.mtimeNs !== e.mtimeNs) return 'changed since it was read';
+      if (`${st.dev}:${st.ino}` !== e.inoKey || st.mtimeNs !== e.mtimeNs || Number(st.size) !== e.size) return 'changed since it was read';
       if (existsSync(`${e.path}.tmp`)) return 'being saved (a .tmp sibling exists)';
     } catch { return 'gone since it was read'; }
     return null;
@@ -496,9 +498,12 @@ function run(group, o, rep) {
     // the inode of "our" copy: a winner that is a parked session's file (held, in a free folder) is not ours to remember, or the next pass
     // would stop seeing it as held
     const heldWinner = mode === 'targeted' && !roles.loaded.has(plan.W.folder) && !roles.cooling.has(plan.W.folder) && !!blockedWhy(plan.W);
+    // `inoIdent`: the mtime and size of that inode as read now, so a later pass counts a copy as ours only when they match too (a reused inode number is not ours)
+    const prev = state.records[plan.id];
     state.records[plan.id] = {
-      home: plan.home, folders: [...folders].sort(), ino: heldWinner ? (state.records[plan.id]?.ino ?? null) : plan.W.inoKey, mtimeMs: plan.W.mtimeMs, keys: plan.keys,
-      win: { f: plan.W.folder, ino: plan.W.inoKey },   // the last winner, for the ancestor test above
+      home: plan.home, folders: [...folders].sort(), ino: heldWinner ? (prev?.ino ?? null) : plan.W.inoKey, inoIdent: heldWinner ? (prev?.inoIdent ?? null) : identityOf(plan.W),
+      mtimeMs: plan.W.mtimeMs, keys: plan.keys,
+      win: { f: plan.W.folder, ino: plan.W.inoKey, ...identityOf(plan.W) },   // the last winner, for the ancestor test above
     };
   }
 
@@ -513,8 +518,8 @@ function run(group, o, rep) {
     const Wf = plan.W.folder;
     if (!(roles.loaded.has(Wf) || isHeld(plan.W))) return false;
     const prevWin = state.records?.[plan.id]?.win;
-    if (prevWin && prevWin.f === Wf && prevWin.ino === loser.inoKey) return true;
-    if ((own.links[plan.id] ?? []).some((x) => x.f === loser.folder && x.ino === loser.inoKey && x.w === Wf)) return true;
+    if (prevWin && prevWin.f === Wf && prevWin.ino === loser.inoKey && identityHolds(prevWin, loser)) return true;
+    if ((own.links[plan.id] ?? []).some((x) => x.f === loser.folder && x.ino === loser.inoKey && x.w === Wf && identityHolds(x, loser))) return true;
     return roles.loaded.has(Wf) && state.loadedSnapshot?.[Wf]?.[plan.id.toLowerCase()] === loser.inoKey;
   }
 
@@ -602,7 +607,7 @@ function run(group, o, rep) {
     if (err) return false;
     const a = statSync(dst, { bigint: true });
     if (`${a.dev}:${a.ino}` !== linked) throw new Error(`re-link of ${dst} did not share the inode`);
-    recordOwn(loser.id, linked, loser.folder, W.folder);
+    recordOwn(loser.id, a, loser.folder, W.folder);
     return true;
   }
 
@@ -612,7 +617,7 @@ function run(group, o, rep) {
     const dst = join(folderPath[F], W.name);
     try {
       linkSync(W.path, dst);
-      try { const t = statSync(dst, { bigint: true }); recordOwn(id, `${t.dev}:${t.ino}`, F, W.folder); } catch { /* recorded next time */ }
+      try { recordOwn(id, statSync(dst, { bigint: true }), F, W.folder); } catch { /* recorded next time */ }
       return true;
     } catch (e) {
       if (e.code === 'EEXIST') { note(id, `${F}: name appeared meanwhile; next pass`); return false; }
@@ -708,7 +713,7 @@ function run(group, o, rep) {
       if (err) return false;
     } finally { try { unlinkSync(tmp); } catch { /* renamed, or never created */ } }
     const a = statSync(dst, { bigint: true });
-    recordOwn(plan.id, `${a.dev}:${a.ino}`, cur.folder, W.folder);
+    recordOwn(plan.id, a, cur.folder, W.folder);
     return true;
   }
 
@@ -723,7 +728,7 @@ function run(group, o, rep) {
     try {
       if (!writeStamped(tmp, exp.text, W)) { note(plan.id, `${F}: ${STAMP}; next pass`); return STAMP; }
       linkSync(tmp, dst);
-      try { const t = statSync(dst, { bigint: true }); recordOwn(plan.id, `${t.dev}:${t.ino}`, F, W.folder); } catch { /* recorded next time */ }
+      try { recordOwn(plan.id, statSync(dst, { bigint: true }), F, W.folder); } catch { /* recorded next time */ }
       return true;
     } catch (e) {
       if (e.code === 'EEXIST') { note(plan.id, `${F}: name appeared meanwhile; next pass`); return false; }

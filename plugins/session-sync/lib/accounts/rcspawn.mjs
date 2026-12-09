@@ -34,7 +34,7 @@
 import { readFileSync, readdirSync, statSync, openSync, closeSync, writeSync, ftruncateSync, fsyncSync, copyFileSync, mkdirSync, existsSync, constants as FS } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig, rcSettings } from '../config.mjs';
-import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { readSignedIn, lockfilePresent } from './appstate.mjs';
 import { makeForeign, acctAt } from './rclinks.mjs';
@@ -175,10 +175,17 @@ export function spawnPlan(ctx, o = {}) {
 
 /* ------------------------------------------------------------------ repair (the app is stopped) */
 
-/** Write bytes over a file in place: open r+, write at 0, truncate. The inode, and so every hard link, stays. */
-export function overwriteInPlace(file, buf) {
+/**
+ * Write bytes over a file in place: open r+, write at 0, truncate. The inode, and so every hard link, stays. The mtime and size change, so
+ * `after(file)` runs once the write is done (or failed part way): the caller brings the identity recorded for that inode up to date, and our
+ * own copy keeps counting as ours (state.mjs refreshRecordedIdentity).
+ */
+export function overwriteInPlace(file, buf, after = null) {
   const fd = openSync(file, 'r+');
-  try { writeSync(fd, buf, 0, buf.length, 0); ftruncateSync(fd, buf.length); try { fsyncSync(fd); } catch { /* best effort */ } } finally { closeSync(fd); }
+  try { writeSync(fd, buf, 0, buf.length, 0); ftruncateSync(fd, buf.length); try { fsyncSync(fd); } catch { /* best effort */ } } finally {
+    closeSync(fd);
+    if (after) { try { after(file); } catch { /* advisory */ } }
+  }
 }
 
 const parseText = (text) => JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -224,10 +231,10 @@ function editTarget(t, o) {
     if (!readFileSync(backupFile).equals(raw)) return { status: 'failed', detail: `the backup ${backupFile} does not match the record; nothing was changed` };
     if (!o.stopped()) return { status: 'failed', detail: `the app started; nothing was written (backup ${backupFile})` };
     const out = Buffer.from(serializeJson(rec, fmt), 'utf8');
-    try { overwriteInPlace(t.path, out); }
+    try { overwriteInPlace(t.path, out, o.afterWrite); }
     catch (e) {   // a write that threw may have left a partial record: put the backup bytes back
       let restored = 'restored from the backup';
-      try { overwriteInPlace(t.path, raw); } catch (e2) { restored = `RESTORE FAILED (${e2.message}): copy ${backupFile} over ${t.path} by hand`; }
+      try { overwriteInPlace(t.path, raw, o.afterWrite); } catch (e2) { restored = `RESTORE FAILED (${e2.message}): copy ${backupFile} over ${t.path} by hand`; }
       return { status: 'failed', detail: `the write failed (${e?.message ?? e}); ${restored}` };
     }
     const problems = [];
@@ -243,7 +250,7 @@ function editTarget(t, o) {
     }
     if (problems.length) {
       let restored = 'restored from the backup';
-      try { overwriteInPlace(t.path, raw); } catch (e) { restored = `RESTORE FAILED (${e.message}): copy ${backupFile} over ${t.path} by hand`; }
+      try { overwriteInPlace(t.path, raw, o.afterWrite); } catch (e) { restored = `RESTORE FAILED (${e.message}): copy ${backupFile} over ${t.path} by hand`; }
       return { status: 'failed', detail: `${problems.join('; ')}; ${restored}` };
     }
     return { status: 'edited' };
@@ -263,13 +270,15 @@ export function applySpawnFix(ctx, plan, o = {}) {
   if (!stopped()) { res.status = 'refused_app_running'; res.pending = plan.flagged.map((s) => ({ id: s.id, title: s.title })); log('rc-spawn: refused, the app is not stopped'); return res; }
   const backupDir = accPath(ctx, 'rc-restore', 'backup', stamp(now));
   const used = new Set();
+  // the edit is in place (same inode, new mtime and size): the identity recorded for that inode follows it (`o.state`: a pass's own state, which it saves itself)
+  const afterWrite = (file) => refreshRecordedIdentity(ctx, file, { state: o.state });
   let appStarted = false;
   for (const s of plan.flagged) {
     if (appStarted || !stopped()) { appStarted = true; res.status = 'partial'; res.pending.push({ id: s.id, title: s.title }); continue; }
     let bad = null; let edited = 0;
     for (const t of s.targets) {
       if (!stopped()) { appStarted = true; bad = 'the app started'; break; }
-      const r = editTarget(t, { now, backupDir, used, stopped });
+      const r = editTarget(t, { now, backupDir, used, stopped, afterWrite });
       if (r.status === 'failed' || r.status === 'skipped') { bad = r.detail ?? r.status; log(`rc-spawn: ${short(s.id)}: ${r.status}: ${r.detail}`); break; }
       if (r.status === 'edited') edited++;
     }
@@ -310,7 +319,7 @@ export function spawnFixCore(ctx, o = {}) {
     if (!apply) { res.pending = plan.flagged.map((s) => ({ id: s.id, title: s.title })); }
     else {
       plan.foreignCheck?.flush();   // a link first seen now is dated by when it was first seen (a cache; never on a read-only pass)
-      const a = applySpawnFix(ctx, plan, { now: o.now, stopped: o.stopped, log: o.log });
+      const a = applySpawnFix(ctx, plan, { now: o.now, stopped: o.stopped, log: o.log, state: o.state });
       Object.assign(res, { status: a.status, fixed: a.fixed, failed: a.failed, pending: a.pending, backupDir: a.backupDir });
       if (a.fixed.length) recordFixed(ctx, a.fixed, o.now ?? ctx.now());
     }

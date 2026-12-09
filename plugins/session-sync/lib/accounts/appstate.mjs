@@ -397,20 +397,39 @@ export function heldSinceOf(state, acct, appStartedAtMs = 0) {
 }
 
 /**
+ * Does an entry still match the identity recorded with its inode ({m: mtime ns as a string, s: size})? Pure. Nothing recorded (null, or state an older
+ * version wrote): nothing to compare, the inode alone decides, as it always did. Anything recorded must match: an entry that lacks the field
+ * (no mtimeNs or size given) or a malformed record does not match, which is the safe side (the copy is not taken for ours).
+ * @param {{m?:string, s?:number}|null|undefined} rec
+ * @param {{mtimeNs?:bigint|string, size?:number}} e
+ */
+export function identityHolds(rec, e) {
+  const has = (v) => v !== undefined && v !== null;
+  if (!rec || typeof rec !== 'object' || (!has(rec.m) && !has(rec.s))) return true;
+  if (has(rec.m) && (!has(e.mtimeNs) || String(e.mtimeNs) !== String(rec.m))) return false;
+  if (has(rec.s) && (!has(e.size) || Number(e.size) !== Number(rec.s))) return false;
+  return true;
+}
+
+/**
  * Is this record name (in a folder that is neither loaded nor cooling) a parked session's file? Pure.
  *   - `state.held[id][folder] === ino`: seen as held before (S3: a link another folder took to it does not end the hold, nlink is not used);
- *   - else not an inode a pass of ours left there (`state.records[id].ino`), alone (nlink 1) and written after the folder was unloaded.
- * 0.5.16: an inode that a link of ours produced (`own`: the inodes rectify recorded at the moment of each link) is never a parked
+ *   - else not a copy a pass of ours left there (`state.records[id].ino` with its recorded mtime and size), alone (nlink 1) and written after the folder was unloaded.
+ * 0.5.16: a copy that a link of ours produced (`own`: the links rectify recorded at the moment of each link) is never a parked
  * session's, whatever its link count; and a recorded hold ends when the write is no later than the start of held time (a switch-time save).
- * @param {{id:string, folder:string, inoKey:string, nlink:number, mtimeMs:number}} e
- * @param {Iterable<string>} [own] inode keys of recent links of ours for this id
+ * 0.9.0: an inode number alone never makes a copy ours. A file system may reuse the number of a copy of ours that a parked session replaced, for that
+ * session's next save. A copy is ours only when its inode AND the mtime and size recorded with it match; a mismatch is not ours and falls to the
+ * held test. A record without them (state an older version wrote) keeps the inode-only test.
+ * @param {{id:string, folder:string, inoKey:string, nlink:number, mtimeMs:number, mtimeNs?:bigint, size?:number}} e
+ * @param {Iterable<string|{ino:string, m?:string, s?:number}>} [own] recent links of ours for this id: inode keys (inode only) or own-links entries (with mtime and size)
  */
 export function nameIsHeld(state, e, appStartedAtMs = 0, own = null) {
-  if (own && (own instanceof Set ? own.has(e.inoKey) : [...own].includes(e.inoKey))) return false;
+  if (own) for (const x of own) { if (typeof x === 'string' ? x === e.inoKey : (x?.ino === e.inoKey && identityHolds(x, e))) return false; }
   const since = heldSinceOf(state, String(e.folder).split('/')[0], appStartedAtMs);
   if (state.held?.[e.id]?.[e.folder] === e.inoKey) return e.mtimeMs > since;
-  const ours = state.records?.[e.id]?.ino;
-  return ours !== e.inoKey && e.nlink === 1 && e.mtimeMs > since;
+  const rec = state.records?.[e.id];
+  const ours = rec?.ino === e.inoKey && identityHolds(rec.inoIdent, e);
+  return !ours && e.nlink === 1 && e.mtimeMs > since;
 }
 
 /** When the next cooling period ends (ms), or 0 when none is running. */

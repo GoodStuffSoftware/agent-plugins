@@ -129,7 +129,7 @@ function runFull(ctx, o, { state, app, group }, rep) {
     rep.memory = mergeCoworkMemory(group, common);
     // sessions started from claude.ai under another account (a switch left their Remote Control spawn pointing at the old org): detached now,
     // while the app is stopped and the pass holds the lock (rcspawn.mjs; rcRestore.spawnFix 'off' skips it; never throws)
-    rep.spawn = spawnFixCore(ctx, { acct: app.signedIn, apply: true, log: o.log, spawnFix: o.spawnFix });
+    rep.spawn = spawnFixCore(ctx, { acct: app.signedIn, apply: true, log: o.log, spawnFix: o.spawnFix, state });   // state: its in-place edits bring the recorded identity up to date in this pass's own state
 
     state.linked = true;
     state.group = keys;
