@@ -63,7 +63,7 @@ export const claudeEnv = (configDir, base = process.env) => ({ ...base, CLAUDE_C
 export const SAFE_SHIM = /^[A-Za-z]:[\\/][^"%&|<>^!\r\n\0]+$/;   // an absolute drive path (spaces allowed: it is quoted)
 // 0.8.1: what cannot be made safe inside a cmd.exe double-quoted word: a quote (cannot be escaped), % (expands even in quotes), a control character.
 // Space, ? = & # ^ | < > ! and the rest are literal inside quotes, so they pass.
-export const UNSAFE_CMD_ARG = /["%\x00-\x1f]/;
+export const UNSAFE_CMD_ARG = /["%\x00-\x1f]|\\$/;   // also a trailing backslash: it would escape the closing quote for the CRT
 
 /** Resolve an npm claude.cmd shim to what it runs, so no shell is needed: the native claude.exe, else node plus cli.js, from the package beside the shim. */
 export function resolveShim(shim, exists = existsSync) {
@@ -92,8 +92,8 @@ export function spawnPlan(c, args) {
   if (r) return { cmd: r.cmd, argv: [...r.pre, ...args] };
   const bad = args.find((a) => UNSAFE_CMD_ARG.test(a));
   if (!SAFE_SHIM.test(c.shim)) return { error: 'refused: the claude shim path holds a character that is not safe for cmd.exe' };
-  if (bad !== undefined) return { error: `refused: argument ${describeArg(bad)} holds a quote, percent sign or control character, which is not safe for cmd.exe` };
-  return { cmd: c.cmd, argv: ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`], windowsVerbatimArguments: true };
+  if (bad !== undefined) return { error: `refused: argument ${describeArg(bad)} holds a quote, percent sign, trailing backslash or control character, which is not safe for cmd.exe` };
+  return { cmd: c.cmd, argv: ['/d', '/v:off', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`], windowsVerbatimArguments: true };
 }
 
 /**

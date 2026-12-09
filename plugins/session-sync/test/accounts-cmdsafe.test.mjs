@@ -8,7 +8,7 @@ import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, rmSync, mkdirSync, existsSync, mkdtempSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runClaude, spawnPlan, resolveShim, claudeCommand } from '../lib/accounts/localentries.mjs';
 import { addWeb } from '../lib/accounts/webadd.mjs';
@@ -29,7 +29,6 @@ function fake() {
 }
 
 const NAME = 'Grocery Run';
-const URL_Q = 'https://grocery-run.example.test/mcp?a=1&b=two%20words&c=x#frag';
 
 test('a name with a space and a url with ? = & % # pass through a .cmd shim to claude intact', winOnly, async () => {
   const f = fake();
@@ -59,7 +58,7 @@ test('injection characters & | ^ in a name or url run nothing extra and arrive i
 });
 
 test('a quote, a percent sign or a control character is refused, naming the connector and never the url', winOnly, async () => {
-  for (const bad of ['a" & echo pwned > pwned.txt & "', 'a%PATH%b', 'a\nb', 'a\0b']) {
+  for (const bad of ['a" & echo pwned > pwned.txt & "', 'a%PATH%b', 'dir\\', 'a\nb', 'a\0b']) {
     const f = fake();
     const r = await runClaude(['mcp', 'add', bad, 'https://secret-host.example.test/mcp'], { claude: f.shim, cwd: f.d });
     assert.equal(r.ok, false);
@@ -78,7 +77,9 @@ test('a quote, a percent sign or a control character is refused, naming the conn
 test('spawnPlan: a shim with the native claude.exe or node + cli.js beside it is spawned with no shell, every argument raw', () => {
   const exe = 'C:/n/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe';
   const have = (set) => (p) => set.includes(String(p).replace(/\\/g, '/'));
-  assert.deepEqual(resolveShim('C:/n/npm/claude.cmd', have([exe])), { cmd: exe.replace(/\//g, '\\'), pre: [] });
+  const got = resolveShim('C:/n/npm/claude.cmd', have([exe]));
+  assert.equal(normalize(got.cmd), normalize(exe));
+  assert.deepEqual(got.pre, []);
   const js = resolveShim('C:/n/npm/claude.cmd', have(['C:/n/npm/node_modules/@anthropic-ai/claude-code/cli.js']));
   assert.equal(js.cmd, process.execPath);
   assert.equal(js.pre.length, 1);
@@ -93,7 +94,7 @@ test('a real shim resolved to a target runs with no shell: even a quote in a nam
   const f = fake();
   // lay out npm's package beside the shim: node.exe is the test's own, cli.js is the fake
   const pkg = join(f.d, 'node_modules', '@anthropic-ai', 'claude-code'); mkdirSync(pkg, { recursive: true });
-  writeFileSync(join(pkg, 'cli.js'), readFileSync(f.script, 'utf8'));
+  writeFileSync(join(pkg, 'cli.mjs'), readFileSync(f.script, 'utf8'));
   const args = ['mcp', 'add', 'Grocery "Run" 100%', 'https://a.test/x?y=1&z=2'];
   const r = await runClaude(args, { claude: f.shim, cwd: f.d });
   assert.equal(r.ok, true, r.error ?? r.stderr);
