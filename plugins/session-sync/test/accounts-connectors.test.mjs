@@ -23,13 +23,31 @@ const HOUR = 3600_000;
 const iso = (ms) => new Date(ms).toISOString();
 const keyOf = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
 
-function world() {
+function world({ settled = true } = {}) {
   const r = makeRoot('conn');
   const projects = join(r.root, 'projects');
   mkdirSync(projects, { recursive: true });
   const folder = addFolder(r.store, ME, ORG);
   r.ctx.setNow(SWITCH + HOUR);
-  return { ...r, projects, folder, n: 0, tasks: [] };
+  const w = { ...r, projects, folder, n: 0, tasks: [] };
+  // 0.9.1: a check compares with the account's settled connector set captured after the switch; by default both accounts have one with only an unrelated connector
+  if (settled) { settle(w, ME, [OTHER_CONN]); settle(w, OTHER, [OTHER_CONN]); }
+  return w;
+}
+
+const OTHER_CONN = { name: 'Unrelated Docs', url: 'https://docs.example.test/mcp', uuid: '99999999-0000-4000-8000-000000000009' };
+
+/** Write (or replace) the stored connector set of `acct`: what the app captured once its sign-in settled. */
+function settle(w, acct, connectors, { at = SWITCH + 5 * 60_000, settled = true, withheld = false } = {}) {
+  const file = join(w.acc, 'connector-sets.json');
+  const cur = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { v: 1, cursor: null, accounts: {} };
+  cur.accounts[acct] = { org: ORG, capturedAt: iso(at), eventAt: iso(at), sessionId: 'local_x', serverCount: connectors.length, settled, withheld, intervalStart: iso(SWITCH), connectors };
+  writeFileSync(file, JSON.stringify(cur));
+}
+
+/** Write the stored waivers: [{account, name}] (a name waiver covers that connector by name). */
+function waive(w, list) {
+  writeFileSync(join(w.acc, 'connector-waivers.json'), JSON.stringify({ v: 1, waivers: list.map((x) => ({ account: x.account ?? '*', key: `name:${x.name.toLowerCase()}`, name: x.name, since: iso(SWITCH), reason: 'covered by another connector' })) }));
 }
 
 /** An enabled task, with a prompt file in the temp dir that holds `prompt`. */
@@ -71,7 +89,7 @@ const tool = (u, t) => `mcp__${u}__${t}`;
 const GM = ['search_threads', 'get_thread', 'create_draft'].map((t) => tool(GMAIL, t));
 const GR = ['grocery_search', 'grocery_price_check'].map((t) => tool(GROCERY, t));
 const BASE = ['Bash', 'Read'];
-const check = (w, o = {}) => connectorCheck(w.ctx, { projects: w.projects, ...o });
+const check = (w, o = {}) => connectorCheck(w.ctx, { projects: w.projects, to: ME, ...o });
 const snapshot = (w) => JSON.stringify([readdirSync(w.acc).sort(), existsSync(noticeFile(w.ctx))]);
 
 test('C1 a connector the pre-switch run called and the post-switch run lacks is flagged as missing', () => {
@@ -218,6 +236,7 @@ test('C8 alerts are written once per switch and task: toast, notice file, and th
   run(w, 'grocery-run-price-check', { at: SWITCH2 - HOUR, avail: [...BASE, ...GR], called: [GR[1]] });
   run(w, 'grocery-run-price-check', { at: SWITCH2 + 60_000, avail: BASE });
   w.ctx.setNow(SWITCH2 + HOUR);
+  settle(w, OTHER, [OTHER_CONN], { at: SWITCH2 + 5 * 60_000 });   // the account switched to has a settled set captured after this switch
   check(w, { toast });
   assert.equal(toasts.length, 2);
   assert.match(takeConnectorReport(w.ctx), /grocery-run-price-check/);

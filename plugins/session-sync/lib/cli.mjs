@@ -888,7 +888,7 @@ function connectorCheckCommand(ctx, args) {
   }
   if (args.includes('--background')) {   // started by the SessionStart hook, hidden and detached: the full check, one at a time, reported through the toast and notice file
     const b = backgroundConnectorCheck(ctx, { toast: connectorToast, log, throttleMs: HOOK_THROTTLE_MS });
-    emit({ ok: b.reason !== 'error', command: 'connector-check', background: true, ran: !!b.ran, reason: b.reason ?? null, flagged: b.flagged ?? [], pending: b.pending ?? [], retired: b.retired ?? null }, [b.ran ? `Background check done: ${b.flagged.length} flagged, ${b.pending.length} pending${b.dropped ? ' (dropped: a newer switch was recorded)' : ''}.` : `Background check did not run: ${b.reason}.`]);
+    emit({ ok: b.reason !== 'error', command: 'connector-check', background: true, ran: !!b.ran, reason: b.reason ?? null, flagged: b.flagged ?? [], unconfirmed: b.unconfirmed ?? [], pending: b.pending ?? [], retired: b.retired ?? null }, [b.ran ? `Background check done: ${b.flagged.length} flagged, ${b.unconfirmed?.length ?? 0} unconfirmed, ${b.pending.length} pending${b.dropped ? ' (dropped: a newer switch was recorded)' : ''}.` : `Background check did not run: ${b.reason}.`]);
     return 0;
   }
   const r = connectorCheck(ctx, { since, dryRun: dry, toast: connectorToast, log });
@@ -900,12 +900,16 @@ function connectorCheckCommand(ctx, args) {
   for (const t of r.tasks) {
     if (t.status === 'pending') { lines.push(`pending  ${t.taskId} (no run since the switch yet)`); continue; }
     if (t.status === 'ok') { lines.push(`ok       ${t.taskId}${t.findings.length ? ' (a connector moved to another id; the prompt does not hardcode it)' : ''}`); continue; }
+    if (t.status === 'unconfirmed') {   // 0.9.1: the account's connector list has not settled since the switch, so this is a suspect, not a fact
+      for (const f of t.findings.filter((x) => x.kind !== 'moved')) lines.push(`UNCONFIRMED  ${t.taskId}: ${f.name} (${f.uuid}) was not seen on the new account yet; its connector list has not settled since the switch`);
+      continue;
+    }
     for (const f of t.findings.filter((x) => x.kind !== 'moved')) {
       lines.push(f.kind === 'different-id' ? `FLAGGED  ${t.taskId}: ${f.name} is available under a different id (${f.alt}); the prompt hardcodes ${f.uuid}` : `FLAGGED  ${t.taskId}: ${f.name} (${f.uuid}) is not connected on the new account`);
     }
   }
-  lines.push(`${r.flagged.length} flagged, ${r.pending.length} pending${r.retired ? `; marker retired (${r.retired})` : ''}.`);
-  emit({ ok: true, command: 'connector-check', dryRun: dry, switchAt: r.switchAt, from: r.from, to: r.to, flagged: r.flagged, pending: r.pending, retired: r.retired, tasks: r.tasks }, lines);
+  lines.push(`${r.flagged.length} flagged, ${r.unconfirmed?.length ?? 0} unconfirmed, ${r.pending.length} pending${r.retired ? `; marker retired (${r.retired})` : ''}.`);
+  emit({ ok: true, command: 'connector-check', dryRun: dry, switchAt: r.switchAt, from: r.from, to: r.to, flagged: r.flagged, unconfirmed: r.unconfirmed ?? [], pending: r.pending, retired: r.retired, tasks: r.tasks }, lines);
   return 0;
 }
 

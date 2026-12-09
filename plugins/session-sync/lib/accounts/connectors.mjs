@@ -18,6 +18,11 @@
  *   flags   connector-flags.json: what the check found, kept after the marker retires; feeds the notice file and the once-only context line.
  *   notice  CONNECTORS-MISSING.md in the session-sync state directory (the parent of the accounts folder).
  *
+ * 0.9.1: the first run after a switch lists the tools of an account whose connectors are still arriving, so what it lacks is only a suspect. A suspect
+ * is dropped when the account's waivers cover it (connsets.mjs `waive`) or when the account's settled connector set captured after the switch lists it;
+ * with no such set it is 'unconfirmed' (worded as such, no toast). Stored flags are re-judged at every home check and every context take
+ * (reconcileFlags), so an open item clears once the set or a waiver covers it.
+ *
  * Connectors that matter for a task: the ones its pre-switch run called (tool_use names mcp__<uuid>__<tool>) plus every connector uuid
  * written in its prompt file. A connector is missing when none of its tools is available in the post-switch run. When its tool names are
  * available under another uuid (connector uuids differ between accounts), that is only reported when the prompt hardcodes the old uuid.
@@ -32,6 +37,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { listFolders } from './folders.mjs';
+import { readSets, readWaivers, connectorKey, waiverMatches } from './connsets.mjs';
 import { claudeHome } from '../paths.mjs';
 
 const CLI_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
@@ -246,17 +252,113 @@ function collectRuns(folders, wanted, loMs, hiMs, into, seen) {
   }
 }
 
+/* ------------------------------------------------------------------ settled set and waivers (0.9.1) */
+
+const lowerStr = (s) => (typeof s === 'string' ? s.toLowerCase() : '');
+
+/**
+ * 0.9.1: the connector set of `acct` as the app captured it AFTER the switch and let settle (connsets.mjs: settled, not withheld, event at or after the
+ * switch), or null. A run's own tool list is taken in the first minutes after a sign-in, when the account's connectors are still arriving, so it is no
+ * proof that a connector is missing; this set is.
+ */
+export function settledSetAfter(sets, acct, switchMs) {
+  const e = acct ? sets?.accounts?.[lowerStr(acct)] : null;
+  if (!e || !e.settled || e.withheld) return null;
+  const at = Date.parse(e.eventAt);
+  return Number.isFinite(at) && Number.isFinite(switchMs) && at >= switchMs ? e : null;
+}
+
+/** The stored connector (name, url, uuid) a finding stands for: by uuid in the account switched from, then any account, then by name. Null when no set knows it. */
+function knownConnector(sets, f, from) {
+  const id = lowerStr(f.uuid); const nm = lowerStr(f.name);
+  const pools = [];
+  if (from && sets?.accounts?.[lowerStr(from)]) pools.push(sets.accounts[lowerStr(from)]);
+  for (const [a, e] of Object.entries(sets?.accounts ?? {})) if (a !== lowerStr(from)) pools.push(e);
+  for (const key of ['uuid', 'name']) {
+    for (const p of pools) {
+      const hit = p.connectors.find((c) => (key === 'uuid' ? !!id && lowerStr(c.uuid) === id : !!nm && lowerStr(c.name) === nm));
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * 0.9.1: re-judge the alert findings of one task against what is known now. env: { sets, waivers } (readSets / readWaivers results).
+ * A 'missing' finding is dropped when the account's waivers cover it (the person said another connector stands in for it) or when the account's
+ * settled post-switch set lists it (by uuid, by the same URL or by the same name). Other kinds ('different-id': the prompt hardcodes an id) stay.
+ * Returns { alerts: the findings that remain, state: 'clear' | 'confirmed' | 'unconfirmed' } where 'unconfirmed' means a 'missing' finding remains
+ * and no settled post-switch set exists yet, so nothing says the connector is really gone. Pure.
+ */
+export function judgeFindings(findings, { acct, from, switchMs, env }) {
+  const set = settledSetAfter(env.sets, acct, switchMs);
+  const alerts = [];
+  for (const f of (findings ?? []).filter((x) => x && x.kind !== 'moved')) {
+    if (f.kind !== 'missing') { alerts.push(f); continue; }
+    const known = knownConnector(env.sets, f, from);
+    const cand = known ?? { name: f.name, url: null, uuid: f.uuid };
+    if (env.waivers.some((w) => waiverMatches(w, { ...cand, name: cand.name ?? f.name }, acct))) continue;
+    if (set && set.connectors.some((c) => connectorKey(c) === connectorKey(cand) || (!!f.uuid && lowerStr(c.uuid) === lowerStr(f.uuid)) || (!!f.name && lowerStr(c.name) === lowerStr(f.name)))) continue;
+    alerts.push(f);
+  }
+  const needsSet = alerts.some((f) => f.kind === 'missing');
+  return { alerts, state: !alerts.length ? 'clear' : (needsSet && !set ? 'unconfirmed' : 'confirmed') };
+}
+
+const readEnv = (ctx) => ({ sets: readSets(ctx), waivers: readWaivers(ctx) });
+
+/**
+ * 0.9.1: re-evaluate the stored flags (connector-flags.json) against the current settled set and waivers. A task whose findings are all covered is
+ * dropped; one that is still open keeps only what remains, marked `unconfirmed` while no settled post-switch set exists. With `persist` the flags file
+ * and the notice file are rewritten (or both removed when nothing is left), unless a newer switch replaced the flags meanwhile. Returns the (updated)
+ * flags or null; never throws.
+ */
+export function reconcileFlags(ctx, { persist = false } = {}) {
+  try {
+    const flags = readJson(flagsFile(ctx), null);
+    if (!flags?.tasks || typeof flags.tasks !== 'object') return null;
+    const env = readEnv(ctx);
+    const switchMs = Date.parse(flags.switchAt);
+    let changed = false;
+    for (const [id, t] of Object.entries(flags.tasks)) {
+      const j = judgeFindings(t?.findings, { acct: flags.to, from: flags.from, switchMs, env });
+      if (!j.alerts.length) { delete flags.tasks[id]; changed = true; continue; }
+      const unconfirmed = j.state === 'unconfirmed';
+      const prior = (t.findings ?? []).filter((x) => x && x.kind !== 'moved');
+      if (prior.length !== j.alerts.length || !!t.unconfirmed !== unconfirmed) {
+        flags.tasks[id] = { ...t, findings: [...(t.findings ?? []).filter((x) => x && x.kind === 'moved'), ...j.alerts], unconfirmed };
+        changed = true;
+      }
+    }
+    if (changed && persist) {
+      const cur = readJson(flagsFile(ctx), null);
+      if (cur && cur.switchAt === flags.switchAt) {
+        if (Object.keys(flags.tasks).length) {
+          writeJsonAtomic(flagsFile(ctx), flags);
+          try { mkdirSync(dirname(noticeFile(ctx)), { recursive: true }); writeFileSync(noticeFile(ctx), noticeText(flags)); } catch { /* the notice is a courtesy */ }
+        } else {
+          for (const f of [flagsFile(ctx), noticeFile(ctx)]) { try { unlinkSync(f); } catch { /* none */ } }
+        }
+      }
+    }
+    return flags;
+  } catch { return null; }
+}
+
 /* ------------------------------------------------------------------ the check */
 
 /**
  * Check the tasks of a marker that are not yet checked. Read only, no time budget (it runs in the background process, never in the hook).
- * Returns { results: [{taskId, status: 'pending'|'ok'|'flagged', findings}], enabled }. Only a task with a decided result (ok or flagged) counts as
- * checked; a task with no run since the switch, or a run whose tool list is not written yet, stays pending.
- * o: { projects }
+ * Returns { results: [{taskId, status: 'pending'|'ok'|'flagged'|'unconfirmed', findings}], enabled }. Only a task with a decided result (ok, flagged or
+ * unconfirmed) counts as checked; a task with no run since the switch, or a run whose tool list is not written yet, stays pending. 'unconfirmed' (0.9.1):
+ * a connector looks missing but the account's settled post-switch set is not known yet; the stored flags are re-judged by reconcileFlags later.
+ * o: { projects, to (the account switched to, when the marker has none) }
  */
 export function checkTasks(ctx, marker, o = {}) {
   const projects = o.projects ?? join(claudeHome(), 'projects');
   const sinceMs = Date.parse(marker.switchAt);
+  const acct = marker.to ?? o.to ?? null;
+  const env = readEnv(ctx);
   const folders = ctx.store ? listFolders(ctx.store) : [];
   const tasks = enabledTasks(folders);
   const wanted = new Set([...tasks.keys()].filter((id) => !marker.checked?.[id]));
@@ -283,9 +385,12 @@ export function checkTasks(ctx, marker, o = {}) {
     for (const pre of pres) { const sc = scanTranscript(pre.file, { wantCalls: true }); scan.called.push(...sc.called); scan.avail.push(...(sc.avail ?? [])); preNames = { ...pre.r.names, ...preNames }; }
     let prompt = '';
     try { const fp = tasks.get(id)?.filePath; if (typeof fp === 'string') prompt = readFileSync(fp, 'utf8'); } catch { /* no prompt file */ }
-    const findings = compareTask({ called: scan.called, preAvail: scan.avail ?? [], postAvail: post.get(id).avail, prompt, names: { ...preNames, ...post.get(id).run.names } });
-    const alerts = findings.filter((f) => f.kind !== 'moved');
-    results.push({ taskId: id, status: alerts.length ? 'flagged' : 'ok', findings, displayName: tasks.get(id)?.displayName ?? null });
+    const raw = compareTask({ called: scan.called, preAvail: scan.avail ?? [], postAvail: post.get(id).avail, prompt, names: { ...preNames, ...post.get(id).run.names } });
+    // 0.9.1: the run's tool list was taken right after the sign-in, before the account's connectors had all arrived, so it only nominates suspects.
+    // They are judged against the waivers and the account's settled post-switch set; with no such set a suspect is 'unconfirmed', not a fact
+    const j = judgeFindings(raw, { acct, from: marker.from, switchMs: sinceMs, env });
+    const findings = [...raw.filter((f) => f.kind === 'moved'), ...j.alerts];
+    results.push({ taskId: id, status: j.state === 'clear' ? 'ok' : j.state === 'unconfirmed' ? 'unconfirmed' : 'flagged', findings, displayName: tasks.get(id)?.displayName ?? null });
   }
   return { results, enabled: [...tasks.keys()] };
 }
@@ -299,19 +404,35 @@ function findingText(f, acct) {
   return `${f.name} (${f.uuid}): not connected on ${acct}. Fix: connect ${f.name} on ${acct}, or switch back.`;
 }
 
+function unconfirmedText(f, acct) {
+  if (f.kind === 'different-id') return findingText(f, acct);
+  return `${f.name} (${f.uuid}): not seen on ${acct} yet, and its connector list has not settled since the switch. Unconfirmed: check Settings, Connectors at claude.ai, or wait for the next \`home check\`.`;
+}
+
 /** The notice file text. Pure. */
 export function noticeText(flags) {
   const acct = acctLabel(flags.to);
+  const entries = Object.entries(flags.tasks ?? {});
+  const sure = entries.filter(([, t]) => !t.unconfirmed);
+  const unsure = entries.filter(([, t]) => t.unconfirmed);
   const lines = [
-    '# Connectors missing after the account switch', '',
-    `The app switched${flags.from ? ` from account ${short(flags.from)}` : ''} to ${acct} at ${flags.switchAt}. These scheduled tasks use a connector that run no longer has, so they fail silently.`,
+    `# ${sure.length ? 'Connectors missing' : 'Connectors possibly missing (unconfirmed)'} after the account switch`, '',
+    `The app switched${flags.from ? ` from account ${short(flags.from)}` : ''} to ${acct} at ${flags.switchAt}.`,
+    ...(sure.length ? ['The tasks under "Confirmed" use a connector that account does not have (its settled connector list lacks it), so they fail silently.'] : []),
+    ...(unsure.length ? ['The tasks under "Unconfirmed" used a connector before the switch that the first run after it did not see. That account\'s connector list had not settled yet, so this may be a false alarm. The next `home check` re-judges each entry: it is dropped if the list shows the connector (or a waiver covers it) and becomes confirmed if the list lacks it.'] : []),
     'session-sync rewrites this file when a check finds something new. Delete it once everything is fixed.', '',
   ];
-  for (const [id, t] of Object.entries(flags.tasks ?? {})) {
-    lines.push(`## ${id}${t.displayName ? ` (${t.displayName})` : ''}`, '');
-    for (const f of t.findings.filter((x) => x.kind !== 'moved')) lines.push(`- ${findingText(f, acct)}`);
-    lines.push('');
-  }
+  const section = (title, list, text) => {
+    if (!list.length) return;
+    lines.push(`## ${title}`, '');
+    for (const [id, t] of list) {
+      lines.push(`### ${id}${t.displayName ? ` (${t.displayName})` : ''}`, '');
+      for (const f of t.findings.filter((x) => x.kind !== 'moved')) lines.push(`- ${text(f)}`);
+      lines.push('');
+    }
+  };
+  section('Confirmed', sure, (f) => findingText(f, acct));
+  section('Unconfirmed', unsure, (f) => unconfirmedText(f, acct));
   return lines.join('\n');
 }
 
@@ -341,9 +462,9 @@ export function connectorCheck(ctx, o = {}) {
       marker = readConnectorMarker(ctx);
       if (!marker) return { ran: false, reason: 'no-marker' };
     }
-    const { results, enabled } = checkTasks(ctx, marker, { projects: o.projects });
+    const { results, enabled } = checkTasks(ctx, marker, { projects: o.projects, to: o.to });
     if (typeof o.afterScan === 'function') o.afterScan();
-    const rep = { ran: true, dryRun: !!o.dryRun, switchAt: marker.switchAt, from: marker.from, to: marker.to, tasks: results, flagged: results.filter((r) => r.status === 'flagged').map((r) => r.taskId), pending: results.filter((r) => r.status === 'pending').map((r) => r.taskId), retired: null };
+    const rep = { ran: true, dryRun: !!o.dryRun, switchAt: marker.switchAt, from: marker.from, to: marker.to, tasks: results, flagged: results.filter((r) => r.status === 'flagged').map((r) => r.taskId), unconfirmed: results.filter((r) => r.status === 'unconfirmed').map((r) => r.taskId), pending: results.filter((r) => r.status === 'pending').map((r) => r.taskId), retired: null };
     const checkedNow = results.filter((r) => r.status !== 'pending');   // only a decided result (flagged or ok) counts as checked
     const allDone = enabled.length > 0 && enabled.every((id) => marker.checked?.[id] || checkedNow.some((r) => r.taskId === id));
     const expired = nowMs - Date.parse(marker.createdAt) >= EXPIRE_MS;
@@ -354,13 +475,18 @@ export function connectorCheck(ctx, o = {}) {
     const newer = () => { if (ephemeral) return false; const c = readConnectorMarker(ctx); return !c || c.switchAt !== marker.switchAt; };
     if (newer()) { rep.retired = null; rep.dropped = 'newer-switch'; log('connector check: a newer switch was recorded meanwhile; this result is dropped'); return rep; }
     // alerts: the flags file keeps the findings (it outlives the marker), the notice file is written from it
+    // 0.9.1: an unconfirmed task is kept in the flags too (marked, worded as unconfirmed, no toast); reconcileFlags settles it once the set is known
     const flagged = results.filter((r) => r.status === 'flagged');
-    if (flagged.length) {
+    const open = results.filter((r) => r.status === 'flagged' || r.status === 'unconfirmed');
+    if (open.length) {
       const old = readJson(flagsFile(ctx), null);
-      const flags = old && old.switchAt === marker.switchAt ? old : { v: 1, switchAt: marker.switchAt, from: marker.from, to: marker.to, tasks: {} };
-      for (const r of flagged) flags.tasks[r.taskId] = { displayName: r.displayName, findings: r.findings, at: iso(nowMs) };
+      const flags = old && old.switchAt === marker.switchAt ? old : { v: 1, switchAt: marker.switchAt, from: marker.from, to: marker.to ?? o.to ?? null, tasks: {} };
+      for (const r of open) flags.tasks[r.taskId] = { displayName: r.displayName, findings: r.findings, at: iso(nowMs), unconfirmed: r.status === 'unconfirmed' };
       writeJsonAtomic(flagsFile(ctx), flags);
       try { mkdirSync(dirname(noticeFile(ctx)), { recursive: true }); writeFileSync(noticeFile(ctx), noticeText(flags)); } catch (e) { log(`connector check: the notice file was not written: ${e?.message ?? e}`); }
+    }
+    if (open.length || existsSync(flagsFile(ctx))) reconcileFlags(ctx, { persist: true });   // earlier flags of this switch that the settled set or a waiver now covers
+    if (flagged.length) {
       if (typeof o.toast === 'function' && !newer()) {
         const told = flagged.filter((r) => claim(ctx, `toast-${Date.parse(marker.switchAt)}-${safeKey(r.taskId)}`));
         if (told.length) {
@@ -477,29 +603,37 @@ const toldFileOf = (ctx, key) => accPath(ctx, `connectors-told-${key}`);
  * Shared by takeConnectorReport (which then claims) and the 0.6.0 peek. Read only.
  */
 function untoldTasks(ctx, claimIt) {
-  const flags = readJson(flagsFile(ctx), null);
+  // 0.9.1: the flags are re-judged first (settled set, waivers), so a task that is fine now is neither told nor listed; a take also rewrites the file
+  const flags = reconcileFlags(ctx, { persist: claimIt }) ?? readJson(flagsFile(ctx), null);
   if (!flags?.tasks) return null;
   const sw = Date.parse(flags.switchAt);
-  const entries = Object.entries(flags.tasks).filter(([id]) => (claimIt ? claim(ctx, `ctx-${sw}-${safeKey(id)}`) : !existsSync(toldFileOf(ctx, `ctx-${sw}-${safeKey(id)}`))));
+  // an unconfirmed task and a confirmed one are told separately: the same task may be told twice, first unconfirmed, then confirmed
+  const prefix = (t) => (t.unconfirmed ? 'ctxu' : 'ctx');
+  const entries = Object.entries(flags.tasks).filter(([id, t]) => (claimIt ? claim(ctx, `${prefix(t)}-${sw}-${safeKey(id)}`) : !existsSync(toldFileOf(ctx, `${prefix(t)}-${sw}-${safeKey(id)}`))));
   return entries.length ? { flags, sw, entries } : null;
 }
 
-/** 0.6.0 peek: the task ids a take would report now, without claiming. [{key, id}] */
+/** 0.6.0 peek: the task ids a take would report now, without claiming. [{key, id, unconfirmed}] (0.9.1: the key of an unconfirmed task ends in `:unconfirmed`) */
 export function peekConnectorReport(ctx) {
   try {
     const u = untoldTasks(ctx, false);
-    return u ? u.entries.map(([id]) => ({ key: `taskconn:${u.sw}:${id}`, id })) : [];
+    return u ? u.entries.map(([id, t]) => ({ key: `taskconn:${u.sw}:${id}${t.unconfirmed ? ':unconfirmed' : ''}`, id, unconfirmed: !!t.unconfirmed })) : [];
   } catch { return []; }
 }
 
-/** One context line for flagged tasks no session has been told about yet (claimed once per switch and task), else null. Never throws. */
+/** One context line for flagged tasks no session has been told about yet (claimed once per switch, task and state), else null. Never throws. */
 export function takeConnectorReport(ctx) {
   try {
     const u = untoldTasks(ctx, true);
     if (!u) return null;
     const { flags, entries: told } = u;
     const acct = acctLabel(flags.to);
-    const parts = told.map(([id, t]) => `${id} (${t.findings.filter((f) => f.kind !== 'moved').map((f) => (f.kind === 'different-id' ? `${f.name}, id differs` : f.name)).join(', ')})`);
-    return `session-sync: after the account switch at ${flags.switchAt}, ${told.length} scheduled task(s) use a connector missing on ${acct} and will fail silently: ${parts.join('; ')}. Fix: connect each on that account at claude.ai (Settings, Connectors), or switch back. Details: ${noticeFile(ctx)}`;
+    const what = (t) => t.findings.filter((f) => f.kind !== 'moved').map((f) => (f.kind === 'different-id' ? `${f.name}, id differs` : f.name)).join(', ');
+    const sure = told.filter(([, t]) => !t.unconfirmed).map(([id, t]) => `${id} (${what(t)})`);
+    const unsure = told.filter(([, t]) => t.unconfirmed).map(([id, t]) => `${id} (${what(t)})`);
+    const out = [];
+    if (sure.length) out.push(`session-sync: after the account switch at ${flags.switchAt}, ${sure.length} scheduled task(s) use a connector missing on ${acct} and will fail silently: ${sure.join('; ')}. Fix: connect each on that account at claude.ai (Settings, Connectors), or switch back. Details: ${noticeFile(ctx)}`);
+    if (unsure.length) out.push(`session-sync: after the account switch at ${flags.switchAt}, ${unsure.length} scheduled task(s) may use a connector missing on ${acct}, unconfirmed (that account's connector list has not settled yet, so this can be a false alarm): ${unsure.join('; ')}. Nothing to do yet: the next home check re-judges it once the list settles (it clears if the list shows the connector, and is reported as confirmed if the list lacks it). Details: ${noticeFile(ctx)}`);
+    return out.length ? out.join(' ') : null;
   } catch { return null; }
 }

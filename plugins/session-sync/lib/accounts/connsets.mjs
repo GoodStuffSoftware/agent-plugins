@@ -514,7 +514,7 @@ export function connectorKey(c) {
   return u ?? `name:${lower(c?.name ?? '')}`;
 }
 
-const waiverMatches = (w, c, acct) => (w.account === '*' || w.account === lower(acct))
+export const waiverMatches = (w, c, acct) => (w.account === '*' || w.account === lower(acct))
   && (w.key === connectorKey(c) || (w.key.startsWith('name:') && w.key === `name:${lower(c.name)}`));
 
 /**
