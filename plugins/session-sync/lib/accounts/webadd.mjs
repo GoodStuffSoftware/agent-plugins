@@ -13,7 +13,7 @@
 
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { claudeCommand, runClaude, SAFE_ARG, SAFE_SHIM } from './localentries.mjs';
+import { claudeCommand, runClaude, spawnPlan } from './localentries.mjs';
 import { readSets, ownOrgOf } from './connsets.mjs';
 import { readProfiles } from './cliprofiles.mjs';
 
@@ -120,14 +120,11 @@ export function addWeb({ name, url }, o = {}) {
     const done0 = { outcome: 'failed', link: null, status: null, error: null };
     if (!c) return resolve({ ...done0, error: 'no claude command (SESSION_SYNC_CLAUDE is empty)' });
     const args = ['mcp', 'add', '--web', name, url];
-    let argv = [...c.pre, ...args];
+    const plan = spawnPlan(c, args);
+    if (plan.error) return resolve({ ...done0, error: plan.error });
     // BROWSER=none: best effort so a CLI that honours it does not launch a browser; the docs say --web usually opens one, so this is not verified against the real CLI.
     const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...(o.env ?? process.env), ...(o.configDir ? { CLAUDE_CONFIG_DIR: String(o.configDir) } : {}), BROWSER: 'none' } };
-    if (c.shim) {
-      if (!SAFE_SHIM.test(c.shim) || args.some((a) => !SAFE_ARG.test(a))) return resolve({ ...done0, error: 'refused: the claude shim path or an argument holds a character that is not safe for cmd.exe' });
-      argv = ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`];
-      opts.windowsVerbatimArguments = true;
-    }
+    if (plan.windowsVerbatimArguments) opts.windowsVerbatimArguments = true;
     let child; let text = ''; let link = null; let done = false; let timer = null; let timedOut = false;
     const end = (r) => {
       if (done) return; done = true; clearTimeout(timer);
@@ -140,7 +137,7 @@ export function addWeb({ name, url }, o = {}) {
       if (text.length < 200_000) text += d;
       if (!link) { link = firstLink(text); if (link) { try { o.onLink?.(link); } catch { /* the caller's problem */ } } }
     };
-    try { child = spawn(c.cmd, argv, opts); } catch (e) { return resolve({ ...done0, error: String(e?.message ?? e).slice(0, 160) }); }
+    try { child = spawn(plan.cmd, plan.argv, opts); } catch (e) { return resolve({ ...done0, error: String(e?.message ?? e).slice(0, 160) }); }
     child.stdout.on('data', take);
     child.stderr.on('data', take);
     child.stdin.on('error', () => { /* the child closed its input */ });
