@@ -46,8 +46,8 @@ export function findClaude(env = process.env, platform = process.platform, home 
 
 /**
  * The claude command: o.claude, else SESSION_SYNC_CLAUDE (empty = none, the test sandbox), else o.claudePath (the recorded path), else a fresh
- * findClaude(), else `claude`. A .mjs/.js path is run with node. A .cmd/.bat (the npm shim on Windows) cannot be spawned without a shell (Node refuses
- * it since CVE-2024-27980): it is run as `cmd.exe /d /s /c "<shim>" args` with every argument checked against a strict character set (see runClaude).
+ * findClaude(), else `claude`. A .mjs/.js path is run with node. A .cmd/.bat (the npm shim on Windows) cannot be spawned directly (Node refuses it since
+ * CVE-2024-27980): spawnPlan resolves it to the native exe or node + cli.js, else runs it as `cmd.exe /d /s /c` with every argument quoted and checked.
  */
 export function claudeCommand(o = {}, env = process.env, platform = process.platform) {
   const c = o.claude !== undefined ? o.claude : (env.SESSION_SYNC_CLAUDE !== undefined ? env.SESSION_SYNC_CLAUDE : (findClaude(env, platform) ?? (o.claudePath && existsSync(o.claudePath) ? o.claudePath : null) ?? 'claude'));
@@ -60,30 +60,59 @@ export function claudeCommand(o = {}, env = process.env, platform = process.plat
 /** 0.8.0: the child's environment for a CLI profile: the current one with CLAUDE_CONFIG_DIR set to `configDir`; nothing else changes. */
 export const claudeEnv = (configDir, base = process.env) => ({ ...base, CLAUDE_CONFIG_DIR: String(configDir) });
 
-export const SAFE_ARG = /^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
-export const SAFE_SHIM =/^[A-Za-z]:[\\/][^"%&|<>^!\r\n]+$/;   // an absolute drive path (spaces allowed: it is quoted)
+export const SAFE_SHIM = /^[A-Za-z]:[\\/][^"%&|<>^!\r\n\0]+$/;   // an absolute drive path (spaces allowed: it is quoted)
+// 0.8.1: what cannot be made safe inside a cmd.exe double-quoted word: a quote (cannot be escaped), % (expands even in quotes), a control character.
+// Space, ? = & # ^ | < > ! and the rest are literal inside quotes, so they pass.
+export const UNSAFE_CMD_ARG = /["%\x00-\x1f]|\\$/;   // also a trailing backslash: it would escape the closing quote for the CRT
+
+/** Resolve an npm claude.cmd shim to what it runs, so no shell is needed: the native claude.exe, else node plus cli.js, from the package beside the shim. */
+export function resolveShim(shim, exists = existsSync) {
+  const dir = dirname(shim);
+  const pkg = join(dir, 'node_modules', '@anthropic-ai', 'claude-code');
+  const exe = join(pkg, 'bin', 'claude.exe');
+  if (exists(exe)) return { cmd: exe, pre: [] };
+  for (const js of ['cli.js', 'cli.mjs']) {
+    const p = join(pkg, js);
+    if (exists(p)) { const node = join(dir, 'node.exe'); return { cmd: exists(node) ? node : process.execPath, pre: [p] }; }
+  }
+  return null;
+}
+
+const describeArg = (a) => /^https?:\/\//i.test(a) ? 'the url' : `"${String(a).replace(/[\x00-\x1f]/g, '?').slice(0, 60)}"`;
+
+/**
+ * How to spawn `claude <args>` for a command from claudeCommand: { cmd, argv, windowsVerbatimArguments? } or { error }.
+ * A .cmd shim is resolved to its target and spawned with no shell (every argument passes intact, spaces and all); only when that fails does it run as
+ * `cmd.exe /d /s /c ""shim" "arg" ..."` with each argument double-quoted, refusing a quote, % or control character (which cannot be made safe there).
+ * The error names the offending argument (a url is only called "the url").
+ */
+export function spawnPlan(c, args) {
+  if (!c.shim) return { cmd: c.cmd, argv: [...c.pre, ...args] };
+  const r = resolveShim(c.shim);
+  if (r) return { cmd: r.cmd, argv: [...r.pre, ...args] };
+  const bad = args.find((a) => UNSAFE_CMD_ARG.test(a));
+  if (!SAFE_SHIM.test(c.shim)) return { error: 'refused: the claude shim path holds a character that is not safe for cmd.exe' };
+  if (bad !== undefined) return { error: `refused: argument ${describeArg(bad)} holds a quote, percent sign, trailing backslash or control character, which is not safe for cmd.exe` };
+  return { cmd: c.cmd, argv: ['/d', '/v:off', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`], windowsVerbatimArguments: true };
+}
 
 /**
  * `claude <args>` without blocking: spawn (never a window), output capped, killed after o.timeoutMs (45 s). Always resolves, never rejects.
- * Which route for a .cmd shim: cmd.exe /d /s /c (chosen over reading the shim for the exe beside it: that depends on npm's shim text). The arguments are
- * fixed by this module (mcp list|add|remove, a validated name and an https URL without query, user info or fragment) and checked again here.
+ * Which route for a .cmd shim: see spawnPlan (target exe, else quoted cmd.exe).
  */
 export function runClaude(args, o = {}) {
   return new Promise((resolve) => {
     const c = claudeCommand(o);
     const fail = (error) => resolve({ ok: false, status: null, error, stdout: '', stderr: '' });
     if (!c) return fail('no claude command (SESSION_SYNC_CLAUDE is empty)');
-    let argv = [...c.pre, ...args];
+    const plan = spawnPlan(c, args);
+    if (plan.error) return fail(plan.error);
     const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['ignore', 'pipe', 'pipe'] };
     if (o.configDir) opts.env = claudeEnv(o.configDir);   // 0.8.0: a CLI profile; the only env change is CLAUDE_CONFIG_DIR
-    if (c.shim) {
-      if (!SAFE_SHIM.test(c.shim) || args.some((a) => !SAFE_ARG.test(a))) return fail('refused: the claude shim path or an argument holds a character that is not safe for cmd.exe');
-      argv = ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`];
-      opts.windowsVerbatimArguments = true;
-    }
+    if (plan.windowsVerbatimArguments) opts.windowsVerbatimArguments = true;
     let child; let out = ''; let err = ''; let done = false; let timer = null;
     const end = (r) => { if (done) return; done = true; clearTimeout(timer); resolve({ ok: false, status: null, error: null, stdout: out, stderr: err.trim().slice(0, 300), ...r }); };
-    try { child = spawn(c.cmd, argv, opts); } catch (e) { return fail(String(e?.message ?? e).slice(0, 160)); }
+    try { child = spawn(plan.cmd, plan.argv, opts); } catch (e) { return fail(String(e?.message ?? e).slice(0, 160)); }
     child.stdout.on('data', (d) => { if (out.length < 1_000_000) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 20_000) err += d; });
     child.on('error', (e) => end({ error: String(e?.message ?? e).slice(0, 160) }));

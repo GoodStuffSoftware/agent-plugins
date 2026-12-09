@@ -274,9 +274,10 @@ test('findClaude prefers claude.exe over claude.cmd; a .cmd shim in a temp dir i
   const r = await runClaude(['mcp', 'list'], { claude: shim });
   assert.equal(r.ok, true, r.error ?? r.stderr);
   assert.match(r.stdout, /bus: https:\/\/deckhand/);
-  const bad = await runClaude(['mcp', 'add', 'x', 'https://a.test/x&calc'], { claude: shim });
+  const bad = await runClaude(['mcp', 'add', 'x', 'https://a.test/x"calc'], { claude: shim });
   assert.equal(bad.ok, false);
   assert.match(bad.error, /not safe for cmd\.exe/);
+  assert.doesNotMatch(bad.error, /a\.test/, 'the error never prints the url');
   // the recorded path is what the waiter (no PATH) uses: a record with claudePath finds the shim when PATH holds nothing
   const rec = rememberClaude(w.ctx, { env });
   assert.equal(rec, shim);
