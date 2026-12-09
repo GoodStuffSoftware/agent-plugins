@@ -15,7 +15,9 @@
 
 import {
   openSync, writeSync, fsyncSync, closeSync, renameSync, readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, readdirSync,
+  lstatSync, linkSync, mkdtempSync, rmSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setMtime, recordName } from './store.mjs';
 
@@ -24,11 +26,33 @@ const folderPath = (f) => (typeof f === 'string' ? f : f.path);
 
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+/**
+ * The engine tells two copies of a record apart by (device, inode). NTFS file ids carry a sequence number and APFS never reuses an inode
+ * number, so a save there always comes back with a number no earlier copy had. ext4 hands the lowest free number out again at once, and a
+ * parked session's new file could come back with the number of an earlier copy of ours: it then looked like our own copy and the held
+ * conversation went missing from status (W7, ubuntu CI). So a copy that is about to lose its only name is pinned with one more link in a
+ * scratch folder (same filesystem, outside every store) and its number stays taken for the rest of the run. A copy that has other names stays
+ * alive through them. Anything that goes wrong here (no links, another filesystem) just leaves the old behaviour.
+ */
+let graveyard = null;
+let graveSeq = 0;
+function pinInode(path) {
+  try {
+    if (lstatSync(path).nlink !== 1) return;
+    if (!graveyard) {
+      graveyard = mkdtempSync(join(tmpdir(), 'ss-sim-pins-'));
+      process.on('exit', () => { try { rmSync(graveyard, { recursive: true, force: true }); } catch { /* best effort */ } });
+    }
+    linkSync(path, join(graveyard, String(graveSeq++)));
+  } catch { /* a new record, or a filesystem without links */ }
+}
+
 /** tmp + fsync + rename. On Windows the rename can hit a file another process still has open (parallel test files): retry it a few times. */
-function atomicWrite(path, text) {
+function atomicWrite(path, text, { pin = false } = {}) {
   const tmp = `${path}.tmp`;
   const fd = openSync(tmp, 'wx');
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+  if (pin) pinInode(path);
   for (let i = 0; ; i++) {
     try { renameSync(tmp, path); return; } catch (e) {
       if (i >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) { try { unlinkSync(tmp); } catch { /* gone */ } throw e; }
@@ -49,7 +73,7 @@ export function createSim({ clock, appFile }) {
       try { cur = JSON.parse(readFileSync(p, 'utf8')); } catch { /* new record */ }
       const t = clock.tick();
       const next = { ...cur, lastActivityAt: new Date(t).toISOString(), ...patch };
-      atomicWrite(p, JSON.stringify(next));
+      atomicWrite(p, JSON.stringify(next), { pin: true });
       setMtime(p, t);
       return p;
     },
