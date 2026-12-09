@@ -731,15 +731,21 @@ test('J17 three accounts: the ledger keeps what each projection left out, and un
 
 test('J18 a live spawn without a string id is never projected (a projection that cannot be recognized is never written): plain linking, reported (N2)', async () => {
   const w = await world();
-  putRecord(w.fA.path, 1, liveRec(w, { remoteControlSpawn: { startedAt: w.T_A + DAY } }), w.clock.tick());
-  transcript(w, 1);
-  w.sim.start(A, w.fA, w.r.userData);
-  const p = await w.pass();
+  const noId = { startedAt: w.T_A - 10 * DAY };   // a live spawn with no ccrSessionId
+  // n=1: created before A signed in, so every account can date it by creation (A: B's spawn, B: its own). This is the case that used to be
+  // projected, with a ledger entry whose spawn id is null that no copy can ever match again. n=2: created after, which B cannot date (undated).
+  putRecord(w.fB.path, 1, liveRec(w, { createdAt: iso(w.T_A - 10 * DAY), remoteControlSpawn: noId, bridgeSessionIds: ['cse_b_old', 'session_keep'] }), w.clock.tick());
+  putRecord(w.fA.path, 2, liveRec(w, { remoteControlSpawn: { startedAt: w.T_A + DAY } }), w.clock.tick());
+  transcript(w, 1); transcript(w, 2);
+  const p = await w.full();
   assert.equal(p.ok, true, JSON.stringify(p).slice(0, 300));
-  assert.deepEqual(p.rectify.projection.undated, [id(1)]);
+  assert.deepEqual([...p.rectify.projection.undated].sort(), [id(1), id(2)].sort());
   assert.deepEqual(p.rectify.projection.projected, []);
   assert.equal(existsSync(projFile(w.ctx)), false, 'no ledger');
-  assert.equal(w.ino(w.fB), w.ino(w.fA), 'left to plain linking');
+  for (const n of [1, 2]) {
+    assert.equal(w.ino(w.fB, n), w.ino(w.fA, n), `record ${n} is left to plain linking`);
+    assert.equal(w.rec(w.fA, n).remoteControlSpawn.detachedAt, undefined, `record ${n} is not projected`);
+  }
 });
 
 test('J19 a copy the pass cannot date before its source is never written: the old copy stays and the group is owed, on the add and the replace path (N5)', async () => {
