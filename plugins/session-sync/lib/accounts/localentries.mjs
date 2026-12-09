@@ -57,7 +57,10 @@ export function claudeCommand(o = {}, env = process.env, platform = process.plat
   return { cmd: c, pre: [] };
 }
 
-export const SAFE_ARG = /^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
+/** 0.8.0: the child's environment for a CLI profile: the current one with CLAUDE_CONFIG_DIR set to `configDir`; nothing else changes. */
+export const claudeEnv = (configDir, base = process.env) => ({ ...base, CLAUDE_CONFIG_DIR: String(configDir) });
+
+export const SAFE_ARG =/^[A-Za-z0-9._~:/@+,;=-]+$/;          // what may reach cmd.exe as an argument: no quote, space, & | < > ^ % ! or backslash
 export const SAFE_SHIM =/^[A-Za-z]:[\\/][^"%&|<>^!\r\n]+$/;   // an absolute drive path (spaces allowed: it is quoted)
 
 /**
@@ -72,6 +75,7 @@ export function runClaude(args, o = {}) {
     if (!c) return fail('no claude command (SESSION_SYNC_CLAUDE is empty)');
     let argv = [...c.pre, ...args];
     const opts = { windowsHide: true, cwd: o.cwd ?? homedir(), stdio: ['ignore', 'pipe', 'pipe'] };
+    if (o.configDir) opts.env = claudeEnv(o.configDir);   // 0.8.0: a CLI profile; the only env change is CLAUDE_CONFIG_DIR
     if (c.shim) {
       if (!SAFE_SHIM.test(c.shim) || args.some((a) => !SAFE_ARG.test(a))) return fail('refused: the claude shim path or an argument holds a character that is not safe for cmd.exe');
       argv = ['/d', '/s', '/c', `"${[c.shim, ...args].map((a) => `"${a}"`).join(' ')}"`];
