@@ -22,7 +22,7 @@
  */
 
 import {
-  readdirSync, lstatSync, statSync, readFileSync, writeFileSync, linkSync, renameSync, unlinkSync, existsSync,
+  readdirSync, lstatSync, statSync, readFileSync, writeFileSync, linkSync, renameSync, unlinkSync, existsSync, utimesSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -31,6 +31,7 @@ import { backupCopy, resetBackupCache, sha256File, pruneBackups } from './backup
 import { accPath, readJson, tickMutation, sleepSync, LOCK_TTL_MS, loadOwnLinks, ownInos, saveOwnLinks, OWN_LINKS_CAP, holdsResetDone, markHoldsReset } from './state.mjs';
 import { AppRunningError, nameIsHeld, signedInNow } from './appstate.mjs';
 import { acquireLock, pidAlive } from '../lock.mjs';
+import { sameRecord } from './rcproject.mjs';
 
 const TEN_MIB = 10 * 1024 * 1024;
 const TOMB_SKEW_MS = 2000;
@@ -254,6 +255,7 @@ function newReport(mode) {
  * @param {boolean}       [opts.locked] caller already holds accounts.lock
  * @param {boolean}       [opts.accountFields] count account-bound fields (default: full pass)
  * @param {boolean}       [opts.dryRun] no lock, no writes anywhere (state is cloned); `rep.dry` lists what would change
+ * @param {object}        [opts.projector] 0.9.0 makeProjector() of rcproject.mjs: a group with a live Remote Control spawn of one account keeps a projection in the others' folders
  */
 export function rectify(group, opts) {
   const { mode = 'full', ctx, guard, remoteList } = opts;
@@ -271,7 +273,7 @@ export function rectify(group, opts) {
     if (!lock.acquired) { rep.skipped = 'locked'; return rep; }
   }
   const roles = mode === 'targeted' ? { loaded: new Set(opts.roles?.loaded ?? []), cooling: new Set(opts.roles?.cooling ?? []) } : null;
-  try { return run(group, { mode, ctx, state, guard, remoteList, live, roles, testHook: opts.testHook, signedIn: opts.signedIn ?? null, dryRun, appStartedAtMs: opts.appStartedAtMs ?? 0, accountFields: opts.accountFields ?? mode === 'full' }, rep); }
+  try { return run(group, { mode, ctx, state, guard, remoteList, live, roles, testHook: opts.testHook, signedIn: opts.signedIn ?? null, dryRun, appStartedAtMs: opts.appStartedAtMs ?? 0, accountFields: opts.accountFields ?? mode === 'full', projector: opts.projector ?? null }, rep); }
   finally { lock?.release(); }
 }
 
@@ -426,9 +428,12 @@ function run(group, o, rep) {
   } finally {
     // 0.5.16: a pass that throws (a link that did not share the inode, an injected failure) still keeps the records it made
     if (!dryRun) { try { saveOwnLinks(ctx, own); } catch { /* the record is advisory; the next pass writes it again */ } }
+    // 0.9.0: the projection ledger is written once, after the writes it describes (also when the pass threw: a copy written with a ledger `at` must find it next time)
+    try { o.projector?.finish(new Set(inv.byId.keys()), { dryRun }); } catch { /* the ledger is advisory; the next pass writes it again */ }
   }
 
   if (mode === 'full' && !rep.aborted) { state.held = {}; state.heldRun = 0; }   // the app is stopped: no parked session is left
+  if (o.projector) rep.projection = o.projector.report;
   state.lastRectify = new Date(ctx.now()).toISOString();
   return rep;
 
@@ -458,7 +463,9 @@ function run(group, o, rep) {
       rep.counts.resurrect++;
     }
 
-    if (mode === 'targeted') noteConflict(plan);
+    // 0.9.0: a group the projector plans is kept by content (see applyProjected): its two inodes are no conflict
+    const pj = o.projector && !plan.unparseable && !plan.oversize ? o.projector.plan(plan) : null;
+    if (mode === 'targeted' && !pj) noteConflict(plan);
 
     const folders = new Set(plan.P);
     let acted = false;
@@ -466,17 +473,19 @@ function run(group, o, rep) {
     // or a parked session), is an ancestor of that save: it needs no backup. Only a copy from another history (a stale continuation,
     // a switch flush, field drift) is backed up.
     const supersedes = (loser) => superseded(plan, loser);
-    for (const loser of plan.losers) {
+    for (const loser of pj ? [] : plan.losers) {
       if (mode === 'live' && live.has(loser.folder)) { owe(plan.id, 'split-loser-live', loser.folder); continue; }
       const why = blockedWhy(loser);
       if (why) { owe(plan.id, roles.loaded.has(loser.folder) ? 'split-loser-loaded' : 'split-loser-pinned', loser.folder); continue; }
       const r = relink(plan.W, loser, supersedes(loser));
       if (r === true) { acted = true; rep.counts.split++; } else owe(plan.id, r === false ? 'relink-busy' : 'relink-changed', loser.folder);
     }
-    for (const F of plan.add) {
+    for (const F of pj ? [] : plan.add) {
       if (addLink(plan.W, F, plan.id)) { folders.add(F); acted = true; rep.counts.add++; }
     }
-    if (!acted && !plan.losers.length && !plan.add.length) rep.counts.ok++;
+    let clean = !plan.losers.length && !plan.add.length;
+    if (pj) { const r = applyProjected(plan, pj, folders, supersedes); acted = acted || r.acted; clean = r.clean; }
+    if (!acted && clean) rep.counts.ok++;
 
     // the inode of "our" copy: a winner that is a parked session's file (held, in a free folder) is not ours to remember, or the next pass
     // would stop seeing it as held
@@ -604,6 +613,106 @@ function run(group, o, rep) {
       if (e.code === 'EXDEV') { note(id, `${F}: different volume; not linked`); return false; }
       throw e;
     }
+  }
+
+  /**
+   * 0.9.0 (rcproject.mjs): a group whose live Remote Control spawn belongs to one account keeps, in every other account's folder, a
+   * PROJECTION on its own inode. The rule is by content, not by inode: a copy equal (semantically) to its folder's expected record is in
+   * sync whatever its inode; one that is not is replaced from the expected text. A loaded, cooling, held or live folder is owed exactly
+   * like a re-link, so the owner's copy is never written while its account holds it. Returns { acted, clean }.
+   */
+  function applyProjected(plan, pj, folders, supersedes) {
+    const W = plan.W;
+    const out = { acted: false, clean: true };
+    const inSync = (e, exp) => { try { return sameRecord(JSON.parse(readFileSync(e.path, 'utf8').replace(/^﻿/, '')), exp.obj); } catch { return false; } };
+    const keep = new Set();   // the inodes whose content stays under some name
+    const todo = [];
+    for (const F of groupKeys) {
+      const exp = pj.expected.get(F); const cur = plan.entries.get(F);
+      if (!exp || !cur) continue;
+      if (inSync(cur, exp)) keep.add(cur.inoKey); else todo.push({ F, cur, exp });
+    }
+    const saved = new Set();
+    for (const { F, cur, exp } of todo) {
+      out.clean = false;
+      if (mode === 'live' && live.has(F)) { owe(plan.id, 'split-loser-live', F); continue; }
+      const why = blockedWhy(cur);
+      if (why) { owe(plan.id, roles.loaded.has(F) ? 'split-loser-loaded' : 'split-loser-pinned', F); continue; }
+      // a copy whose inode stays under another name (the legacy link) or that a later save of the winner's folder supersedes needs no backup
+      const backup = !keep.has(cur.inoKey) && !saved.has(cur.inoKey) && !supersedes(cur);
+      const r = replaceProjected(plan, cur, exp, backup);
+      if (r === true) { out.acted = true; rep.counts.split++; saved.add(cur.inoKey); } else owe(plan.id, r === false ? 'relink-busy' : 'relink-changed', F);
+    }
+    for (const F of plan.add) {
+      const exp = pj.expected.get(F);
+      let done;
+      if (!exp) done = addLink(W, F, plan.id);
+      else {
+        out.clean = false;
+        done = pj.wClass === exp.cls && sameRecord(pj.wRec, exp.obj) ? addLink(W, F, plan.id) : addProjected(plan, F, exp);
+      }
+      if (done) { folders.add(F); out.acted = true; rep.counts.add++; }
+    }
+    return out;
+  }
+
+  /** A new file holding `text`, its mtime the winner's floored to the millisecond (a derived copy is never newer than its source). */
+  function writeStamped(tmp, text, W) {
+    writeFileSync(tmp, text, { flag: 'wx' });
+    for (const back of [0, 1, 2000]) {   // float seconds can round a whole millisecond up by a few hundred ns: back off until it is not newer
+      const ms = W.mtimeMs - back;
+      utimesSync(tmp, ms / 1000, ms / 1000);
+      if (statSync(tmp, { bigint: true }).mtimeNs <= W.mtimeNs) return;
+    }
+  }
+
+  /** Replace `cur` with a new file of exp.text (tmp + rename; never a write through a link). true: done. false: busy. A string: changed since it was read, left as it is. */
+  function replaceProjected(plan, cur, exp, backup) {
+    const W = plan.W;
+    check('relink', cur.folder, cur);
+    if (dryRun) { rep.dry.push({ op: 'relink', id: plan.id, folder: cur.folder, from: W.folder, projected: exp.cls, backup, newerThanWinner: false }); return true; }
+    const wGone = () => (restat(W) ? 'the winner changed since it was read' : null);
+    const ch = changedSince(cur) ?? wGone();
+    if (ch) { note(plan.id, `${cur.folder}: ${ch}; next pass`); return ch; }
+    const dst = cur.path;
+    const tmp = join(dirname(dst), `.session-sync-link-${randomBytes(6).toString('hex')}`);
+    try {
+      writeStamped(tmp, exp.text, W);
+      if (backup) backupCopy(ctx, dst, { reason: 'split-loser', folder: cur.folder, name: cur.name });
+      const late = restat(cur) ?? wGone();
+      if (late) { note(plan.id, `${cur.folder}: ${late}; next pass`); return late; }
+      let err = null;
+      for (let i = 0; i < 3; i++) {
+        try { renameSync(tmp, dst); err = null; break; } catch (e) {
+          err = e;
+          if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+          sleepSync(200);
+        }
+      }
+      if (err) return false;
+    } finally { try { unlinkSync(tmp); } catch { /* renamed, or never created */ } }
+    const a = statSync(dst, { bigint: true });
+    recordOwn(plan.id, `${a.dev}:${a.ino}`, cur.folder, W.folder);
+    return true;
+  }
+
+  /** A folder missing the record gets its expected content: written to a tmp name and linked in (EEXIST safe: a name the app made meanwhile is never replaced). */
+  function addProjected(plan, F, exp) {
+    const W = plan.W;
+    check('add', F);
+    if (dryRun) { rep.dry.push({ op: 'add', id: plan.id, folder: F, projected: exp.cls }); return true; }
+    if (restat(W)) { note(plan.id, `${F}: the winner changed since it was read; next pass`); return false; }
+    const dst = join(folderPath[F], W.name);
+    const tmp = join(folderPath[F], `.session-sync-link-${randomBytes(6).toString('hex')}`);
+    try {
+      writeStamped(tmp, exp.text, W);
+      linkSync(tmp, dst);
+      try { const t = statSync(dst, { bigint: true }); recordOwn(plan.id, `${t.dev}:${t.ino}`, F, W.folder); } catch { /* recorded next time */ }
+      return true;
+    } catch (e) {
+      if (e.code === 'EEXIST') { note(plan.id, `${F}: name appeared meanwhile; next pass`); return false; }
+      throw e;
+    } finally { try { unlinkSync(tmp); } catch { /* never created */ } }
   }
 
   function writeTombstone(F, name, content) {

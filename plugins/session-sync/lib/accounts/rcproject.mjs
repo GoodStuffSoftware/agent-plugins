@@ -80,6 +80,8 @@ export function makeProjector(ctx, o = {}) {
 
   function plan(p) {
     const { id, W } = p;
+    // a record with no Remote Control field at all (the summary rectify caches) cannot hold a spawn: no read, and no ledger entry kept for it
+    if (p.summary?.bound && !p.summary.bound.includes('remoteControl*')) { drop(id); return null; }
     let text; let rec;
     try { text = readFileSync(W.path, 'utf8'); rec = parseText(text); } catch { return null; }
     if (!isObj(rec)) return null;
@@ -104,6 +106,10 @@ export function makeProjector(ctx, o = {}) {
       const owner = [...decs.entries()].find(([, d]) => d?.kind === 'own')?.[0] ?? null;
       ent = sessions[id] = { spawnId, at: now(), orig: Array.isArray(U.bridgeSessionIds) ? [...U.bridgeSessionIds] : [], removed, owner, since: now() };
       dirty = true;
+    } else if (U === rec) {
+      // the winner is the owner's own content: the ledger follows it (what unproject restores must be the owner's latest ids and order)
+      const orig = Array.isArray(U.bridgeSessionIds) ? [...U.bridgeSessionIds] : [];
+      if (!sameRecord(orig, ent.orig) || !sameRecord(removed, ent.removed)) { ent.orig = orig; ent.removed = removed; dirty = true; }
     } else if (removed.some((x) => !ent.removed.includes(x))) { ent.removed = [...new Set([...ent.removed, ...removed])]; dirty = true; }
     const fmt = detectFormat(text);
     const expected = new Map();
@@ -113,12 +119,14 @@ export function makeProjector(ctx, o = {}) {
       expected.set(key, { cls: dec.kind === 'foreign' ? 'proj' : 'owner', obj, text: serializeJson(obj, fmt) });
     }
     report.projected.push(id);
-    return { expected, wClass: isProjected(rec, ent) ? 'proj' : 'owner', entry: ent };
+    return { expected, wClass: isProjected(rec, ent) ? 'proj' : 'owner', wRec: rec, entry: ent };
   }
 
   function finish(presentIds, { dryRun = false } = {}) {
     for (const id of Object.keys(sessions)) if (!presentIds.has(id)) drop(id);
-    if (dirty && !dryRun) { try { writeJsonAtomic(projFile(ctx), { version: 1, sessions }); dirty = false; } catch { /* the next pass writes it again */ } }
+    if (dryRun) return;
+    if (dirty) { try { writeJsonAtomic(projFile(ctx), { version: 1, sessions }); dirty = false; } catch { /* the next pass writes it again */ } }
+    for (const fc of fcs.values()) fc.flush();   // a link first seen now keeps the account it was dated to (a cache; never throws)
   }
 
   return { plan, finish, report, sessions };
