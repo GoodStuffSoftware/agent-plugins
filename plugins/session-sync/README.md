@@ -367,6 +367,37 @@ Servers that hold their own sign-in (agent-bus as `bus`, Grocery Run as `grocery
 * **Undo.** `accounts local-entry off` releases the marks and removes only the entries the plugin added (that removal drops their sign-in); adopted entries stay.
 * **Spawns.** `claude` runs hidden. The waiter has no PATH (it starts from the CIM launcher), so the absolute path is resolved when a `local-entry` command runs in your shell (`claude.exe`, then `claude.cmd` on PATH and in the usual npm and `~/.local/bin` places) and recorded in `accounts/local-entries.json` (`claudePath`). A `.cmd` shim is run through `cmd.exe /d /s /c` with a strict check of the path and every argument (no quote, space, `& | < > ^ % !` or backslash in an argument); anything else is refused. `SESSION_SYNC_CLAUDE` overrides the command (empty means none; the test sandbox sets it empty). `LOCALAPPDATA` is passed to the hidden CIM launch so the child finds the user's tools.
 
+### CLI profiles: add the other account's connectors
+
+The claude CLI keeps one login per config folder, and `CLAUDE_CONFIG_DIR` points it at another folder. A second folder signed in as your other account lets session-sync add that account's missing connectors with `claude mcp add --web` while the app and the default CLI stay on the account you use.
+
+Set up once per account, in PowerShell. The login is yours: session-sync never reads files inside the folder and probes it only with `claude auth status --json` (email, org and login method).
+
+```powershell
+$env:CLAUDE_CONFIG_DIR = "$HOME\.claude-mike"; claude auth login
+```
+
+Then register the folder:
+
+```bash
+node lib/cli.mjs accounts cli-profile add <absolute folder>
+```
+
+* **`cli-profile list`** shows the registered folders without starting anything.
+* **`cli-profile check`** probes each folder live and says which login went stale.
+* **`cli-profile remove <folder>`** unregisters it. The folder and its login stay untouched.
+
+`add` refuses a folder that is signed out, signed in with an API key, signed in as an account session-sync does not know, or given as a relative path.
+
+Once a profile is registered, the session-sync chat (home) adds the other account's missing connectors by itself, with no question: `accounts connector-add-web --all --to <account>` (or `<name>` for one connector) runs one add at a time over the profile's login. Each add records its sign-in link while it waits, and the home hands the link to one background browser worker in the app's browser pane. `accounts ready` names the CLI route when it will run.
+
+**Limits.**
+
+* Each connector still needs one sign-in at its provider (Google consent for Gmail, Calendar and agent-bus, the Instacart login). Nothing approves that for you. The browser worker finishes a consent screen only when it shows exactly the provider account you saved with `connector-approve`; a password, a code, a CAPTCHA or an account chooser goes to you, gathered in one message per run.
+* A link that needs a claude.ai session as the target account stops when the pane holds another account. Whether the `--web` link needs that session is not verified; the first live add tells. Open that link yourself in a browser signed in as the target.
+
+**A local entry and a claude.ai connector are separate.** A local MCP entry (in `~/.claude.json`, see Local connector entries above) and a claude.ai connector with the same url are two things. A sign-in to a local entry is shared by the whole machine, but a session that was already open keeps its connection state until it reconnects. While the signed-in account has the connector, the local-entry hold (`accounts local-entry add`) switches the local entry off, so the same server does not load twice.
+
 ## Notes from actually running this on Windows
 
 These cost real debugging time. If you're building something similar, they'll save you a day:

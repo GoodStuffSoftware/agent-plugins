@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0 - 2026-12-08
+
+### Added
+
+* **session-sync:** CLI profiles. A claude CLI config folder signed in as your other account (`CLAUDE_CONFIG_DIR`) can be registered with `accounts cli-profile add <folder>` (also `remove`, `list` and `check`). The login is yours; session-sync probes a folder only with `claude auth status --json` and never reads a file inside it. Only `claude.ai` logins of a known account are accepted.
+* **session-sync:** `accounts connector-add-web` gains `--to <account>` and `--all`. The route is the default CLI when it is the target account, otherwise a registered profile that is. `--all` adds the missing connectors one at a time. `accounts ready` and `accounts status` name the profile when the CLI route will run.
+* **session-sync:** home items for the other account. A `restore-connectors` item with `route: "web"` is raised for a non-active account that has a profile and missing connectors; the home runs `connector-add-web --all --to <account>` with no question, since registering a profile is the consent. A new `connector-link` item carries the sign-in link of an add that waits, and the home hands it to one background browser worker in the app's browser pane. Hard stops go to you in one message per run.
+* **session-sync:** `accounts/web-adds.json` records each waiting add (account, name, status, link) and clears the link when the add ends.
+* **session-sync:** README section on setting up a CLI profile, its limits (provider consent per connector, the claude.ai session a link may need) and how a local MCP entry and a claude.ai connector with the same url differ. Skills `home` and `restore-connectors` describe the new route.
+* **session-sync:** test `accounts-cliprofiles`.
+
 ## 0.7.0 - 2026-12-08
 
 ### Added
