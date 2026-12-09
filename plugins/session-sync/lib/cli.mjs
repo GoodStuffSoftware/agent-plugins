@@ -983,12 +983,16 @@ async function connectorAddWebCommand(ctx, args) {
   const results = [];
   try {
     for (const n of names) {
+      claim?.touch?.();   // a long run keeps its claim fresh: the TTL only takes over a claim whose owner stopped
       const pick = pickItem(r, web, n);
       if (!pick.ok) { if (!all) return fail(pick.error); results.push({ name: n, outcome: 'skipped', link: null, status: null, error: pick.error }); continue; }
       // while the add waits for a person's sign-in, the link is recorded (accounts/web-adds.json) so `home check` can hand it to the browser worker; a finished add clears it
       const rec = (status, link = null) => { try { if (acct) recordWebAdd(ctx, { acct, name: pick.name, status, link }); } catch { /* a state file problem never stops the add */ } };
-      const res = await addWeb(pick, { claudePath, configDir,
-        onLink: (link) => { rec('link', link); console.log(jsonOut ? JSON.stringify({ command: 'connector-add-web', name: pick.name, link }) : `Open this link in a browser signed in as ${r.email ?? 'the target account'}: ${link}`); } });
+      let res;
+      try {
+        res = await addWeb(pick, { claudePath, configDir,
+          onLink: (link) => { rec('link', link); console.log(jsonOut ? JSON.stringify({ command: 'connector-add-web', name: pick.name, link }) : `Open this link in a browser signed in as ${r.email ?? 'the target account'}: ${link}`); } });
+      } catch (e) { res = { outcome: 'failed', link: null, status: null, error: `the add threw: ${String(e?.message ?? e).slice(0, 120)}` }; }
       if (res.outcome === 'exited-after-link') rec('link', res.link); else rec(res.outcome, null);   // the CLI ended at the link: a person still has to finish it there, so it stays waiting
       results.push({ name: pick.name, outcome: res.outcome, link: res.link, status: res.status, error: res.error });
     }
@@ -1001,7 +1005,7 @@ async function connectorAddWebCommand(ctx, args) {
     return good(x) ? 0 : 1;
   }
   const ran = results.filter((x) => x.outcome !== 'skipped');
-  const ok = ran.every(good);
+  const ok = results.length === 0 || (ran.length > 0 && ran.every(good));   // every item skipped is not a success
   emit({ ok, command: 'connector-add-web', all: true, account: acct, route: configDir ? 'profile' : 'default', results },
     results.length ? results.map(said) : [`Nothing to add for account ${acct ?? '?'}: no connector is missing.`]);
   return ok ? 0 : 1;

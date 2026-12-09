@@ -9,6 +9,7 @@
 * **session-sync:** home items for the other account. A `restore-connectors` item with `route: "web"` is raised for a non-active account that has a profile and missing connectors; the home runs `connector-add-web --all --to <account>` with no question, since registering a profile is the consent. A new `connector-link` item carries the sign-in link of an add that waits, and the home hands it to one background browser worker in the app's browser pane. Hard stops go to you in one message per run.
 * **session-sync:** `accounts/web-adds.json` records each waiting add (account, name, status, link) and clears the link when the add ends.
 * **session-sync:** README section on setting up a CLI profile, its limits (provider consent per connector, the claude.ai session a link may need) and how a local MCP entry and a claude.ai connector with the same url differ. Skills `home` and `restore-connectors` describe the new route.
+* **session-sync:** a profile route needs the profile registered for the target account and its live login to be the registered email (case-insensitive); an org-only match is refused. A multi-item run refreshes its per-folder claim before each item, and `connector-add-web --all` exits 1 when every item is skipped.
 * **session-sync:** test `accounts-cliprofiles`.
 
 ## 0.7.0 - 2026-12-08

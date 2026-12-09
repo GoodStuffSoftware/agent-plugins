@@ -47,6 +47,7 @@ export function withFileLock(lockFile, fn, { waitMs = LOCK_WAIT_MS, ttlMs = LOCK
       const cur = JSON.parse(raw);
       if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > ttlMs) {
         try { if (readFileSync(lockFile, 'utf8') === raw) unlinkSync(lockFile); } catch { /* another writer took it over first */ }
+        if (waited >= waitMs) break;   // a stale lock that cannot be removed must not spin forever: the bound counts every pass
         continue;
       }
     } catch { try { if (Date.now() - statSync(lockFile).mtimeMs > ttlMs) unlinkSync(lockFile); } catch { /* being written, or gone */ } }
@@ -161,7 +162,10 @@ export function claimProfileRun(ctx, dir, { ttlMs = 12 * 60 * 1000 } = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       writeFileSync(file, JSON.stringify({ pid: process.pid, at: ctx.now() }), { flag: 'wx' });
-      return { ok: true, release: () => { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } } };
+      return { ok: true,
+        /** Refresh the claim's time (before each item of a long run) so a live owner is never taken over by the TTL. */
+        touch: () => { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) writeFileSync(file, JSON.stringify({ pid: process.pid, at: ctx.now() })); } catch { /* gone */ } },
+        release: () => { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } } };
     } catch (e) {
       if (e.code !== 'EEXIST') return { ok: false, error: `could not claim ${dir}: ${e.code ?? e.message}` };
     }

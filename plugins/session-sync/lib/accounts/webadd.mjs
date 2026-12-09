@@ -41,12 +41,13 @@ export async function webRoute(target = {}, o = {}) {
   const def = await webRouteOne(target, o);
   if (def.available) return { ...def, profile: null };
   // 0.8.0: the default CLI is not the target: try the registered CLI profiles (CLAUDE_CONFIG_DIR folders) that belong to it, live (auth status in that folder)
-  const want = (p) => (target.acct && p.acct && lower(p.acct).slice(0, 8) === lower(target.acct).slice(0, 8)) || (target.org && p.org8 && lower(p.org8).slice(0, 8) === lower(target.org).slice(0, 8));
+  // identity: the profile must be registered for this very account (acct) and carry the registered email; an org-only match is never enough (another member of the same org)
+  const want = (p) => !!(target.acct && p.acct && p.email && lower(p.acct).slice(0, 8) === lower(target.acct).slice(0, 8));
   let note = '';
   for (const p of (o.profiles ?? []).filter(want)) {
     const r = await webRouteOne(target, { ...o, cli: undefined, configDir: p.dir });
-    if (r.available) return { ...r, profile: p.dir, reason: `CLI profile ${p.dir}: ${r.reason}` };
-    note = `; CLI profile ${p.dir}: ${r.reason}`;
+    if (r.available && r.cliEmail && lower(r.cliEmail) === lower(p.email)) return { ...r, profile: p.dir, reason: `CLI profile ${p.dir}: ${r.reason}` };
+    note = r.available ? `; CLI profile ${p.dir}: signed in as ${r.cliEmail ?? 'another login'}, not the registered ${p.email}, so a --web add would land on another account` : `; CLI profile ${p.dir}: ${r.reason}`;
   }
   return { ...def, profile: null, reason: def.reason + note };
 }

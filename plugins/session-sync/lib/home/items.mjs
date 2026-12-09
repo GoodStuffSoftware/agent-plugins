@@ -36,7 +36,7 @@ import { readRegistry, dueEntries, windowOf, settingsOf } from './comments.mjs';
 import { readProfiles, pendingLinks } from '../accounts/cliprofiles.mjs';
 
 const lower = (s) => String(s ?? '').toLowerCase();
-const h =(s, n = 16) => createHash('sha256').update(s).digest('hex').slice(0, n);
+const h = (s, n = 16) => createHash('sha256').update(s).digest('hex').slice(0, n);
 const DAY7 = 7 * 24 * 3600 * 1000;
 
 /** `ask-claim-<pairhash>-<YYYYMMDD>` hash of the pending pairs (cli.mjs claimAsk uses it too). */

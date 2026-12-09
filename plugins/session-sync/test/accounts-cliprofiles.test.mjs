@@ -7,13 +7,13 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, mkdtempSync, readdirSync, chmodSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cliAccount, webRoute } from '../lib/accounts/webadd.mjs';
-import { resolveAcct, addProfile, removeProfile, checkProfiles, readProfiles, readWebAdds, recordWebAdd, pendingLinks, claimProfileRun, LINK_FRESH_MS } from '../lib/accounts/cliprofiles.mjs';
+import { resolveAcct, addProfile, removeProfile, checkProfiles, readProfiles, readWebAdds, recordWebAdd, pendingLinks, claimProfileRun, withFileLock, LINK_FRESH_MS } from '../lib/accounts/cliprofiles.mjs';
 import { collectItems, fingerprint } from '../lib/home/items.mjs';
 import { formatReady } from '../lib/accounts/ready.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
@@ -264,7 +264,7 @@ test('cli: while an add waits for the sign-in its link is in web-adds.json and a
   assert.equal(again.status, 0, again.stdout + again.stderr);
 });
 
-test('web-adds.json: a link is kept only while the status is link, expires after 15 minutes, and a finished add stays as history for a day; a claim file of a dead owner is taken over', () => {
+test('web-adds.json: a link is kept only while the status is link, expires after 15 minutes, and a finished add stays as history for a day; the per-folder claim is exclusive and released', () => {
   const r = makeRoot('prof-adds'); const t0 = r.ctx.now();
   recordWebAdd(r.ctx, { acct: CB, name: 'Gmail', status: 'link', link: 'https://claude.ai/customize/connectors?add=Gmail' });
   assert.deepEqual(pendingLinks(r.ctx).map((l) => [l.acct, l.name, l.link]), [[CB, 'Gmail', 'https://claude.ai/customize/connectors?add=Gmail']]);
@@ -361,4 +361,108 @@ test('home check: a connector-link item carries its link (read from web-adds.jso
   assert.equal(run(['check', '--session', HOME_SID]).fp, one.fp, 'the link is not part of the fingerprint');
   put('https://claude.ai/customize/connectors?add=Gmail&n=3', Date.now() - LINK_FRESH_MS - 5000);
   assert.ok(!run(['check', '--session', HOME_SID]).items.some((i) => i.kind === 'connector-link'), 'an old link is not handed out');
+});
+
+/* ------------------------------------------------------------------ review fixes (0.8.0): identity, claim TTL, CLI safety */
+
+test('webRoute identity: a profile of the same org signed in as a different member, or logged out, is refused (an org-only match never routes); no email configured for the target changes nothing', async () => {
+  const dirB = tmp('prof-id');
+  const profiles = [{ dir: dirB, org8: OB.slice(0, 8), acct: CB, email: 'bee@example.test' }];
+  const cliOther = { ok: true, email: 'me@gmail.test', orgId: OTHER_ORG, authMethod: 'claude.ai' };
+  const target = { org: OB.slice(0, 8), email: null, acct: CB.slice(0, 8) };   // no configured email: the old org-only check passed here
+  prof({ [dirB]: { email: 'colleague@example.test', org: OB } });
+  const other = await webRoute(target, { cli: cliOther, profiles, claude: FAKE });
+  assert.deepEqual([other.available, other.profile], [false, null]);
+  assert.match(other.reason, /colleague@example\.test, not the registered bee@example\.test/);
+  prof({});   // the folder is logged out
+  const out = await webRoute(target, { cli: cliOther, profiles, claude: FAKE });
+  assert.deepEqual([out.available, out.profile], [false, null]);
+  assert.match(out.reason, /not signed in/);
+  prof({ [dirB]: { email: 'BEE@example.test', org: OB } });   // case-insensitive email
+  const same = await webRoute(target, { cli: cliOther, profiles, claude: FAKE });
+  assert.deepEqual([same.available, same.profile], [true, dirB]);
+  // a profile of another account in the same org is not asked at all; a registry entry with no email never routes
+  const wrongAcct = await webRoute(target, { cli: cliOther, profiles: [{ dir: dirB, org8: OB.slice(0, 8), acct: CA, email: 'bee@example.test' }], claude: FAKE });
+  assert.equal(wrongAcct.available, false);
+  const noEmail = await webRoute(target, { cli: cliOther, profiles: [{ dir: dirB, org8: OB.slice(0, 8), acct: CB, email: null }], claude: FAKE });
+  assert.equal(noEmail.available, false);
+});
+
+test('cli: a profile whose login changed after it was registered (or logged out) refuses connector-add-web --all --to: exit 2, no mcp add, no default-login add', () => {
+  const dir = tmp('prof-chg');
+  for (const [label, map] of [['same org, other member', { [dir]: { email: 'colleague@example.test', org: OB } }], ['logged out', {}]]) {
+    const w = cliWorld(); const f = logFile();
+    assert.equal(w.run(['accounts', 'cli-profile', 'add', dir], envFor(f, dir)).status, 0);
+    const r = w.run(['accounts', 'connector-add-web', '--all', '--to', B8, '--json'], envFor(f, dir, { FAKE_WEB_PROFILES: JSON.stringify(map) }));
+    assert.equal(r.status, 2, `${label}: ${r.stdout}${r.stderr}`);
+    assert.match(json(r).error, /link adds are not available/);
+    assert.ok(lines(f).every((c) => c.args[0] === 'auth'), `${label}: no mcp add ran`);
+    assert.equal(existsSync(join(w.acc, 'web-adds.json')), false, `${label}: nothing was recorded`);
+  }
+});
+
+test('cli: a failed add and a timed-out add clear their link in web-adds.json', () => {
+  for (const [mode, status] of [['nolink', 'failed'], ['stopped', 'timed-out']]) {
+    const w = cliWorld(); const f = logFile();
+    const dir = tmp('prof-fail'); const env = envFor(f, dir, { FAKE_WEB_MODE: mode });
+    assert.equal(w.run(['accounts', 'cli-profile', 'add', dir], env).status, 0);
+    const r = w.run(['accounts', 'connector-add-web', 'Gmail', '--to', B8, '--json'], env);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const raw = readFileSync(join(w.acc, 'web-adds.json'), 'utf8');
+    assert.deepEqual(Object.values(JSON.parse(raw).adds).map((e) => [e.name, e.status, e.link]), [['Gmail', status, null]], mode);
+    assert.ok(!raw.includes('claude.ai/customize'), `${mode}: no link stays`);
+  }
+});
+
+test('cli: --all with every item skipped (no usable https url) exits 1 with ok:false', () => {
+  const w = cliWorld(); const f = logFile();
+  const sets = JSON.parse(readFileSync(join(w.acc, 'connector-sets.json'), 'utf8'));
+  for (const c of sets.accounts[CA].connectors) c.url = 'http://insecure.example.test/mcp';
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify(sets));
+  const dir = tmp('prof-skip'); const env = envFor(f, dir);
+  assert.equal(w.run(['accounts', 'cli-profile', 'add', dir], env).status, 0);
+  const r = w.run(['accounts', 'connector-add-web', '--all', '--to', B8, '--json'], env);
+  const out = json(r);
+  assert.ok(out.results.length > 0 && out.results.every((x) => x.outcome === 'skipped'), JSON.stringify(out));
+  assert.equal(out.ok, false);
+  assert.equal(r.status, 1);
+  assert.ok(lines(f).every((c) => c.args[0] === 'auth'));
+});
+
+test('claimProfileRun: a claim of a dead owner is taken over; an old claim of a live owner is taken over only past the TTL; touch() keeps a long run\'s claim fresh', () => {
+  const MIN_ = 60_000; const r = makeRoot('prof-claim2'); const t0 = Date.parse('2026-12-01T10:00:00Z'); r.ctx.setNow(t0);
+  const claimFile = () => join(r.acc, readdirSync(r.acc).find((n) => /^web-run-.*\.lock$/.test(n)));
+  const dir = tmp('prof-claim2');
+  // dead owner: taken over at once, though the claim is fresh
+  const dead = spawnSync(process.execPath, ['-e', ''], { windowsHide: true });
+  const c0 = claimProfileRun(r.ctx, dir); assert.equal(c0.ok, true);
+  writeFileSync(claimFile(), JSON.stringify({ pid: dead.pid, at: t0 }));
+  const c1 = claimProfileRun(r.ctx, dir);
+  assert.equal(c1.ok, true, 'the owner is gone: taken over');
+  assert.equal(JSON.parse(readFileSync(claimFile(), 'utf8')).pid, process.pid);
+  // live owner (this process), older than the TTL: taken over; younger: refused
+  r.ctx.setNow(t0 + 11 * MIN_);
+  assert.match(claimProfileRun(r.ctx, dir).error, /already running/, 'live and 11 minutes old: still held');
+  r.ctx.setNow(t0 + 13 * MIN_);
+  const c2 = claimProfileRun(r.ctx, dir);
+  assert.equal(c2.ok, true, 'live but older than the 12 minute TTL, never touched: taken over');
+  c2.release();
+  // touch(): a long run that refreshes before each item is never taken over while it is alive
+  const t1 = t0 + 20 * MIN_; r.ctx.setNow(t1);
+  const c3 = claimProfileRun(r.ctx, dir); assert.equal(c3.ok, true);
+  r.ctx.setNow(t1 + 10 * MIN_); c3.touch();
+  r.ctx.setNow(t1 + 20 * MIN_);   // 20 minutes since the claim, 10 since the touch
+  assert.match(claimProfileRun(r.ctx, dir).error, /already running/, 'touched 10 minutes ago: held');
+  r.ctx.setNow(t1 + 23 * MIN_);
+  assert.equal(claimProfileRun(r.ctx, dir).ok, true, 'not touched for 13 minutes: taken over');
+});
+
+test('withFileLock: a stale lock that cannot be removed does not spin forever (the wait bound holds)', () => {
+  const d = tmp('prof-lock'); const lock = join(d, 'x.lock');
+  const dead = spawnSync(process.execPath, ['-e', ''], { windowsHide: true });
+  writeFileSync(lock, JSON.stringify({ pid: dead.pid, at: 1 })); chmodSync(lock, 0o444);   // on Windows a read-only file cannot be unlinked: the old loop spun here forever
+  let ran = false;
+  withFileLock(lock, () => { ran = true; }, { waitMs: 100, ttlMs: 1000 });
+  assert.equal(ran, true, 'fn ran once the bound was reached');
+  try { chmodSync(lock, 0o666); } catch { /* gone */ }
 });
