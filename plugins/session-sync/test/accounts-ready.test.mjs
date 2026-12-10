@@ -64,7 +64,7 @@ function world({ waiterVersion = '0.5.16', rpmVersion = '0.5.11', linked = true 
     replaceOld: () => { calls.replace++; setWaiter(null); return { replaced: true }; },
     launch: (args, o) => { calls.launch.push({ args, cli: o.cli }); setWaiter('0.5.17'); return { ok: true, pid: 1 }; },
     child: (cli) => { calls.child.push(cli); setWaiter('0.5.17'); return { ok: true, status: 0 }; },
-    listProcs: async () => null,
+    listProcs: async () => null, identityStored: () => true,
     sleep: async () => {}, waitMs: 0, config: () => ({ enabled: true }), share: () => ({ browsers: {} }), emails: () => ({}),
   };
   return { r, ctx: r.ctx, home, clock, fA, fB, cache, rpm, calls, deps, setWaiter, state,
