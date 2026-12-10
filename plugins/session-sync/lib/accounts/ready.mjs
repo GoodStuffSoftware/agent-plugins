@@ -308,7 +308,7 @@ export async function runReady(ctx, o = {}) {
   let rc = null;
   try { rc = await deps.rcNames(ctx, { ...(o.rc ?? {}), appRunning: app.running, now }); } catch (e) { rc = { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
   if (rc?.sweepAttention ?? rc?.attention) why('rc-sweep-missing', `Remote Control names: ${rc.sweepWhy ?? rc.attentionWhy}`);
-  else if (rc?.attention) warn('rc-names-suppressed', `Remote Control names: ${rc.attentionWhy}`);   // 0.9.2: "Chat on <host>" sessions: reported, never a NO-GO
+  else if (rc?.attention) warn('rc-names-suppressed', `Remote Control names: ${rc.attentionWhy}`);   // 0.9.3: "Chat on <host>" sessions: reported, never a NO-GO
 
   // 6 (0.5.21): the connectors the loaded account has and the target lacks (from the app's refresh log, not from copied records)
   let connectors = null;

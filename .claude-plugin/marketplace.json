@@ -16,7 +16,11 @@
       "name": "session-sync",
       "source": "./plugins/session-sync",
       "description": "Roam Claude Code conversations between machines. Syncs the transcripts AND the desktop app's session index, so chats come back in the sidebar instead of only via `claude --resume`.",
+<<<<<<< HEAD
       "version": "0.9.2"
+=======
+      "version": "0.9.3"
+>>>>>>> a83622c (feat(session-sync): report suppressed-mint sessions, wake notice only for quit-fixable relinks, docs, tests (0.9.3))
     },
     {
       "name": "workspace-bridge",

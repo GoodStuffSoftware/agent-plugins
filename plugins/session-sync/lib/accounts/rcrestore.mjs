@@ -189,7 +189,7 @@ export function bounceBeforeClear(file) {
 }
 
 /**
- * 0.9.2: a link minted after the current sign-in with `noHistoryBackfill`, right after our own clear line (or as the first link), in a transcript
+ * 0.9.3: a link minted after the current sign-in with `noHistoryBackfill`, right after our own clear line (or as the first link), in a transcript
  * with no history-suppression line. claude.ai shows such a session as "Chat on <host>" and hides its earlier messages (CLI 2.1.341 after the
  * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it again does not help:
  * the next resume mints the same flag. Detect and report only. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
@@ -498,7 +498,7 @@ export async function rcLogonStep(ctx, o = {}) {
  * Only an ordinary app quit (the tray icon) gives the waiter the time. The record says so; the wake instruction tells the user once.
  */
 export const RELINK_OWED_TEXT = 'Your Remote Control session names were not restored after that restart: quit Claude once from the tray icon (not a Windows restart) and reopen it to get them back.';
-/** 0.9.2: the same line for a stop that was the app's own update relaunch (not an OS restart, so the Windows wording is dropped). */
+/** 0.9.3: the same line for a stop that was the app's own update relaunch (not an OS restart, so the Windows wording is dropped). */
 export const RELINK_OWED_TEXT_UPDATE = 'Your Remote Control session names were not restored after the app update: quit Claude once from the tray icon and reopen it to get them back.';
 export const relinkOwedFile = (ctx) => accPath(ctx, 'rc-relink-owed.json');
 
@@ -526,7 +526,7 @@ export function checkRelinkOwed(ctx, o = {}) {
   try {
     if (restorePassRanBefore(ctx, o.startedAt)) { clearRelinkOwed(ctx); return null; }
     const plan = rcPlan(ctx, { acct: o.acct, now: o.now, days: o.days, projects: o.projects });
-    // 0.9.2: only relinks the quit step would clear are owed. A link minted after this sign-in began is never one (the quit step's
+    // 0.9.3: only relinks the quit step would clear are owed. A link minted after this sign-in began is never one (the quit step's
     // clear line cannot help it: a suppressed mint comes back the same way), so it is not counted here.
     const cutoff = plan.foreignCheck?.signInStart;
     const owedNow = plan.relink.filter((r) => {
@@ -543,7 +543,7 @@ export function checkRelinkOwed(ctx, o = {}) {
 const UPDATE_RELAUNCH = /stealth-relaunch: Version changed/i;
 
 /**
- * 0.9.2: was the stop before this app run the app's own update relaunch? The main log says so ("stealth-relaunch: Version changed since the
+ * 0.9.3: was the stop before this app run the app's own update relaunch? The main log says so ("stealth-relaunch: Version changed since the
  * last launch") within a few minutes of the run's start. Never throws; false when the log is unreadable.
  */
 export function stopWasUpdateRelaunch(logFile, startedAtMs, { beforeMs = 10 * 60 * 1000, afterMs = 5 * 60 * 1000 } = {}) {
@@ -664,7 +664,7 @@ export const wakeClaimFile = (ctx, startedAtMs) => accPath(ctx, `rc-wake-${start
  * lock marker), so exactly one session acts per restart. The claim is taken only by a session that qualifies: a scheduled task or an
  * unattended run that happens to prompt first must not use it up.
  * The claiming prompt also checks, once, whether a relink stayed owed (checkRelinkOwed); if so the instruction carries one more line for
- * the user (RELINK_OWED_TEXT, or RELINK_OWED_TEXT_UPDATE when the stop was the app's own update relaunch). 0.9.2: only relinks the quit step
+ * the user (RELINK_OWED_TEXT, or RELINK_OWED_TEXT_UPDATE when the stop was the app's own update relaunch). 0.9.3: only relinks the quit step
  * would clear count; a link minted after the sign-in never does. The check is not on the fast path: every later prompt returns at the claim.
  * o: { settings, sessionId, platform, now, projects (the transcripts folder, tests) }
  * @returns {{act:boolean, reason:string, text?:string, relinkOwed?:number}}
@@ -739,7 +739,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     if (!why) {
       if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
         out.guarded++;
-        const sm = suppressedMint(tp, b, fc?.signInStart, fc);   // 0.9.2: reported, never a candidate (clearing it does not help)
+        const sm = suppressedMint(tp, b, fc?.signInStart, fc);   // 0.9.3: reported, never a candidate (clearing it does not help)
         if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
       }
       continue;
@@ -775,7 +775,7 @@ export function liveLine(res) {
  *   skippedLive:number, quiet:number, running:number, unknown:number, self:number, raced:number, deferred:number, failed:number, stale:number,
  *   undated:number (links the history could not date: left alone by the foreign check), undatedStale:number (undatable links judged stale by the
  *   transcript's modified time), guarded:number (noHistoryBackfill links left alone, see isGoneBounce), bounced:[{id, cliSessionId, title, link}]
- *   (0.5.12: idle sessions whose live CLI holds a gone-bounce link minted after the switch), suppressed:[{id, cliSessionId, title, link, owner, at}] (0.9.2: idle sessions whose live CLI holds a link minted with noHistoryBackfill after the sign-in, right after a clear line: reported, never cleared), sessions:[{id, cliSessionId, title, why, link, outcome}] (the verdict of each candidate)}>}
+ *   (0.5.12: idle sessions whose live CLI holds a gone-bounce link minted after the switch), suppressed:[{id, cliSessionId, title, link, owner, at}] (0.9.3: idle sessions whose live CLI holds a link minted with noHistoryBackfill after the sign-in, right after a clear line: reported, never cleared), sessions:[{id, cliSessionId, title, why, link, outcome}] (the verdict of each candidate)}>}
  */
 export async function liveRelinkPass(ctx, o = {}) {
   const s = o.settings ?? RC_DEFAULTS;
@@ -828,7 +828,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   if (live === null) { res.unknown = cands.length; for (const c of cands) mark(c, 'unknown'); if (!dry && cands.length) log(liveLine(res)); return res; }
   // 0.5.12: bounced sessions whose clear line already followed the bounce: idle, the CLI live (it holds the random-named link in memory)
   if (res.cutoff != null) for (const t of scan.bounceTrail) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.bounced.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link });
-  // 0.9.2: idle sessions whose live CLI holds a link minted with history suppressed right after the sign-in ("Chat on <host>"): reported only
+  // 0.9.3: idle sessions whose live CLI holds a link minted with history suppressed right after the sign-in ("Chat on <host>"): reported only
   if (res.cutoff != null) for (const t of scan.suppressed) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.suppressed.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link, owner: t.owner, at: t.at });
   if (!cands.length) return res;
   const todo = [];

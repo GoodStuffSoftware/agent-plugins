@@ -328,7 +328,7 @@ export function queueBouncedRepairs(ctx, bounced, o = {}) {
 const shortId = (id) => String(id ?? '').replace(/^local_/, '').slice(0, 8);
 
 /**
- * 0.9.2: the newest version folder under the app's own `claude-code` folder (`<userData>/claude-code/<x.y.z>`), or null. The app's CLI is the
+ * 0.9.3: the newest version folder under the app's own `claude-code` folder (`<userData>/claude-code/<x.y.z>`), or null. The app's CLI is the
  * one that mints the links, so its version is the first thing to read when names change after an app update. Folder names only.
  */
 export function appCliVersion(ctx, o = {}) {
@@ -347,7 +347,7 @@ export function appCliVersion(ctx, o = {}) {
  *   randomNamed   sessions that have a random name now: the CLI is live and holds a gone-bounce link minted after the switch; `queued` says whether
  *                 the repair for the end of that session's turn is on file (rc-turn-end/<cli id>.json)
  *   staleLeft     sessions with a stale or foreign link and no live CLI: they would come back with a random name on the next resume (the sweep clears them)
- *   suppressed    (0.9.2) sessions whose live CLI minted a link with history hidden right after the sign-in: claude.ai names them "Chat on <host>".
+ *   suppressed    (0.9.3) sessions whose live CLI minted a link with history hidden right after the sign-in: claude.ai names them "Chat on <host>".
  *                 Reported only: clearing the link does not help (the next resume mints the same flag). suppressedCount, suppressedOwner (the newest
  *                 link's owner, 8 chars), cliVersion (the app's CLI), host
  *   spawnPending  sessions started from claude.ai under another account, waiting for the spawn fix
@@ -394,7 +394,7 @@ export async function rcNameStatus(ctx, o = {}) {
       out.attention = true; out.sweepAttention = true;
       out.sweepWhy = mine && done.startedAt ? 'the switch sweep started but has not finished' : 'no switch sweep has run for the current sign-in'; out.attentionWhy = out.sweepWhy;
     }
-    if (out.suppressedCount > 0) {   // 0.9.2: reported by every status; ready shows it as a warning (sweepAttention alone is its NO-GO)
+    if (out.suppressedCount > 0) {   // 0.9.3: reported by every status; ready shows it as a warning (sweepAttention alone is its NO-GO)
       out.attention = true;
       const sup = suppressedText(out, acct);
       out.attentionWhy = out.attentionWhy ? `${out.attentionWhy}; ${sup}` : sup;
