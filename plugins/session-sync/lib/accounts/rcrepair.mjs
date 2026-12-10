@@ -26,6 +26,7 @@ import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { identityTarget, rewriteTranscript, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { pendingCount, dropPending } from './identity-pending.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -145,6 +146,7 @@ export async function rcRepair(ctx, o = {}) {
         identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, ...(o.writeSeams ?? {}) });
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. ${identity.damaged ? `THE TRANSCRIPT MAY BE TRUNCATED: the finished copy is ${identity.tmp}, the original is in ${dir}.` : 'Nothing else was written; run it again.'}`, { ...base, stopped, backup }); return; }
       }
+      if (identity && (identity.status === 'changed' || identity.status === 'unchanged')) dropPending(ctx, transcript);   // 0.9.7: fixed here, so the pending list no longer owes it
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
       appendClearLine(transcript, cli);
@@ -371,10 +373,11 @@ export function appCliVersion(ctx, o = {}) {
 export async function rcNameStatus(ctx, o = {}) {
   const now = o.now ?? ctx.now();
   const out = { checked: false, acct: null, switchAt: null, randomNamed: [], randomNamedCount: 0, queuedCount: 0, staleLeft: 0, liveUnknown: false,
-    spawnPending: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, identity: { ran: false, rewritten: 0, running: 0 }, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
+    spawnPending: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, identity: { ran: false, rewritten: 0, running: 0 }, identityPending: 0, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
   try {
     const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
     out.acct = acct ? String(acct).slice(0, 8) : null;
+    out.identityPending = pendingCount(ctx, now);   // 0.9.7: conversations the identity pass skipped (CLI running), fixed by the waiter when the CLI closes
     if (!acct || !ctx.store || !ctx.userData) return out;
     const sw = recentSwitch(ctx, acct, now, Infinity, { rcLog: o.rcLog });
     out.switchAt = sw === null ? null : new Date(sw).toISOString();
@@ -428,9 +431,10 @@ export function suppressedText(rc, acct = rc.acct) {
 /** Plain lines for the report: ids and counts only. */
 export function formatRcNames(rc) {
   if (!rc) return [];
-  if (!rc.checked) return [`Remote Control names: not checked${rc.error ? ` (${rc.error})` : ''}.`];
+  const pend = rc.identityPending > 0 ? `; ${rc.identityPending} conversation(s) wait to be fixed when their CLI closes (identity rows)` : '';   // 0.9.7
+  if (!rc.checked) return [`Remote Control names: not checked${rc.error ? ` (${rc.error})` : ''}${pend}.`];
   const sweep = rc.switchAt === null ? 'no switch recorded' : rc.sweep.ran ? `switch sweep ran ${rc.sweep.firstDoneAt}${rc.sweep.secondDoneAt ? `, second pass ${rc.sweep.secondDoneAt}` : ', second pass pending'}` : rc.sweep.startedAt ? 'switch sweep started, not finished' : 'switch sweep has NOT run for this sign-in';
-  const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}.`];
+  const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}${pend}.`];
   if (rc.identity?.ran) out.push(`  conversation identity: ${rc.identity.rewritten} conversation(s) rewritten, ${rc.identity.running} running CLI(s) left.`);
   if (rc.suppressedCount > 0) out.push(`  ${suppressedText(rc)}.`);
   if (rc.sweepAttention ?? rc.attention) out.push(`  needs attention: ${rc.sweepWhy ?? rc.attentionWhy}. Run: accounts rc-sweep (the accounts skill, \`Random Remote Control name on a running session\`).`);

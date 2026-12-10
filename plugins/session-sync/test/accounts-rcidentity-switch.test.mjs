@@ -81,10 +81,12 @@ test('W1 a stopped conversation is rewritten, a running one is listed and left, 
   assert.equal(d.acct, ME); assert.equal(d.changedFiles, 1); assert.equal(d.changed, 1); assert.equal(d.failed, 0);
   assert.deepEqual(d.running, [{ cli: cliOf(2).slice(0, 8), rows: 1 }]);
   const firstDone = d.doneAt;
-  // the record decides: a second watcher does not run the pass again, even though the running one is stopped now
+  // the record decides: a second watcher does not run the pass again (same doneAt) ...
   await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running() });
-  assert.equal(readFileSync(b, 'utf8'), before);
   assert.equal(readIdentityDone(w.ctx).doneAt, firstDone);
+  // ... but 0.9.7: the conversation the pass left (its CLI was running) is on the pending list, so the stopped one is fixed by the waiter's first look
+  assert.notEqual(readFileSync(b, 'utf8'), before);
+  assert.equal(names(b).organizationUuid, ORG); assert.equal(names(b).accountUuid, ME);
 });
 
 test('W2 disabled (or no setting): nothing is rewritten and no record is written', async () => {
