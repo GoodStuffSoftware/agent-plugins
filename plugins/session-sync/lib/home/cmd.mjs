@@ -123,14 +123,14 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
         for (const s of sets) { const fresh = s.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); }
       } catch { /* the claim is a courtesy */ }
       // 0.9.7: the re-arm items are in this answer: mark them handed out (once per artifact per account load)
-      try { markRewatched(ctx, its.filter((i) => i.kind === 'comments-rewatch').map((i) => i.artifactId), activeOf(ctx)); } catch { /* shown again at the next check */ }
+      try { markRewatched(ctx, its.filter((i) => i.kind === 'comments-rewatch')); } catch { /* shown again at the next check */ }
     }
     const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
     // 0.8.0: a connector-link item carries its sign-in link here (read from accounts/web-adds.json); the link is never part of the key or the fingerprint
     const links = new Map(); try { for (const l of pendingLinks(ctx, now())) links.set(`connector-link:${l.acct.slice(0, 8)}:${l.name}`, l.link); } catch { /* no links */ }
     const shown = its.map((i) => (i.kind === 'connector-link' && links.has(i.key) ? { ...i, link: links.get(i.key) } : i));
     emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: shown, text: texts, ...(note ? { note } : {}) },
-      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}`)].join('\n'));
+      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}${i.kind === 'comments-rewatch' ? `  url: ${i.url}  sessions: ${i.sessions.map((x) => x.localId).join(', ') || '(none)'}${i.noLocalId.length ? `  no local id: ${i.noLocalId.join(', ')}` : ''}` : ''}`)].join('\n'));
     return 0;
   }
 

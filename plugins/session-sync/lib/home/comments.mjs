@@ -8,7 +8,7 @@
  *   {v:1, artifacts: {<id>: {artifactId, url, title, ownerAccount, sessions:[{cliId, localId|null, at}],
  *                            seen:{<threadId>:{n, resolved}}, lastSweepAt|null, intervalMin, addedAt, touchedAt,
  *                            fail:{n, acct}|null,   // 0.9.7: consecutive failed reads and the loaded account they happened under
- *                            rewatch:<account>|null}}}   // 0.9.7: the loaded account the "arm the live watch" item was handed out for
+ *                            rewatch:<load id>|null}}}   // 0.9.7: the account load (loadIdOf) the "arm the live watch" item was handed out for
  *
  * 0.9.7: an entry whose owner is the loaded account is not swept (that account can watch it live: the home asks its sessions to re-arm the watch once);
  * failed reads back off up to 24 h, and a change of the loaded account starts them over.
@@ -58,7 +58,7 @@ export function readRegistry(ctx) {
     for (const [id, e] of Object.entries(j.artifacts)) {
       if (!ID_RE.test(id) || !e || typeof e !== 'object') continue;
       artifacts[id] = {
-        artifactId: id, url: typeof e.url === 'string' ? e.url : urlOf(id), title: e.title ?? null, ownerAccount: e.ownerAccount ?? null,
+        artifactId: id, url: typeof e.url === 'string' ? e.url : urlOf(id), title: e.title ?? null, ownerAccount: typeof e.ownerAccount === 'string' && e.ownerAccount ? e.ownerAccount.toLowerCase() : null,
         sessions: (Array.isArray(e.sessions) ? e.sessions : []).filter((s) => s && typeof s.cliId === 'string').map((s) => ({ cliId: s.cliId, localId: s.localId ?? null, at: Number.isFinite(s.at) ? s.at : 0 })),
         seen: e.seen && typeof e.seen === 'object' ? e.seen : {},
         baselined: e.baselined === true,
@@ -157,11 +157,13 @@ export function dueEntries(reg, now, cfg = {}, active = null) {
   if (!s.relay) return [];
   return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && !ownedBy(e, active) && dueAtOf(e, active) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
 }
-/** The entries the loaded account can now watch live and whose sessions were not asked yet for this account: one item each, once per account load. Pure. */
-export function rewatchEntries(reg, now, cfg = {}, active = null) {
-  if (!settingsOf(cfg).relay || !active) return [];
+/** Which load of which account this is: the account and the time the app's sign-in last changed (`state.signed.at`), so a switch away and back is a new load even when nobody looked in between. null without an account. */
+export const loadIdOf = (active, signedAt = 0) => (active ? `${String(active).toLowerCase()}@${Number.isFinite(signedAt) ? signedAt : 0}` : null);
+/** The entries the loaded account can now watch live and whose sessions were not asked yet for this load (`loadId`, from loadIdOf): one item each, once per account load. Pure. */
+export function rewatchEntries(reg, now, cfg = {}, active = null, loadId = loadIdOf(active)) {
+  if (!settingsOf(cfg).relay || !active || !loadId) return [];
   const a = String(active).toLowerCase();
-  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && ownedBy(e, a) && e.rewatch !== a).sort((x, y) => (x.artifactId < y.artifactId ? -1 : 1));
+  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && ownedBy(e, a) && e.rewatch !== loadId).sort((x, y) => (x.artifactId < y.artifactId ? -1 : 1));
 }
 /**
  * Keep the entries in step with the loaded account (read-modify-write under the lock; a no-op write is skipped). An entry that was handed out for re-arming but is
@@ -183,14 +185,14 @@ export function syncOwnership(ctx, active, cfg = {}) {
     return back;
   });
 }
-/** Record that the re-arm item of these artifacts was handed to the home for the loaded account (the home's `check` does it). */
-export function markRewatched(ctx, ids, active) {
-  const a = active ? String(active).toLowerCase() : null;
-  if (!a || !ids.length) return;
+/** Record that these re-arm items ({artifactId, loadId}, as the items carry them) were handed to the home (the home's `check` does it). */
+export function markRewatched(ctx, its) {
+  const list = (its ?? []).filter((i) => i && i.artifactId && typeof i.loadId === 'string');
+  if (!list.length) return;
   withRegistryLock(ctx, () => {
     const reg = readRegistry(ctx);
     let n = 0;
-    for (const id of ids) { const e = reg.artifacts[id]; if (e && ownedBy(e, a) && e.rewatch !== a) { e.rewatch = a; n++; } }
+    for (const i of list) { const e = reg.artifacts[i.artifactId]; if (e && ownedBy(e, i.loadId.split('@')[0]) && e.rewatch !== i.loadId) { e.rewatch = i.loadId; n++; } }
     if (n) writeRegistry(ctx, reg);
   });
 }

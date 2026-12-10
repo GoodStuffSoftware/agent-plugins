@@ -16,7 +16,7 @@
  * restore-connectors also for a NON-active account with a registered CLI profile (0.8.0; same key, plus `route: 'web'`),
  * comments-due `comments-due:<window>` (0.7.0: one window per comments.pollMin minutes while an artifact is due for a comment sweep, so the waiter exits `new`
  * once per window and `home ack` covers that window only; 0.9.7: an artifact the loaded account owns is not due, and none due means no item),
- * comments-rewatch `comments-rewatch:<artifactId>:<acct8>` (0.9.7: the loaded account owns an artifact whose sessions were registered because they could not watch it:
+ * comments-rewatch `comments-rewatch:<artifactId>:<acct8>:<signedAt>` (0.9.7: the loaded account owns an artifact whose sessions were registered because they could not watch it:
  * ask each to arm `ArtifactComments watch`; the home's `check` marks it handed out, so it appears once per artifact per account load; extras `artifactId`, `url`,
  * `title`, `sessions` [{localId, cliId}] and `noLocalId` [cliId] for the registered sessions the app has no local id for).
  */
@@ -35,7 +35,7 @@ import { peekLocalEntryNotice } from '../accounts/localentries.mjs';
 import { peekGoLiveReport } from '../accounts/golive.mjs';
 import { peek as peekArtifacts } from '../artifacts.mjs';
 import { readReports } from './state.mjs';
-import { readRegistry, dueEntries, rewatchEntries, windowOf, settingsOf } from './comments.mjs';
+import { readRegistry, dueEntries, rewatchEntries, loadIdOf, windowOf, settingsOf } from './comments.mjs';
 import { readProfiles, pendingLinks } from '../accounts/cliprofiles.mjs';
 
 const lower = (s) => String(s ?? '').toLowerCase();
@@ -138,12 +138,14 @@ export function collectItems(ctx, o = {}) {
     const reg = readRegistry(ctx);
     const due = dueEntries(reg, now, cfg, active);
     if (due.length) add('comments-due', `comments-due:${windowOf(now, settingsOf(cfg).pollMin)}`, `${due.length} artifact${due.length === 1 ? '' : 's'} due for a comment sweep`);
-    for (const e of rewatchEntries(reg, now, cfg, active)) {
+    let signedAt = 0; try { signedAt = loadState(ctx).signed?.at ?? 0; } catch { /* no state: one load */ }
+    const loadId = loadIdOf(active, signedAt);
+    for (const e of rewatchEntries(reg, now, cfg, active, loadId)) {
       const withLocal = e.sessions.filter((x) => x.localId).map((x) => ({ localId: x.localId, cliId: x.cliId }));
       const noLocalId = e.sessions.filter((x) => !x.localId).map((x) => x.cliId);
-      add('comments-rewatch', `comments-rewatch:${e.artifactId}:${active.slice(0, 8)}`,
+      add('comments-rewatch', `comments-rewatch:${e.artifactId}:${active.slice(0, 8)}:${Number.isFinite(signedAt) ? signedAt : 0}`,
         `this account can watch ${e.title ?? e.url} live now: ask ${withLocal.length} session${withLocal.length === 1 ? '' : 's'} to arm ArtifactComments watch${noLocalId.length ? ` (${noLocalId.length} more without a local id)` : ''}`,
-        false, { artifactId: e.artifactId, url: e.url, title: e.title, sessions: withLocal, noLocalId });
+        false, { artifactId: e.artifactId, loadId, url: e.url, title: e.title, sessions: withLocal, noLocalId });
     }
   });
   return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

@@ -12,11 +12,12 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   readRegistry, writeRegistry, commentWatchFile, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, windowOf, parseThreads, diffThreads, applySweep,
-  pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN, ownedBy, rewatchEntries, syncOwnership,
+  pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN, ownedBy, rewatchEntries, syncOwnership, loadIdOf, markRewatched,
 } from '../lib/home/comments.mjs';
 import { commentsCommand, commentsHookText } from '../lib/home/comments-cmd.mjs';
 import { homeCommand } from '../lib/home/cmd.mjs';
 import { writeHome } from '../lib/home/state.mjs';
+import { loadState, saveState } from '../lib/accounts/state.mjs';
 import { collectItems, fingerprint } from '../lib/home/items.mjs';
 import { readAck, writeAck } from '../lib/home/state.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
@@ -514,7 +515,8 @@ test('rewatch: an entry the loaded account owns gives one comments-rewatch item 
   const items = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
   assert.equal(items.length, 1, 'only the entry A owns');
   const [it] = items;
-  assert.equal(it.key, `comments-rewatch:${ART}:${A.slice(0, 8)}`);
+  assert.equal(it.key, `comments-rewatch:${ART}:${A.slice(0, 8)}:0`);
+  assert.equal(it.loadId, loadIdOf(A, 0));
   assert.equal(it.needsUser, false);
   assert.equal(it.artifactId, ART);
   assert.equal(it.url, URL1);
@@ -546,7 +548,7 @@ test('rewatch: `home check` hands the item out once per account load; a switch a
   const c1 = await home(w, 'check', A);
   assert.equal(count(c1, 'comments-rewatch'), 1, 'the check in the home shows it');
   assert.equal(count(c1, 'comments-due'), 1, 'the other organization entry is still swept');
-  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, A, 'and marks it handed out');
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, loadIdOf(A, 0), 'and marks it handed out');
   const c2 = await home(w, 'check', A);
   assert.equal(count(c2, 'comments-rewatch'), 0, 'once: gone from the next check');
   assert.equal(count(await home(w, 'show', A), 'comments-rewatch'), 0);
@@ -576,9 +578,9 @@ test('rewatch: a check from a session that is not the home marks nothing', async
 test('syncOwnership: writes only when an entry left its owner', () => {
   const w = ownedWorld();
   assert.deepEqual(syncOwnership(w.ctx, A, CFG), []);
-  const reg = readRegistry(w.ctx); reg.artifacts[ART].rewatch = A; writeRegistry(w.ctx, reg);
+  const reg = readRegistry(w.ctx); reg.artifacts[ART].rewatch = loadIdOf(A, 0); writeRegistry(w.ctx, reg);
   assert.deepEqual(syncOwnership(w.ctx, A, CFG), [], 'still owned by the loaded account');
-  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, A);
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, loadIdOf(A, 0));
   assert.deepEqual(syncOwnership(w.ctx, null, CFG), [], 'unknown account: left alone');
   assert.deepEqual(syncOwnership(w.ctx, B, CFG), [ART]);
   assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, null);
@@ -637,6 +639,30 @@ test('backoff through the commands: `seen --failed` records the loaded account; 
   const byId = Object.fromEntries(list.entries.map((x) => [x.artifactId, x]));
   assert.deepEqual([byId[ART].watchable, byId[ART].due], [true, false], 'owned by the loaded account: not due');
   assert.deepEqual([byId[ART2].watchable, byId[ART2].failures], [false, 1]);
+});
+
+test('rewatch: a new load of the same account (the sign-in time moved) is offered again even if nobody looked in between; old and malformed registry files read cleanly', () => {
+  const w = ownedWorld();
+  const st = loadState(w.ctx);
+  st.signed = { acct: A, at: 1111, prev: null, cooling: {}, unloadedAt: {} };
+  saveState(w.ctx, st);
+  const [first] = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
+  assert.equal(first.loadId, loadIdOf(A, 1111));
+  markRewatched(w.ctx, [first]);
+  assert.deepEqual(collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch'), [], 'this load was handed out');
+  st.signed = { acct: A, at: 2222, prev: B, cooling: {}, unloadedAt: {} };   // away to B and back to A: a new sign-in time, no `home` command in between
+  saveState(w.ctx, st);
+  const again = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
+  assert.equal(again.length, 1);
+  assert.notEqual(again[0].key, first.key, 'the key carries the load, so an old ack does not cover it');
+  // an entry as 0.9.6 wrote it (no fail, no rewatch) and one with junk in both
+  writeFileSync(commentWatchFile(w.ctx), JSON.stringify({ v: 1, artifacts: {
+    [ART]: { sessions: [{ cliId: SID1 }], ownerAccount: A.toUpperCase() },
+    [ART2]: { sessions: [{ cliId: SID1 }], fail: { n: 'x', acct: 5 }, rewatch: 7 },
+  } }));
+  const r = readRegistry(w.ctx);
+  assert.deepEqual([r.artifacts[ART].fail, r.artifacts[ART].rewatch, r.artifacts[ART].ownerAccount], [null, null, A]);
+  assert.deepEqual([r.artifacts[ART2].fail, r.artifacts[ART2].rewatch], [null, null]);
 });
 
 /* ---------------------------------------------------------------- prune */
