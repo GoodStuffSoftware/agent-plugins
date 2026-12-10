@@ -15,7 +15,6 @@ import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint } from './items.mjs';
-import { syncOwnership, markRewatched } from './comments.mjs';
 import { pendingLinks } from '../accounts/cliprofiles.mjs';
 import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
 import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
@@ -29,12 +28,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const NAME_BAD = /^https?:|:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function activeOf(ctx) { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } }
-/** The open items. First puts the comment entries in step with the loaded account (0.9.7: one that left its owner goes back to sweep mode), the one write of a read. */
-const items = (ctx, cfg, now) => {
-  const active = activeOf(ctx);
-  try { syncOwnership(ctx, active, cfg); } catch { /* the items still come */ }
-  return collectItems(ctx, { now, cfg, active });
-};
+/** The open items. */
+const items = (ctx, cfg, now) => collectItems(ctx, { now, cfg, active: activeOf(ctx) });
 
 /** The newest record of this CLI session in any linked account: {localId, title} (nulls when the store has none). */
 export function lookupRecord(ctx, cliSessionId) {
@@ -118,19 +113,16 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
       try {
         const acked = new Set(readAck(ctx).keys);
         const rest = items(ctx, cfg, now());
-        const noRewatch = (set) => set.filter((i) => i.kind !== 'comments-rewatch');   // the mark below removes those items: the set another session computes next has none
-        const sets = [its, rest, noRewatch(its), noRewatch(rest)];
+        const sets = [its, rest];
         for (const s of sets) { const fresh = s.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); }
       } catch { /* the claim is a courtesy */ }
-      // 0.9.7: the re-arm items are in this answer: mark them handed out (once per artifact per account load)
-      try { markRewatched(ctx, its.filter((i) => i.kind === 'comments-rewatch')); } catch { /* shown again at the next check */ }
     }
     const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
     // 0.8.0: a connector-link item carries its sign-in link here (read from accounts/web-adds.json); the link is never part of the key or the fingerprint
     const links = new Map(); try { for (const l of pendingLinks(ctx, now())) links.set(`connector-link:${l.acct.slice(0, 8)}:${l.name}`, l.link); } catch { /* no links */ }
     const shown = its.map((i) => (i.kind === 'connector-link' && links.has(i.key) ? { ...i, link: links.get(i.key) } : i));
     emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: shown, text: texts, ...(note ? { note } : {}) },
-      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}${i.kind === 'comments-rewatch' ? `  url: ${i.url}  sessions: ${i.sessions.map((x) => x.localId).join(', ') || '(none)'}${i.noLocalId.length ? `  no local id: ${i.noLocalId.join(', ')}` : ''}` : ''}`)].join('\n'));
+      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}`)].join('\n'));
     return 0;
   }
 

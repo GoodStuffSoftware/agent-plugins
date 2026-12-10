@@ -12,7 +12,7 @@ import { join, dirname } from 'node:path';
 import { SID_RE } from './state.mjs';
 import { lookupRecord } from './cmd.mjs';
 import {
-  readRegistry, writeRegistry, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale, ownedBy,
+  readRegistry, writeRegistry, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale,
 } from './comments.mjs';
 
 export const COMMENTS_USAGE = 'usage: comments watch <url> --session <cliId> [--local <local_id>] | unwatch <url> --session <cliId> | list | seen <url> --threads "<id>:<n>[:r],..." [--failed]   (add --json for one JSON object)';
@@ -124,10 +124,10 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
     const due = new Set(dueEntries(reg, now, cfg, active).map((e) => e.artifactId));
     const entries = Object.values(reg.artifacts).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1)).map((e) => ({
       artifactId: e.artifactId, url: e.url, title: e.title, ownerAccount: e.ownerAccount, sessions: e.sessions, threads: Object.keys(e.seen).length,
-      lastSweepAt: e.lastSweepAt, intervalMin: e.intervalMin, dueAt: dueAtOf(e, active), due: due.has(e.artifactId), watchable: ownedBy(e, active), failures: e.fail?.n ?? 0, stale: isStale(e, now),
+      lastSweepAt: e.lastSweepAt, intervalMin: e.intervalMin, dueAt: dueAtOf(e, active), due: due.has(e.artifactId), failures: e.fail?.n ?? 0, stale: isStale(e, now),
     }));
     emit({ ok: true, relay: s.relay, pollMin: s.pollMin, maxPollMin: s.maxPollMin, pruned: dropped, entries },
-      [`comment relay: ${s.relay ? 'on' : 'off'} (poll ${s.pollMin} min, up to ${s.maxPollMin})`, ...(entries.length ? entries.map((e) => `  ${e.due ? '[due]' : e.watchable ? '[live]' : '[wait]'} ${e.title ?? e.url}  ${e.url}  sessions ${e.sessions.length}  swept ${ago(e.lastSweepAt)}, every ${e.intervalMin} min`) : ['  nothing registered'])].join('\n'));
+      [`comment relay: ${s.relay ? 'on' : 'off'} (poll ${s.pollMin} min, up to ${s.maxPollMin})`, ...(entries.length ? entries.map((e) => `  ${e.due ? '[due]' : '[wait]'} ${e.title ?? e.url}  ${e.url}  sessions ${e.sessions.length}  swept ${ago(e.lastSweepAt)}, every ${e.intervalMin} min`) : ['  nothing registered'])].join('\n'));
     return 0;
   }
 
