@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.8 - 2026-12-10
+
+### Fixed
+
+* **session-sync:** comments on an artifact the loaded account owns are relayed again. 0.9.7 assumed a desktop session could watch such an artifact live and skipped it in the comment sweep, but a local session that arms `ArtifactComments watch` there is refused too (wake state `not_armed`, reason `no_address`; only a cloud session can be woken), so those comments were never relayed. Every registered artifact is swept again, owned or not. The failure backoff (doubling to 24 hours, reset by a good read or a switch of the loaded account) and "no `comments-due` item when nothing is due" stay.
+* **session-sync:** the hook that registers a session for the relay also treats a `no_address` refusal as a refusal, so a local session on an owned artifact is registered.
+* **session-sync:** an entry 0.9.7 had marked as handed out (`rewatch` in `accounts/comment-watch.json`) is due again at the first sweep after the upgrade, with its failure backoff cleared; nothing to edit by hand. The mark is no longer written.
+
+### Removed
+
+* **session-sync:** the `comments-rewatch` home item and its steps in the `home` skill (sessions are no longer asked to re-arm the watch), and the `watchable` field of `comments list`.
+
+### Tests
+
+* **session-sync:** `comments` cases for an owned entry that stays due after a `no_address` refusal, owned entries in the sweep for either loaded account, and the upgrade from a 0.9.7 file.
+
 ## 0.9.7 - 2026-12-10
 
 ### Changed

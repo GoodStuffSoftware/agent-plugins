@@ -1,17 +1,17 @@
 /**
  * home/comments.mjs - the comment relay registry and its pure logic (0.7.0). No heavy imports: items.mjs, the hook and the CLI all load it.
  *
- * `ArtifactComments watch` fails for an artifact the app's account does not own ("no live-channel credential"). A session that hits that
+ * `ArtifactComments watch` fails when the session cannot hold a live watch (another account's artifact: "no live-channel credential"; a local session: `no_address`, even on an owned artifact). A session that hits that
  * is registered here; the home chat sweeps the due entries (reads the comments through ArtifactComments, which only a session can do) and
  * wakes the registered sessions. State: `accounts/comment-watch.json`, written atomically, never synced.
  *
  *   {v:1, artifacts: {<id>: {artifactId, url, title, ownerAccount, sessions:[{cliId, localId|null, at}],
  *                            seen:{<threadId>:{n, resolved}}, lastSweepAt|null, intervalMin, addedAt, touchedAt,
- *                            fail:{n, acct}|null,   // 0.9.7: consecutive failed reads and the loaded account they happened under
- *                            rewatch:<load id>|null}}}   // 0.9.7: the account load (loadIdOf) the "arm the live watch" item was handed out for
+ *                            fail:{n, acct}|null}}}   // 0.9.7: consecutive failed reads and the loaded account they happened under
  *
- * 0.9.7: an entry whose owner is the loaded account is not swept (that account can watch it live: the home asks its sessions to re-arm the watch once);
- * failed reads back off up to 24 h, and a change of the loaded account starts them over.
+ * Every entry is swept, whoever owns the artifact: a local desktop session cannot hold a live watch even on an artifact its own account owns (the tool refuses
+ * with `not_armed` / `no_address`; only a cloud session can be woken). 0.9.7 exempted owned entries and asked sessions to re-arm: wrong, removed in 0.9.8.
+ * Failed reads back off up to 24 h (0.9.7), and a change of the loaded account starts them over. A 0.9.7 file with `rewatch` marks reads as due now.
  */
 
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
@@ -22,8 +22,8 @@ import { pidAlive } from '../lock.mjs';
 export const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const URL_RE = /claude\.ai\/(?:code\/)?artifact\/([A-Za-z0-9_-]{6,64})/;
 const THREAD_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-/** What the tool says when the account cannot subscribe to live comments of this artifact. */
-export const REFUSED_RE = /no live-channel credential|no_subscription_token|another organi[sz]ation/i;
+/** What the tool says when this session cannot hold a live watch: no credential for another account's artifact, or (0.9.8) `no_address` for a local session, even on an artifact its own account owns. */
+export const REFUSED_RE = /no live-channel credential|no_subscription_token|no_address|not_armed|another organi[sz]ation/i;
 export const STALE_MS = 7 * 24 * 3600 * 1000;
 /** Failed reads double the interval up to this (24 h), whatever `comments.maxPollMin` says. */
 export const FAIL_CAP_MIN = 24 * 60;
@@ -57,15 +57,16 @@ export function readRegistry(ctx) {
   if (j && j.v === 1 && j.artifacts && typeof j.artifacts === 'object') {
     for (const [id, e] of Object.entries(j.artifacts)) {
       if (!ID_RE.test(id) || !e || typeof e !== 'object') continue;
+      // 0.9.8: a 0.9.7 entry with a `rewatch` mark was exempted from the sweep: it is due again now (no backoff, never swept). The mark is not kept.
+      const marked = typeof e.rewatch === 'string' && e.rewatch !== '';
       artifacts[id] = {
         artifactId: id, url: typeof e.url === 'string' ? e.url : urlOf(id), title: e.title ?? null, ownerAccount: typeof e.ownerAccount === 'string' && e.ownerAccount ? e.ownerAccount.toLowerCase() : null,
         sessions: (Array.isArray(e.sessions) ? e.sessions : []).filter((s) => s && typeof s.cliId === 'string').map((s) => ({ cliId: s.cliId, localId: s.localId ?? null, at: Number.isFinite(s.at) ? s.at : 0 })),
         seen: e.seen && typeof e.seen === 'object' ? e.seen : {},
         baselined: e.baselined === true,
-        fail: e.fail && typeof e.fail === 'object' && Number.isInteger(e.fail.n) && e.fail.n >= 1 ? { n: e.fail.n, acct: typeof e.fail.acct === 'string' ? e.fail.acct.toLowerCase() : null } : null,
-        rewatch: typeof e.rewatch === 'string' && e.rewatch ? e.rewatch.toLowerCase() : null,
-        lastSweepAt: Number.isFinite(e.lastSweepAt) ? e.lastSweepAt : null,
-        intervalMin: Number.isFinite(e.intervalMin) && e.intervalMin >= 1 ? e.intervalMin : 10,
+        fail: !marked && e.fail && typeof e.fail === 'object' && Number.isInteger(e.fail.n) && e.fail.n >= 1 ? { n: e.fail.n, acct: typeof e.fail.acct === 'string' ? e.fail.acct.toLowerCase() : null } : null,
+        lastSweepAt: !marked && Number.isFinite(e.lastSweepAt) ? e.lastSweepAt : null,
+        intervalMin: !marked && Number.isFinite(e.intervalMin) && e.intervalMin >= 1 ? e.intervalMin : 10,
         addedAt: Number.isFinite(e.addedAt) ? e.addedAt : 0,
         touchedAt: Number.isFinite(e.touchedAt) ? e.touchedAt : (Number.isFinite(e.addedAt) ? e.addedAt : 0),
       };
@@ -118,7 +119,7 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
  */
 export function addWatch(reg, { id, title = null, ownerAccount = null, cliId, localId = null, now, pollMin = 10 }) {
   let e = reg.artifacts[id];
-  if (!e) { e = reg.artifacts[id] = { artifactId: id, url: urlOf(id), title: null, ownerAccount: null, sessions: [], seen: {}, fail: null, rewatch: null, lastSweepAt: null, intervalMin: pollMin, addedAt: now, touchedAt: now }; }
+  if (!e) { e = reg.artifacts[id] = { artifactId: id, url: urlOf(id), title: null, ownerAccount: null, sessions: [], seen: {}, fail: null, lastSweepAt: null, intervalMin: pollMin, addedAt: now, touchedAt: now }; }
   if (!e.title && oneLine(title)) e.title = oneLine(title);
   if (!e.ownerAccount && ownerAccount) e.ownerAccount = String(ownerAccount).toLowerCase();
   let s = e.sessions.find((x) => x.cliId === cliId);
@@ -140,8 +141,6 @@ export function removeWatch(reg, id, cliId) {
   return e.sessions.length !== n;
 }
 
-/** Is the loaded account the owner of this entry's artifact? Then it can watch the artifact live, and the entry needs no sweep. An unknown owner or account is never "owned". */
-export const ownedBy = (e, active) => !!active && !!e.ownerAccount && e.ownerAccount === String(active).toLowerCase();
 /**
  * The time an entry is due: right away when never swept, else one interval after the last sweep. When failed reads were recorded under another
  * loaded account than `active`, the backoff does not apply any more: it is due now (tried at the next sweep).
@@ -151,50 +150,11 @@ export const dueAtOf = (e, active = null) => {
   return e.lastSweepAt == null ? e.addedAt : e.lastSweepAt + e.intervalMin * 60000;
 };
 export const isStale = (e, now) => now - e.touchedAt > STALE_MS;
-/** The entries due for a sweep at `now` (empty when `comments.relay` is false). An entry the loaded account (`active`) owns is not due. Pure. */
+/** The entries due for a sweep at `now` (empty when `comments.relay` is false). Owned or not: a local session cannot hold a live watch, so every registered entry is swept. Pure. */
 export function dueEntries(reg, now, cfg = {}, active = null) {
   const s = settingsOf(cfg);
   if (!s.relay) return [];
-  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && !ownedBy(e, active) && dueAtOf(e, active) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
-}
-/** Which load of which account this is: the account and the time the app's sign-in last changed (`state.signed.at`), so a switch away and back is a new load even when nobody looked in between. null without an account. */
-export const loadIdOf = (active, signedAt = 0) => (active ? `${String(active).toLowerCase()}@${Number.isFinite(signedAt) ? signedAt : 0}` : null);
-/** The entries the loaded account can now watch live and whose sessions were not asked yet for this load (`loadId`, from loadIdOf): one item each, once per account load. Pure. */
-export function rewatchEntries(reg, now, cfg = {}, active = null, loadId = loadIdOf(active)) {
-  if (!settingsOf(cfg).relay || !active || !loadId) return [];
-  const a = String(active).toLowerCase();
-  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && ownedBy(e, a) && e.rewatch !== loadId).sort((x, y) => (x.artifactId < y.artifactId ? -1 : 1));
-}
-/**
- * Keep the entries in step with the loaded account (read-modify-write under the lock; a no-op write is skipped). An entry that was handed out for re-arming but is
- * not owned by the loaded account any more goes back to sweep mode: the mark and the failure count are cleared and the interval starts again at pollMin.
- * Returns the ids that went back.
- */
-export function syncOwnership(ctx, active, cfg = {}) {
-  const a = active ? String(active).toLowerCase() : null;
-  if (!a) return [];
-  const away = (reg) => Object.values(reg.artifacts).filter((e) => e.rewatch && !ownedBy(e, a));
-  if (!away(readRegistry(ctx)).length) return [];   // the common poll: no lock, no write
-  return withRegistryLock(ctx, () => {
-    const reg = readRegistry(ctx);
-    const back = [];
-    for (const e of Object.values(reg.artifacts)) {
-      if (e.rewatch && !ownedBy(e, a)) { e.rewatch = null; e.fail = null; e.intervalMin = settingsOf(cfg).pollMin; back.push(e.artifactId); }
-    }
-    if (back.length) writeRegistry(ctx, reg);
-    return back;
-  });
-}
-/** Record that these re-arm items ({artifactId, loadId}, as the items carry them) were handed to the home (the home's `check` does it). */
-export function markRewatched(ctx, its) {
-  const list = (its ?? []).filter((i) => i && i.artifactId && typeof i.loadId === 'string');
-  if (!list.length) return;
-  withRegistryLock(ctx, () => {
-    const reg = readRegistry(ctx);
-    let n = 0;
-    for (const i of list) { const e = reg.artifacts[i.artifactId]; if (e && ownedBy(e, i.loadId.split('@')[0]) && e.rewatch !== i.loadId) { e.rewatch = i.loadId; n++; } }
-    if (n) writeRegistry(ctx, reg);
-  });
+  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && dueAtOf(e, active) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
 }
 /** The window a sweep falls in: one per `pollMin` minutes. The home item key carries it, so it wakes the home once per window and `home ack` covers one window. */
 export const windowOf = (now, pollMin) => Math.floor(now / (Math.max(1, pollMin) * 60000));
