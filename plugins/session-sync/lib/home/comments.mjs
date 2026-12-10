@@ -1,7 +1,7 @@
 /**
  * home/comments.mjs - the comment relay registry and its pure logic (0.7.0). No heavy imports: items.mjs, the hook and the CLI all load it.
  *
- * `ArtifactComments watch` fails for an artifact the app's account does not own ("no live-channel credential"). A session that hits that
+ * `ArtifactComments watch` fails when the session cannot hold a live watch (another account's artifact: "no live-channel credential"; a local session: `no_address`, even on an owned artifact). A session that hits that
  * is registered here; the home chat sweeps the due entries (reads the comments through ArtifactComments, which only a session can do) and
  * wakes the registered sessions. State: `accounts/comment-watch.json`, written atomically, never synced.
  *
@@ -23,7 +23,7 @@ export const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const URL_RE = /claude\.ai\/(?:code\/)?artifact\/([A-Za-z0-9_-]{6,64})/;
 const THREAD_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 /** What the tool says when this session cannot hold a live watch: no credential for another account's artifact, or (0.9.8) `no_address` for a local session, even on an artifact its own account owns. */
-export const REFUSED_RE = /no live-channel credential|no_subscription_token|\bno_address\b|another organi[sz]ation/i;
+export const REFUSED_RE = /no live-channel credential|no_subscription_token|no_address|not_armed|another organi[sz]ation/i;
 export const STALE_MS = 7 * 24 * 3600 * 1000;
 /** Failed reads double the interval up to this (24 h), whatever `comments.maxPollMin` says. */
 export const FAIL_CAP_MIN = 24 * 60;

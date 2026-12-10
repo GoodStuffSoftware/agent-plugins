@@ -46,7 +46,7 @@ async function register(ctx, cfg, { id, cliId, localId = null }) {
 }
 
 /**
- * PostToolUse, matcher ArtifactComments. A refused `watch` (the account minted no live channel) registers the session and answers with one
+ * PostToolUse, matcher ArtifactComments. A refused `watch` (the session cannot hold a live watch) registers the session and answers with one
  * context line for that session only; `watch` with on:false removes the session; anything else is silence. Never throws.
  */
 export async function commentsHookText(ctx, input, { cfg = {}, log = () => {} } = {}) {
@@ -69,7 +69,7 @@ export async function commentsHookText(ctx, input, { cfg = {}, log = () => {} } 
     if (!REFUSED_RE.test(text)) return '';
     const r = await register(ctx, cfg, { id, cliId });
     log(`comments: session ${cliId.slice(0, 8)} registered for ${id}${r.added ? '' : ' (again)'}`);
-    return 'session-sync relays new comments on this artifact to this session: its live watch is not available for this account, so session-sync checks it for you. When a session-sync message says there is new comment activity, read the comments with ArtifactComments read.';
+    return 'session-sync relays new comments on this artifact to this session: its live watch is not available for this session or account, so session-sync checks it for you. When a session-sync message says there is new comment activity, read the comments with ArtifactComments read.';
   } catch (e) { try { log(`comments hook failed: ${e?.message || e}`); } catch { /* none */ } return ''; }
 }
 

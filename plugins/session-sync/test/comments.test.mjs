@@ -15,9 +15,6 @@ import {
   pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN,
 } from '../lib/home/comments.mjs';
 import { commentsCommand, commentsHookText } from '../lib/home/comments-cmd.mjs';
-import { homeCommand } from '../lib/home/cmd.mjs';
-import { writeHome } from '../lib/home/state.mjs';
-import { loadState, saveState } from '../lib/accounts/state.mjs';
 import { collectItems, fingerprint } from '../lib/home/items.mjs';
 import { readAck, writeAck } from '../lib/home/state.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';

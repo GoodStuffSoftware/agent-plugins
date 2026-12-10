@@ -56,9 +56,9 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
 
 ## Comment sweep
 
-An artifact owned by the other account cannot be watched from this account: `ArtifactComments watch` is refused, and a hook registers the session that tried. The plugin makes no claude.ai call, so only a session can read the comments. This chat reads them and wakes the sessions that use the artifact. Commands use the same prefix with `comments` in place of `home`; add `--json` to each.
+`ArtifactComments watch` is refused when the session cannot hold a live watch (an artifact the other account owns, or any local session), and a hook registers the session that tried. The plugin makes no claude.ai call, so only a session can read the comments. This chat reads them and wakes the sessions that use the artifact. Commands use the same prefix with `comments` in place of `home`; add `--json` to each.
 
-Every registered artifact is swept, owned by the loaded account or not: a local session cannot hold a live watch even on its own account's artifact (the tool answers `not_armed` / `no_address`). Reads that fail back off: each consecutive `--failed` under the same loaded account doubles the interval, up to 24 hours; a good read, or a switch of the loaded account, starts it over (the artifact is tried at the next sweep).
+Every registered artifact is swept, owned by the loaded account or not (the tool answers `not_armed` / `no_address` to a local session even on its own artifact). Reads that fail back off: each consecutive `--failed` under the same loaded account doubles the interval, up to 24 hours; a good read, or a switch of the loaded account, starts it over (the artifact is tried at the next sweep).
 
 | Command | What it does |
 |---|---|

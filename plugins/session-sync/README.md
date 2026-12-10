@@ -238,7 +238,7 @@ Limits of the relay:
 - Each sweep is one home-chat turn. With no home, or a dead one, nothing is swept (the offer card covers it).
 - Only artifacts this account can read are swept (shared with Editor access). An artifact the other account owns and never shared cannot be read at all.
 - Reply and resolve work only on threads a writer has sent to Claude; plain comments can only be read.
-- When the app runs as the owner account, the session can watch natively. The relay keeps working anyway, and a duplicate wake is harmless: the target re-reads and finds nothing new.
+- A cloud session can be woken by a live watch; a local desktop session cannot, even on an artifact its own account owns. The relay covers the local case, and a duplicate wake is harmless: the target re-reads and finds nothing new.
 
 ## Remote Control after a restart
 
