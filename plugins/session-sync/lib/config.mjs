@@ -111,6 +111,16 @@ export function pluginMirrorSettings(cfg = {}) {
 }
 
 /**
+ * CLI identity (0.9.4, accounts/cliidentity.mjs): `align` (default true) lets session-sync write the loaded account's stored `oauthAccount` block into
+ * `~/.claude.json` at a switch, in the SessionStart hook and by hand. false: align is skipped everywhere; capture still runs. `config cliIdentity.align true|false`.
+ */
+export const CLI_IDENTITY_DEFAULTS = Object.freeze({ align: true });
+export function cliIdentitySettings(cfg = {}) {
+  const raw = cfg?.cliIdentity && typeof cfg.cliIdentity === 'object' ? cfg.cliIdentity : {};
+  return { align: raw.align === undefined ? CLI_IDENTITY_DEFAULTS.align : raw.align !== false };
+}
+
+/**
  * Cross-org first-prompt notice (0.5.28, accounts/crossorg.mjs): `prompt` is 'warn' (default: a one-time warning with the first prompt of a session that
  * last ran under the other account before the newest switch), 'block' (the same text blocks that prompt once; sending it again goes through) or 'off'.
  * `config crossOrg.prompt warn|block|off`.
@@ -206,6 +216,8 @@ export const DEFAULTS = Object.freeze({
   pluginMirror: PLUGIN_MIRROR_DEFAULTS,
   // First prompt after an account switch (see crossOrgSettings; `config crossOrg.prompt warn|block|off`).
   crossOrg: CROSS_ORG_DEFAULTS,
+  // Keep the CLI's cached identity (`oauthAccount` of ~/.claude.json) in step with the app's account (see cliIdentitySettings; `config cliIdentity.align true|false`).
+  cliIdentity: CLI_IDENTITY_DEFAULTS,
   // The one session-sync chat of this machine (see homeSettings; edit config.json: home.routing|pollSec|waitMaxMin).
   home: HOME_DEFAULTS,
   // The comment relay for artifacts this account cannot watch (see commentsSettings; `config comments.relay|pollMin|maxPollMin`).
@@ -222,6 +234,7 @@ export function loadConfig() {
   cfg.connectorParity = connectorParitySettings(file);
   cfg.pluginMirror = pluginMirrorSettings(file);
   cfg.crossOrg = crossOrgSettings(file);
+  cfg.cliIdentity = cliIdentitySettings(file);
   cfg.home = homeSettings(file);
   cfg.comments = commentsSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
@@ -255,6 +268,7 @@ export function saveConfig(patch) {
   if (patch.home && typeof patch.home === 'object') next.home = { ...(current.home && typeof current.home === 'object' ? current.home : {}), ...patch.home };
   if (patch.comments && typeof patch.comments === 'object') next.comments = { ...(current.comments && typeof current.comments === 'object' ? current.comments : {}), ...patch.comments };
   if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
+  if (patch.cliIdentity && typeof patch.cliIdentity === 'object') next.cliIdentity = { ...(current.cliIdentity && typeof current.cliIdentity === 'object' ? current.cliIdentity : {}), ...patch.cliIdentity };
   // Never persist derived fields
   delete next.remoteFrom;
   mkdirSync(dirname(CONFIG_FILE), { recursive: true });
@@ -313,6 +327,7 @@ export function describeConfig(cfg = loadConfig()) {
     connectorParity: connectorParitySettings(cfg),
     pluginMirror: pluginMirrorSettings(cfg),
     crossOrg: crossOrgSettings(cfg),
+    cliIdentity: cliIdentitySettings(cfg),
     home: homeSettings(cfg),
     comments: commentsSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],

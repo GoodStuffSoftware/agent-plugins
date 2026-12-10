@@ -404,6 +404,17 @@ Once a profile is registered, the session-sync chat (home) adds the other accoun
 
 **A local entry and a claude.ai connector are separate.** A local MCP entry (in `~/.claude.json`, see Local connector entries above) and a claude.ai connector with the same url are two things. A sign-in to a local entry is shared by the whole machine, but a session that was already open keeps its connection state until it reconnects. While the signed-in account has the connector, the local-entry hold (`accounts local-entry add`) switches the local entry off, so the same server does not load twice.
 
+### CLI identity
+
+The Claude CLI stamps every Remote Control link with the owner it finds in the `oauthAccount` block of `~/.claude.json`. When the desktop app is signed in to a different account than that block, the CLI cannot confirm the owner, and the link opens as "Chat on <host>" with its history hidden. session-sync keeps the block in step with the app's account.
+
+* **What is stored.** One copy of each linked account's `oauthAccount` block, one file per account: `~/.claude/session-sync/accounts/cli-identity/<accountUuid>.json`, with the capture time and where it came from. A block is stored only under its own account and is never merged with another's. Nothing else from `~/.claude.json` is read or kept, and the block is never printed: output and logs show 8-character prefixes and codes only.
+* **When it captures.** On each waiter pass and at session start, if the block in `~/.claude.json` belongs to a linked account and differs from the stored copy. Capture always runs first, so the terminal login's block is saved before anything overwrites it.
+* **When it aligns.** At a detected account switch (before the switch sweep and before sessions resume), at session start, and on request. If the app's account has a stored block and `~/.claude.json` holds another, the block is replaced: only the `oauthAccount` key changes. The write goes through a temp file and a rename, after a check that no CLI changed the file meanwhile, then a read-back. With no stored block for the app's account nothing is written, and `accounts ready` warns `cli-identity-missing`.
+* **Commands.** `accounts cli-identity status`, `capture [--profile <folder>]` and `align [--dry-run]`, each with `--json`. `capture --profile` reads only the `oauthAccount` key of a registered CLI profile folder, by hand only, and stores it when the account matches the profile's.
+* **Turn it off.** `node lib/cli.mjs config cliIdentity.align false` stops every align (by hand too) and keeps capturing. The default is `true`.
+* **Reverse it.** Sign the app back in to the other account and run `accounts cli-identity align`: its stored block goes back. To drop what is stored, delete the files in the `cli-identity` folder.
+
 ## Notes from actually running this on Windows
 
 These cost real debugging time. If you're building something similar, they'll save you a day:

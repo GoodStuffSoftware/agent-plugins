@@ -52,6 +52,8 @@ import { usedToolIds, usedNames } from './accounts/connuse.mjs';
 
 import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntriesStatus, rememberClaude, readRecord as readLocalRecord } from './accounts/localentries.mjs';
 import { localEntryProblem } from './config.mjs';
+import { identityStep, identityReport, formatCliIdentity } from './accounts/cliidentity-step.mjs';
+import { captureProfile } from './accounts/cliidentity.mjs';
 import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
 import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider, pluginCli } from './accounts/connrestore.mjs';
@@ -570,6 +572,8 @@ async function accountsHookStep() {
     try { if (route.mode === 'legacy' && CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     // 0.5.22 leg B: once per machine and entry, what a plugin-added local connector needs (sign-in, permissions); a claim file, no spawn
     try { if (say && CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
+    // 0.9.4: keep the CLI's cached identity in step with the app's account: capture, then align. Silent, bounded (a short lock wait, two tries), never blocks.
+    try { const ctx = makeCtx(); if (ctx.store) identityStep(ctx, { align: true, alignEnabled: CFG.cliIdentity?.align !== false, log, alignOpts: { tries: 2, lockWaitMs: 300, raceWaitMs: 50 } }); } catch { /* never block a session */ }
     await accountsHookStepInner(parts, say);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
     try { rcLogonTaskSetup(); } catch { /* never block a session */ }
@@ -1021,6 +1025,50 @@ async function connectorAddWebCommand(ctx, args) {
  * authMethod; no file inside the folder is ever opened. The account is found by the login's org (the captured connector sets, the app's own folders) or by a
  * configured email (config artifactShare.email). `list` reads the registry only and starts nothing.
  */
+/**
+ * 0.9.4: `accounts cli-identity status | capture [--profile <folder>] | align [--dry-run]` (each with --json). Codes and 8-character prefixes only: the
+ * `oauthAccount` block is never printed. `align` obeys config cliIdentity.align (false: nothing is written, by hand included); capture always runs.
+ */
+async function cliIdentityCommand(ctx, args) {
+  const sub = args[0];
+  const usage = 'Usage: accounts cli-identity status | capture [--profile <folder>] | align [--dry-run]  [--json]';
+  const say = (facts, lines) => emit({ command: 'cli-identity', ...facts }, lines);
+  if (sub === 'status') {
+    const r = identityReport(ctx);
+    say({ ok: true, action: 'status', ...r }, [formatCliIdentity(r)]);
+    return 0;
+  }
+  if (sub === 'capture') {
+    const pi = args.indexOf('--profile');
+    if (pi >= 0) {
+      const dir = args[pi + 1];
+      if (!dir || dir.startsWith('--')) { console.error(usage); return 2; }
+      const r = captureProfile(ctx, dir);
+      log(`cli-identity: capture --profile ${r.status}${r.acct ? ` acct ${r.acct}` : ''}`);
+      const ok = ['stored', 'updated', 'unchanged'].includes(r.status);
+      say({ ok, action: 'capture', profile: true, status: r.status, acct: r.acct ?? null, ...(r.found ? { found: r.found } : {}) }, [ok ? `CLI identity of the profile folder: ${r.status} for account ${r.acct}.` : `CLI identity of the profile folder not stored: ${r.status}${r.acct ? ` (account ${r.acct}${r.found ? `, the folder holds ${r.found}` : ''})` : ''}.`]);
+      return ok ? 0 : 1;
+    }
+    const r = identityStep(ctx, { align: false, log }).capture;
+    const ok = ['stored', 'updated', 'unchanged'].includes(r.status);
+    say({ ok, action: 'capture', profile: false, status: r.status, acct: r.acct ?? null }, [ok ? `CLI identity: ${r.status} for account ${r.acct}.` : `CLI identity not stored: ${r.status}${r.acct ? ` (config holds account ${r.acct})` : ''}.`]);
+    return ok ? 0 : 1;
+  }
+  if (sub === 'align') {
+    const dryRun = args.includes('--dry-run');
+    const alignEnabled = loadConfig().cliIdentity?.align !== false;
+    const r = identityStep(ctx, { align: true, alignEnabled, dryRun, log });
+    const a = r.align ?? { status: 'error', acct: null, wrote: false };
+    const ok = ['aligned', 'already', 'would-align'].includes(a.status);
+    const words = { aligned: 'aligned to', already: 'already matches', 'would-align': 'would align to', disabled: 'skipped: config cliIdentity.align is false', 'no-block': 'no stored block for', 'no-loaded-account': 'skipped: the app account is not known' };
+    say({ ok, action: 'align', dryRun, status: a.status, acct: a.acct ?? null, wrote: !!a.wrote, capture: { status: r.capture.status, acct: r.capture.acct ?? null } },
+      [`CLI identity: ${words[a.status] ?? `not aligned (${a.status}) for`}${a.acct && !['disabled', 'no-loaded-account'].includes(a.status) ? ` ${a.acct}` : ''}${a.status === 'no-block' ? '; run accounts cli-identity capture while signed in to it' : ''}.`]);
+    return ok ? 0 : 1;
+  }
+  console.error(usage);
+  return 2;
+}
+
 async function cliProfileCommand(ctx, args) {
   const sub = args[0];
   const usage = 'Usage: accounts cli-profile add <absolute folder> | remove <absolute folder> | list | check  [--json]   (sign a folder in first: set CLAUDE_CONFIG_DIR to it, run `claude auth login`)';
@@ -1305,6 +1353,7 @@ async function accountsCommand(sub, args) {
     const rcs = rcRestoreNow();
     st.rcNames = await rcNameStatus(ctx, { appRunning: st.app.running, sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' });   // 0.5.20: read only
     try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
+    try { st.cliIdentity = identityReport(ctx); } catch { /* a status line, never a failure */ }   // 0.9.4: prefixes and codes only
     const lines = formatStatus(st, { all: has('--all') });
     try {   // 0.5.24: sessions asked to check their connectors after the latest switch
       const sw = newestSwitchMs(ctx.acc);
@@ -1462,6 +1511,7 @@ async function accountsCommand(sub, args) {
   if (sub === 'connectors') return connectorsCommand(ctx, args);
   if (sub === 'connector-add-web') return connectorAddWebCommand(ctx, args);
   if (sub === 'cli-profile') return cliProfileCommand(ctx, args);
+  if (sub === 'cli-identity') return await cliIdentityCommand(ctx, args.slice(0));
   if (sub === 'connector-waive') return connectorWaiveCommand(ctx, args);
   if (sub === 'connector-approve') return connectorApproveCommand(ctx, args);
   if (sub === 'connector-stale') return connectorStaleCommand(ctx, args);
@@ -1521,12 +1571,12 @@ async function accountsCommand(sub, args) {
     const i = args.indexOf('--reason');
     // ui (S4): every pass that runs with Claude closed shows a tray icon and balloons (a notification on macOS and Linux); config progressIcon turns it off
     const ui = createProgressUi({ enabled: loadConfig().progressIcon !== false });
-    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow });
+    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false });
     log(`accounts waiter: ${out.exit}${out.report ? ` (${out.report.op} ${out.report.ok ? 'ok' : out.report.error ?? out.report.reason ?? 'not ok'})` : ''}`);
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1628,6 +1678,14 @@ if (cmd === 'config') {
     saveConfig({ crossOrg: { prompt: v } });
     log(`config: crossOrg.prompt -> ${v}`);
     console.log(JSON.stringify({ ok: true, 'crossOrg.prompt': v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'cliIdentity.align') {
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config cliIdentity.align <true|false>   (a value is required)'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ cliIdentity: { align: on } });
+    log(`config: cliIdentity.align -> ${on}`);
+    console.log(JSON.stringify({ ok: true, 'cliIdentity.align': on, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
   if (key === 'pluginMirror.enabled' || key === 'pluginMirror.catalog') {
@@ -1754,7 +1812,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align');
   process.exit(2);
 }
 
