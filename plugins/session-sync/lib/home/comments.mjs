@@ -6,7 +6,12 @@
  * wakes the registered sessions. State: `accounts/comment-watch.json`, written atomically, never synced.
  *
  *   {v:1, artifacts: {<id>: {artifactId, url, title, ownerAccount, sessions:[{cliId, localId|null, at}],
- *                            seen:{<threadId>:{n, resolved}}, lastSweepAt|null, intervalMin, addedAt, touchedAt}}}
+ *                            seen:{<threadId>:{n, resolved}}, lastSweepAt|null, intervalMin, addedAt, touchedAt,
+ *                            fail:{n, acct}|null,   // 0.9.7: consecutive failed reads and the loaded account they happened under
+ *                            rewatch:<account>|null}}}   // 0.9.7: the loaded account the "arm the live watch" item was handed out for
+ *
+ * 0.9.7: an entry whose owner is the loaded account is not swept (that account can watch it live: the home asks its sessions to re-arm the watch once);
+ * failed reads back off up to 24 h, and a change of the loaded account starts them over.
  */
 
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
@@ -20,6 +25,8 @@ const THREAD_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 /** What the tool says when the account cannot subscribe to live comments of this artifact. */
 export const REFUSED_RE = /no live-channel credential|no_subscription_token|another organi[sz]ation/i;
 export const STALE_MS = 7 * 24 * 3600 * 1000;
+/** Failed reads double the interval up to this (24 h), whatever `comments.maxPollMin` says. */
+export const FAIL_CAP_MIN = 24 * 60;
 /** A session registered less than this long ago is not dropped as "gone" (its record may not be saved yet). */
 export const GONE_GRACE_MS = 30 * 60 * 1000;
 
@@ -55,6 +62,8 @@ export function readRegistry(ctx) {
         sessions: (Array.isArray(e.sessions) ? e.sessions : []).filter((s) => s && typeof s.cliId === 'string').map((s) => ({ cliId: s.cliId, localId: s.localId ?? null, at: Number.isFinite(s.at) ? s.at : 0 })),
         seen: e.seen && typeof e.seen === 'object' ? e.seen : {},
         baselined: e.baselined === true,
+        fail: e.fail && typeof e.fail === 'object' && Number.isInteger(e.fail.n) && e.fail.n >= 1 ? { n: e.fail.n, acct: typeof e.fail.acct === 'string' ? e.fail.acct.toLowerCase() : null } : null,
+        rewatch: typeof e.rewatch === 'string' && e.rewatch ? e.rewatch.toLowerCase() : null,
         lastSweepAt: Number.isFinite(e.lastSweepAt) ? e.lastSweepAt : null,
         intervalMin: Number.isFinite(e.intervalMin) && e.intervalMin >= 1 ? e.intervalMin : 10,
         addedAt: Number.isFinite(e.addedAt) ? e.addedAt : 0,
@@ -109,7 +118,7 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
  */
 export function addWatch(reg, { id, title = null, ownerAccount = null, cliId, localId = null, now, pollMin = 10 }) {
   let e = reg.artifacts[id];
-  if (!e) { e = reg.artifacts[id] = { artifactId: id, url: urlOf(id), title: null, ownerAccount: null, sessions: [], seen: {}, lastSweepAt: null, intervalMin: pollMin, addedAt: now, touchedAt: now }; }
+  if (!e) { e = reg.artifacts[id] = { artifactId: id, url: urlOf(id), title: null, ownerAccount: null, sessions: [], seen: {}, fail: null, rewatch: null, lastSweepAt: null, intervalMin: pollMin, addedAt: now, touchedAt: now }; }
   if (!e.title && oneLine(title)) e.title = oneLine(title);
   if (!e.ownerAccount && ownerAccount) e.ownerAccount = String(ownerAccount).toLowerCase();
   let s = e.sessions.find((x) => x.cliId === cliId);
@@ -131,14 +140,59 @@ export function removeWatch(reg, id, cliId) {
   return e.sessions.length !== n;
 }
 
-/** The time an entry is due: right away when never swept, else one interval after the last sweep. */
-export const dueAtOf = (e) => (e.lastSweepAt == null ? e.addedAt : e.lastSweepAt + e.intervalMin * 60000);
+/** Is the loaded account the owner of this entry's artifact? Then it can watch the artifact live, and the entry needs no sweep. An unknown owner or account is never "owned". */
+export const ownedBy = (e, active) => !!active && !!e.ownerAccount && e.ownerAccount === String(active).toLowerCase();
+/**
+ * The time an entry is due: right away when never swept, else one interval after the last sweep. When failed reads were recorded under another
+ * loaded account than `active`, the backoff does not apply any more: it is due now (tried at the next sweep).
+ */
+export const dueAtOf = (e, active = null) => {
+  if (active && e.fail && e.fail.acct !== String(active).toLowerCase()) return e.addedAt;
+  return e.lastSweepAt == null ? e.addedAt : e.lastSweepAt + e.intervalMin * 60000;
+};
 export const isStale = (e, now) => now - e.touchedAt > STALE_MS;
-/** The entries due for a sweep at `now` (empty when `comments.relay` is false). Pure. */
-export function dueEntries(reg, now, cfg = {}) {
+/** The entries due for a sweep at `now` (empty when `comments.relay` is false). An entry the loaded account (`active`) owns is not due. Pure. */
+export function dueEntries(reg, now, cfg = {}, active = null) {
   const s = settingsOf(cfg);
   if (!s.relay) return [];
-  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && dueAtOf(e) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
+  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && !ownedBy(e, active) && dueAtOf(e, active) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
+}
+/** The entries the loaded account can now watch live and whose sessions were not asked yet for this account: one item each, once per account load. Pure. */
+export function rewatchEntries(reg, now, cfg = {}, active = null) {
+  if (!settingsOf(cfg).relay || !active) return [];
+  const a = String(active).toLowerCase();
+  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && ownedBy(e, a) && e.rewatch !== a).sort((x, y) => (x.artifactId < y.artifactId ? -1 : 1));
+}
+/**
+ * Keep the entries in step with the loaded account (read-modify-write under the lock; a no-op write is skipped). An entry that was handed out for re-arming but is
+ * not owned by the loaded account any more goes back to sweep mode: the mark and the failure count are cleared and the interval starts again at pollMin.
+ * Returns the ids that went back.
+ */
+export function syncOwnership(ctx, active, cfg = {}) {
+  const a = active ? String(active).toLowerCase() : null;
+  if (!a) return [];
+  const away = (reg) => Object.values(reg.artifacts).filter((e) => e.rewatch && !ownedBy(e, a));
+  if (!away(readRegistry(ctx)).length) return [];   // the common poll: no lock, no write
+  return withRegistryLock(ctx, () => {
+    const reg = readRegistry(ctx);
+    const back = [];
+    for (const e of Object.values(reg.artifacts)) {
+      if (e.rewatch && !ownedBy(e, a)) { e.rewatch = null; e.fail = null; e.intervalMin = settingsOf(cfg).pollMin; back.push(e.artifactId); }
+    }
+    if (back.length) writeRegistry(ctx, reg);
+    return back;
+  });
+}
+/** Record that the re-arm item of these artifacts was handed to the home for the loaded account (the home's `check` does it). */
+export function markRewatched(ctx, ids, active) {
+  const a = active ? String(active).toLowerCase() : null;
+  if (!a || !ids.length) return;
+  withRegistryLock(ctx, () => {
+    const reg = readRegistry(ctx);
+    let n = 0;
+    for (const id of ids) { const e = reg.artifacts[id]; if (e && ownedBy(e, a) && e.rewatch !== a) { e.rewatch = a; n++; } }
+    if (n) writeRegistry(ctx, reg);
+  });
 }
 /** The window a sweep falls in: one per `pollMin` minutes. The home item key carries it, so it wakes the home once per window and `home ack` covers one window. */
 export const windowOf = (now, pollMin) => Math.floor(now / (Math.max(1, pollMin) * 60000));
@@ -174,15 +228,27 @@ export function diffThreads(seen, threads) {
 }
 
 /**
- * Record a sweep: update `seen` (unless the read `failed`), `lastSweepAt` and the interval (a change resets it to pollMin; none, or a failure,
- * doubles it up to maxPollMin). Returns the changed threads. A failed read changes nothing else. The first sweep of an entry (never swept) reports the open
- * threads that already exist once (the session should learn of them) but takes resolved ones as the baseline: they are stored in `seen`, not reported.
+ * Record a sweep: update `seen` (unless the read `failed`), `lastSweepAt` and the interval (a change resets it to pollMin; none doubles it up to maxPollMin).
+ * Returns the changed threads. The first sweep of an entry (never swept) reports the open threads that already exist once (the session should learn of
+ * them) but takes resolved ones as the baseline: they are stored in `seen`, not reported.
+ *
+ * A failed read (0.9.7) changes nothing else but backs off: consecutive failures under the same loaded account (`active`) double the interval up to 24 h
+ * (FAIL_CAP_MIN); the first failure under another account starts again from pollMin; a good read clears the count.
  */
-export function applySweep(e, threads, now, cfg = {}, { failed = false } = {}) {
+export function applySweep(e, threads, now, cfg = {}, { failed = false, active = null } = {}) {
   const s = settingsOf(cfg);
+  if (failed) {
+    const acct = active ? String(active).toLowerCase() : null;
+    const same = !!e.fail && e.fail.acct === acct;
+    const base = !e.fail || same ? Math.max(e.intervalMin, s.pollMin) : s.pollMin;
+    e.fail = { n: (same ? e.fail.n : 0) + 1, acct };
+    e.lastSweepAt = now;
+    e.intervalMin = Math.min(base * 2, FAIL_CAP_MIN);
+    return [];
+  }
   const first = !e.baselined && Object.keys(e.seen ?? {}).length === 0;   // a failed read sets lastSweepAt but is no baseline
-  const changed = failed ? [] : diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
-  if (!failed) { e.seen = threads; e.baselined = true; if (changed.length) e.touchedAt = now; }
+  const changed = diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
+  e.seen = threads; e.baselined = true; e.fail = null; if (changed.length) e.touchedAt = now;
   e.lastSweepAt = now;
   e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, s.maxPollMin);
   return changed;
