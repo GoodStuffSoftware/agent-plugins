@@ -758,3 +758,23 @@ test('cli: `comments watch|list|seen` through cli.mjs prints JSON and updates th
   assert.equal(run('list').entries[0].due, false);
   assert.equal(urlOf(ART), URL1);
 });
+
+test('cli: `home check` through cli.mjs gives no comments-due for an owned artifact, the re-arm item once, and a switch puts it back in the sweep', () => {
+  const w = hookWorld({ home: { routing: true } });
+  const run = (...a) => { const r = w.run([...a, '--json'], NO_ENV); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(commentWatchFile({ acc: w.acc }), JSON.stringify({ v: 1, artifacts: {
+    [ART]: { url: URL1, title: 'Mine', ownerAccount: A, sessions: [{ cliId: SID1, localId: 'local_one', at: 1 }], seen: {}, lastSweepAt: null, intervalMin: 10, addedAt: 1, touchedAt: Date.now() },
+  } }));
+  run('home', 'set', '--session', SID1);
+  const kinds = (j) => j.items.map((i) => i.kind);
+  const first = run('home', 'check', '--session', SID1);
+  assert.deepEqual(kinds(first), ['comments-rewatch'], 'owned by the loaded account: no comments-due, one rewatch');
+  assert.equal(first.items[0].sessions[0].localId, 'local_one');
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), [], 'handed out once');
+  assert.equal(run('comments', 'list').entries[0].due, false);
+  w.setApp({ running: false, signedIn: B });
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), ['comments-due'], 'the other account is loaded: swept again');
+  w.setApp({ running: false, signedIn: A });
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), ['comments-rewatch'], 'and back: asked once more');
+});
