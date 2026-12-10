@@ -41,6 +41,8 @@ import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
 import { createMirrorWatch } from './pluginmirror.mjs';
+import { identityPass, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { liveCliProcs } from './proc.mjs';
 import { identityStep, ALIGN_RETRY_STATUSES } from './cliidentity-step.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
@@ -545,6 +547,43 @@ export async function runWaiter(ctx, o = {}) {
       finally { w.turnEnding = false; }
     })();
   };
+  /**
+   * 0.9.5: after a completed switch, the transcripts modified in the last `days` days name the account just signed in (credential_org rows), so a
+   * conversation resumed or started later mints its Remote Control link WITH history. Stopped conversations are rewritten; a running CLI is left alone and
+   * listed (the rc-repair --stop-cli procedure fixes it). Once per sign-in (accounts/rc-identity-done.json); a pass that could not finish (process list
+   * unreadable, a file changed meanwhile, the lock busy) is tried again after SWEEP_FAIL_WAIT_MS while the switch is recent. o.rcIdentity: undefined or
+   * false = off (tests); {enabled, days} or a function returning it (the CLI passes the saved config); o.rcIdentityOpts = identityPass seams. Never throws.
+   */
+  const rcIdentityLook = () => {
+    let cfg = null;
+    try { const c = typeof o.rcIdentity === 'function' ? o.rcIdentity() : o.rcIdentity; cfg = c && c.enabled !== false ? c : null; } catch { cfg = null; }
+    if (!cfg || w.idPassing || clock() < w.idPassFailUntil) return;
+    let acct = null; let at = null;
+    try {
+      acct = readSignedIn(ctx.userData);
+      at = acct ? recentSwitch(ctx, acct, ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog }) : null;
+    } catch (e) { o.log?.(`waiter: identity look failed: ${e?.message ?? e}`); return; }
+    if (at === null || identityRanFor(readIdentityDone(ctx), acct, at)) return;
+    w.idPassing = true;
+    w.idPass = (async () => {
+      try {
+        const lk = await withAccountsLock(ctx, () => identityPass(ctx, { acct, days: cfg.days ?? 30, apply: true, projects: o.rcOpts?.projects, log: (l) => o.log?.(l),
+          listProcs: () => liveCliProcs({ platform: ctx.platform }), ...(o.rcIdentityOpts ?? {}) }));
+        if (!lk.ok) { w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS; return; }
+        const r = lk.value;
+        if (!r.ok || r.unknown || r.failed > 0) {
+          w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+          o.log?.(`waiter: identity pass incomplete (${r.reason ?? (r.unknown ? 'process list unreadable' : `${r.failed} file(s) not rewritten`)}); ${r.changedFiles} conversation(s) rewritten so far, tried again later`);
+          if (!r.ok || r.unknown) return;
+        }
+        const rec = { acct, at, doneAt: ctx.now(), changed: r.changed, changedFiles: r.changedFiles, failed: r.failed, running: r.running.map((x) => ({ cli: x.cli, rows: x.rows })) };
+        if (r.failed > 0) return;   // not recorded as done: the next look runs again (rows already right are skipped)
+        if (!writeIdentityDone(ctx, rec)) w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
+        o.log?.(`waiter: identity pass done for ${acct.slice(0, 8)}: ${r.changedFiles} conversation(s) rewritten (${r.changed} row(s)), ${r.running.length} running CLI(s) left`);
+      } catch (e) { w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS; o.log?.(`waiter: identity pass failed: ${e?.message ?? e}`); }
+      finally { w.idPassing = false; }
+    })();
+  };
   const switchSweep = sweepLook;   // the switch seen by this watcher's own pass is a hint: the record on disk decides
   /**
    * Sessions started from claude.ai under another account (rcspawn.mjs). While the app runs: detect and report only ("pending, fixed at the
@@ -583,7 +622,7 @@ export async function runWaiter(ctx, o = {}) {
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
     idAligned: null, idAt: -Infinity, idFails: 0, idRetryAt: 0, idFailAcct: undefined,
-    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0,
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0, idPass: null, idPassing: false, idPassFailUntil: 0,
     turnEnd: null, turnEnding: false, turnEndNext: new Map() };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
@@ -656,7 +695,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running) { identityLook(false); sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
+      if (app.running) { identityLook(false); rcIdentityLook(); sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 
@@ -677,6 +716,7 @@ export async function runWaiter(ctx, o = {}) {
             if (res?.switched) {
               o.log?.(`waiter: the signed-in account changed; the previous account's folders cool for a few seconds`);
               identityLook(true);     // 0.9.4: capture, then align the CLI identity to the account just signed in: before the sweep and before any session resumes
+              rcIdentityLook();       // 0.9.5: the transcripts of recent conversations name the account just signed in (a running CLI is only listed)
               switchSweep();          // the sessions of the account just signed in: clear every stale link while their CLIs are not running yet (background, with a back-off)
               spawnLook();            // and name the ones started from claude.ai under the account just left (detached at the next stop)
             }

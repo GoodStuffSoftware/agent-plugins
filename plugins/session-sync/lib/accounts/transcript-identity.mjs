@@ -11,7 +11,7 @@
  */
 import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { accPath } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
 
@@ -168,3 +168,23 @@ export async function identityPass(ctx, o = {}) {
   out.ok = true;
   return out;
 }
+
+/* ------------------------------------------------------------------ the switch-time record */
+
+/** Which sign-in the switch-time identity pass ran for: {acct, at (the switch, ms), doneAt, changed (rows), changedFiles, running: [{cli, rows}], failed}. Its own file: never part of the state or the history. */
+export const identityDoneFile = (ctx) => accPath(ctx, 'rc-identity-done.json');
+
+export function readIdentityDone(ctx) {
+  const j = readJson(identityDoneFile(ctx), null);
+  if (!j || typeof j !== 'object' || !Number.isFinite(j.at)) return null;
+  const num = (v) => (Number.isFinite(v) ? v : 0);
+  return { acct: lc(j.acct), at: j.at, doneAt: Number.isFinite(j.doneAt) ? j.doneAt : null, changed: num(j.changed), changedFiles: num(j.changedFiles), failed: num(j.failed),
+    running: Array.isArray(j.running) ? j.running.filter((r) => r && typeof r.cli === 'string').map((r) => ({ cli: r.cli.slice(0, 8), rows: num(r.rows) })) : [] };
+}
+
+export function writeIdentityDone(ctx, rec) {
+  try { writeJsonAtomic(identityDoneFile(ctx), { v: 1, ...rec, acct: lc(rec.acct) }); return true; } catch { return false; }
+}
+
+/** Has the pass for the sign-in that began at `at` for `acct` finished? */
+export const identityRanFor = (done, acct, at) => !!done && done.acct === lc(acct) && done.at === at && done.doneAt !== null;
