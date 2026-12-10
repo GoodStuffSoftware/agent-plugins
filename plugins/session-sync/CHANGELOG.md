@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.4 - 2026-12-10
+
+### Added
+
+* **session-sync:** the CLI's cached identity now follows the app's account. After a switch the CLI kept the previous account's owner in `~/.claude.json`, so it minted Remote Control links as "Chat on <host>" with history hidden. session-sync stores each linked account's `oauthAccount` block in its own file, captures it before anything overwrites it, and writes the app account's block back at a switch, at session start and on `accounts cli-identity align`. Only that one key of `~/.claude.json` is touched and it is never printed.
+* **session-sync:** `accounts cli-identity status`, `capture [--profile <folder>]` and `align [--dry-run]`, a `CLI identity:` line in `accounts status`, and the `accounts ready` warning `cli-identity-missing`.
+* **session-sync:** the setting `cliIdentity.align` (default `true`). `false` stops every align and keeps capturing.
+
+### Tests
+
+* **session-sync:** `accounts-cliidentity` (store, capture, guarded align) and `accounts-cliidentity-wiring` (waiter order, hook, commands, setting, status line, ready warning, no block data in output).
+
 ## 0.9.3 - 2026-12-10
 
 ### Fixed
