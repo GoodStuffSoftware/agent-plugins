@@ -17,7 +17,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, loadState, loadOwnLinks } from './state.mjs';
@@ -27,6 +27,7 @@ import { desktopCopies } from './desktop.mjs';
 import { compareVersions, PLUGIN_VERSION } from './version.mjs';
 import { inventory, classify, makeSummarizer } from './rectify.mjs';
 import { heldConversations } from './report.mjs';
+import { hasStoredBlock } from './cliidentity-step.mjs';
 import { liveCliProcs } from './proc.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
@@ -215,7 +216,7 @@ export async function runReady(ctx, o = {}) {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x), listProcs: () => liveCliProcs({ platform: ctx.platform }),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
-    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
+    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), identityStored: (c, a) => hasStoredBlock(c, a), host: () => hostname(), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -354,6 +355,13 @@ export async function runReady(ctx, o = {}) {
         warn('rc-spawn-pending', `${total} session${total === 1 ? '' : 's'} on Remote Control under ${id8(loaded)}: ${rcSpawn.safe} ready for ${id8(target)}, ${n} not yet. Resuming ${n === 1 ? 'that one' : 'those'} under ${id8(target)} stops ${n === 1 ? 'it' : 'them'} ("policy") until the next quit. ${when}`);
       }
     } catch (e) { rcSpawn = null; warn('rc-spawn-unknown', `Remote Control sessions not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
+  }
+
+  // 11 (0.9.3): the target has no stored CLI identity block, so a Remote Control link made after the switch is stamped by the wrong owner (WARN, never a NO-GO)
+  if (o.to && target) {
+    try {
+      if (!deps.identityStored(ctx, target)) warn('cli-identity-missing', `Remote Control will connect as 'Chat on ${deps.host()}' with history hidden on ${id8(target)}; run accounts cli-identity capture first`);
+    } catch { /* not judged */ }
   }
 
   return {

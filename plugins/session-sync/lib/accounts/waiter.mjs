@@ -41,6 +41,7 @@ import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
 import { createMirrorWatch } from './pluginmirror.mjs';
+import { identityStep } from './cliidentity-step.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
 /** How long the watcher looks for the app's own launch-restore lines after a start (they come within a minute or two). */
@@ -93,6 +94,7 @@ const POLL_MS = 30 * 1000;
 // The pass starts when the app has stopped on two readings this far apart. Half a second is enough: the S1 guard aborts a pass
 // the moment the app's lock marker comes back, and the waiter tries again at the next quit.
 const GAP_MS = 500;
+const IDENTITY_EVERY_MS = 20 * 1000;   // 0.9.3: how often the waiter looks at the CLI identity when the app account has not changed (the config file can be large)
 /** While the app's lock marker is gone the waiter looks this often (the stop is being confirmed); otherwise it sleeps POLL_MS. */
 const FAST_POLL_MS = 500;
 const FAST_NULL_LIMIT = 20;   // a probe that stays unknown does not keep PowerShell running twice a second for days
@@ -472,6 +474,26 @@ export async function runWaiter(ctx, o = {}) {
   };
   /** 0.5.27: mirror a newer CLI plugin install over older app copies (at most once a minute, at once when installed_plugins.json changes). o.pluginMirror: false in tests, or a stand-in {tick()}. */
   const mirror = watching && o.pluginMirror !== false ? (o.pluginMirror ?? createMirrorWatch(ctx, { log: (l) => o.log?.(l) })) : null;
+  /**
+   * 0.9.3: the CLI's cached identity follows the app's account. Capture (store the config's block when it is a linked account's) on every look, throttled to
+   * `identityEveryMs`; align (write the loaded account's stored block into ~/.claude.json) when the signed-in account is not the one last aligned, or when
+   * `forceAlign` (a switch the livePass just reported). Capture runs first, so the block about to be replaced is kept. Always BEFORE the switch sweep.
+   * o.cliIdentity: false = off (tests); {step, alignEnabled, configPath, everyMs} = stand-ins. Never throws.
+   */
+  const identityLook = (forceAlign) => {
+    const ci = o.cliIdentity;
+    if (ci === false) return;
+    let acct = null;
+    try { acct = readSignedIn(ctx.userData); } catch { acct = null; }
+    const doAlign = !!forceAlign || (!!acct && acct !== w.idAligned);
+    if (!doAlign && clock() - w.idAt < (ci?.everyMs ?? IDENTITY_EVERY_MS)) return;
+    w.idAt = clock();
+    try {
+      const alignEnabled = typeof o.cliIdentityAlign === 'function' ? o.cliIdentityAlign() !== false : (ci?.alignEnabled ?? true);
+      const r = (ci?.step ?? identityStep)(ctx, { align: doAlign, alignEnabled, configPath: ci?.configPath, loadedAccount: acct, log: (l) => o.log?.(l) });
+      if (doAlign && r?.align && !['raced', 'locked', 'error'].includes(r.align.status)) w.idAligned = acct ?? w.idAligned;
+    } catch (e) { o.log?.('cli-identity: step failed'); }
+  };
   const startSweep = (acct, at, kind, prev) => {
     w.sweeping = true; w.sweepAt = at; w.sweepAgain = false;
     const rec = kind === 'first' ? { acct, at, startedAt: ctx.now(), firstDoneAt: null, secondDoneAt: null } : { ...prev };
@@ -550,6 +572,7 @@ export async function runWaiter(ctx, o = {}) {
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
+    idAligned: null, idAt: -Infinity,
     sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0,
     turnEnd: null, turnEnding: false, turnEndNext: new Map() };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
@@ -623,7 +646,7 @@ export async function runWaiter(ctx, o = {}) {
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
-      if (app.running) { sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
+      if (app.running) { identityLook(false); sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 
@@ -643,6 +666,7 @@ export async function runWaiter(ctx, o = {}) {
             if (res?.rectify?.conflicts?.length) o.log?.(`waiter: ${res.rectify.conflicts.length} conversation(s) continued from a stale copy`);
             if (res?.switched) {
               o.log?.(`waiter: the signed-in account changed; the previous account's folders cool for a few seconds`);
+              identityLook(true);     // 0.9.3: capture, then align the CLI identity to the account just signed in: before the sweep and before any session resumes
               switchSweep();          // the sessions of the account just signed in: clear every stale link while their CLIs are not running yet (background, with a back-off)
               spawnLook();            // and name the ones started from claude.ai under the account just left (detached at the next stop)
             }
