@@ -12,18 +12,21 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   readRegistry, writeRegistry, commentWatchFile, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, windowOf, parseThreads, diffThreads, applySweep,
-  pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS,
+  pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN, ownedBy, rewatchEntries, syncOwnership, loadIdOf, markRewatched,
 } from '../lib/home/comments.mjs';
 import { commentsCommand, commentsHookText } from '../lib/home/comments-cmd.mjs';
+import { homeCommand } from '../lib/home/cmd.mjs';
+import { writeHome } from '../lib/home/state.mjs';
+import { loadState, saveState } from '../lib/accounts/state.mjs';
 import { collectItems, fingerprint } from '../lib/home/items.mjs';
 import { readAck, writeAck } from '../lib/home/state.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
-import { cworld, cleanupWorlds, A, HOME_HOOK } from './fixtures/cliworld.mjs';
+import { cworld, cleanupWorlds, A, B, HOME_HOOK } from './fixtures/cliworld.mjs';
 import { sleepSync } from '../lib/accounts/state.mjs';
 
 after(cleanupWorlds);
 const roots = [];
-afterEach(() => { for (const d of roots.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+afterEach(() => { delete process.env.SESSION_SYNC_TEST_APP_STATE; for (const d of roots.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
 
 const MIN = 60_000;
 const ART = 'JkViLsWhDDhVg5HVK2q3Dt';
@@ -404,7 +407,7 @@ test('backoff and reset: quiet sweeps double the interval up to maxPollMin; a ch
   applySweep(e, t(2), 400, { comments: { pollMin: 5, maxPollMin: 30 } });
   assert.equal(e.intervalMin, 20, 'the interval floors at the configured pollMin before doubling');
   applySweep(e, t(2), 500, { comments: { pollMin: 5, maxPollMin: 30 } }, { failed: true });
-  assert.equal(e.intervalMin, 30);
+  assert.equal(e.intervalMin, 40, 'a failed read doubles past maxPollMin (the cap is 24 h)');
   assert.equal(e.touchedAt, 300, 'a quiet sweep is not activity');
 });
 
@@ -458,6 +461,208 @@ test('item: none when comments.relay is false, when nothing is registered, when 
   writeRegistry(w.ctx, swept);
   assert.deepEqual(at(w.now + 9 * MIN), [], 'not due until one interval after the sweep');
   assert.equal(at(w.now + 10 * MIN).length, 1);
+});
+
+/* ---------------------------------------------------------------- 0.9.7: owned entries, rewatch, backoff */
+
+const OTHER_ORG = 'cccccccc-0000-4000-8000-000000000003';
+
+/** A registry with ART owned by A (sessions SID1 with a local id, SID9 without) and ART2 owned by another organization, both never swept. */
+function ownedWorld() {
+  const w = world();
+  const reg = readRegistry(w.ctx);
+  addWatch(reg, { id: ART, title: 'Owned by A', ownerAccount: A, cliId: SID1, localId: 'local_one', now: w.now - MIN });
+  addWatch(reg, { id: ART, cliId: SID9, now: w.now - MIN });
+  addWatch(reg, { id: ART2, title: 'Elsewhere', ownerAccount: OTHER_ORG, cliId: SID1, localId: 'local_one', now: w.now - MIN });
+  writeRegistry(w.ctx, reg);
+  return w;
+}
+
+test('owned: an entry owned by the loaded account is not due; the others, and entries of unknown owner, still are', () => {
+  const w = ownedWorld();
+  const reg = readRegistry(w.ctx);
+  assert.equal(ownedBy(reg.artifacts[ART], A), true);
+  assert.equal(ownedBy(reg.artifacts[ART], A.toUpperCase()), true, 'case does not matter');
+  assert.equal(ownedBy(reg.artifacts[ART], B), false);
+  assert.equal(ownedBy(reg.artifacts[ART], null), false, 'no known account: nothing is owned');
+  assert.deepEqual(dueEntries(reg, w.now, CFG, A).map((e) => e.artifactId), [ART2], 'owned by A: not due while A is loaded');
+  assert.deepEqual(dueEntries(reg, w.now, CFG, B).map((e) => e.artifactId).sort(), [ART, ART2].sort(), 'due for B');
+  assert.equal(dueEntries(reg, w.now, CFG).length, 2, 'no account given: as before');
+  reg.artifacts[ART2].ownerAccount = null;
+  assert.equal(dueEntries(reg, w.now, CFG, A).length, 1, 'an unknown owner is swept');
+  const only = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).find((i) => i.kind === 'comments-due');
+  assert.equal(only.summary, '1 artifact due for a comment sweep');
+});
+
+test('no comments-due item when nothing is due: an empty list, only owned entries, only backed-off ones', () => {
+  const w = world();
+  const due = (now, active, cfg = CFG) => collectItems(w.ctx, { now, cfg, active }).filter((i) => i.kind === 'comments-due');
+  assert.deepEqual(due(w.now, A), []);
+  const reg = readRegistry(w.ctx);
+  addWatch(reg, { id: ART, ownerAccount: A, cliId: SID1, now: w.now - MIN });
+  writeRegistry(w.ctx, reg);
+  assert.deepEqual(due(w.now, A), [], 'the only entry is owned by the loaded account');
+  assert.equal(due(w.now, B).length, 1, 'a different loaded account sweeps it');
+  const r2 = readRegistry(w.ctx);
+  applySweep(r2.artifacts[ART], {}, w.now, CFG, { failed: true, active: B });
+  writeRegistry(w.ctx, r2);
+  assert.deepEqual(due(w.now + 19 * MIN, B), [], 'backed off to 20 min');
+  assert.equal(due(w.now + 20 * MIN, B).length, 1);
+});
+
+test('rewatch: an entry the loaded account owns gives one comments-rewatch item that names the sessions with a local id; the others are listed apart', () => {
+  const w = ownedWorld();
+  const items = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
+  assert.equal(items.length, 1, 'only the entry A owns');
+  const [it] = items;
+  assert.equal(it.key, `comments-rewatch:${ART}:${A.slice(0, 8)}:0`);
+  assert.equal(it.loadId, loadIdOf(A, 0));
+  assert.equal(it.needsUser, false);
+  assert.equal(it.artifactId, ART);
+  assert.equal(it.url, URL1);
+  assert.equal(it.title, 'Owned by A');
+  assert.deepEqual(it.sessions, [{ localId: 'local_one', cliId: SID1 }]);
+  assert.deepEqual(it.noLocalId, [SID9]);
+  assert.match(it.summary, /ask 1 session to arm ArtifactComments watch \(1 more without a local id\)/);
+  assert.deepEqual(collectItems(w.ctx, { now: w.now, cfg: CFG, active: B }).filter((i) => i.kind === 'comments-rewatch'), [], 'not for the other account');
+  assert.deepEqual(collectItems(w.ctx, { now: w.now, cfg: CFG, active: null }).filter((i) => i.kind === 'comments-rewatch'), [], 'no known account');
+  assert.deepEqual(collectItems(w.ctx, { now: w.now, cfg: { comments: { relay: false } }, active: A }).filter((i) => i.kind === 'comments-rewatch'), [], 'relay off');
+  assert.deepEqual(rewatchEntries(readRegistry(w.ctx), w.now + STALE_MS + 1, CFG, A), [], 'a stale entry is not offered');
+});
+
+/** Run `home <sub> --json` as `sid` (default the home session) with the app signed in as `acct`. */
+async function home(w, sub, acct, sid = SID1) {
+  const appFile = join(w.root, 'app.json');
+  writeFileSync(appFile, JSON.stringify({ running: false, signedIn: acct }));
+  process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
+  const lines = [];
+  const code = await homeCommand(sub, ['--session', sid, '--json'], { ctx: w.ctx, cfg: CFG, out: (l) => lines.push(l) });
+  assert.equal(code, 0);
+  return JSON.parse(lines[lines.length - 1]);
+}
+const count = (j, kind) => j.items.filter((i) => i.kind === kind).length;
+
+test('rewatch: `home check` hands the item out once per account load; a switch away puts the entry back in sweep mode; coming back gives it again', async () => {
+  const w = ownedWorld();
+  writeHome(w.ctx, { cliSessionId: SID1, localId: 'local_one', title: 'home', setAt: w.now });
+  const c1 = await home(w, 'check', A);
+  assert.equal(count(c1, 'comments-rewatch'), 1, 'the check in the home shows it');
+  assert.equal(count(c1, 'comments-due'), 1, 'the other organization entry is still swept');
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, loadIdOf(A, 0), 'and marks it handed out');
+  const c2 = await home(w, 'check', A);
+  assert.equal(count(c2, 'comments-rewatch'), 0, 'once: gone from the next check');
+  assert.equal(count(await home(w, 'show', A), 'comments-rewatch'), 0);
+  // the app switches to B; the entry had failures recorded meanwhile
+  const reg = readRegistry(w.ctx);
+  reg.artifacts[ART].fail = { n: 3, acct: A }; reg.artifacts[ART].intervalMin = 80; reg.artifacts[ART].lastSweepAt = w.now;
+  writeRegistry(w.ctx, reg);
+  const onB = await home(w, 'show', B);
+  assert.equal(count(onB, 'comments-rewatch'), 0);
+  const e = readRegistry(w.ctx).artifacts[ART];
+  assert.deepEqual([e.rewatch, e.fail, e.intervalMin], [null, null, 10], 'back to sweep mode, backoff cleared');
+  assert.deepEqual(dueEntries(readRegistry(w.ctx), w.now + 10 * MIN, CFG, B).map((x) => x.artifactId).sort(), [ART, ART2].sort(), 'due again for B');
+  // back on A: the item again, once
+  assert.equal(count(await home(w, 'check', A), 'comments-rewatch'), 1);
+  assert.equal(count(await home(w, 'check', A), 'comments-rewatch'), 0);
+});
+
+test('rewatch: a check from a session that is not the home marks nothing', async () => {
+  const w = ownedWorld();
+  writeHome(w.ctx, { cliSessionId: SID2, localId: 'local_two', title: 'someone else', setAt: w.now });
+  const c = await home(w, 'check', A, SID1);
+  assert.equal(c.mode, 'other');
+  assert.equal(count(c, 'comments-rewatch'), 1);
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, null);
+});
+
+test('syncOwnership: writes only when an entry left its owner', () => {
+  const w = ownedWorld();
+  assert.deepEqual(syncOwnership(w.ctx, A, CFG), []);
+  const reg = readRegistry(w.ctx); reg.artifacts[ART].rewatch = loadIdOf(A, 0); writeRegistry(w.ctx, reg);
+  assert.deepEqual(syncOwnership(w.ctx, A, CFG), [], 'still owned by the loaded account');
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, loadIdOf(A, 0));
+  assert.deepEqual(syncOwnership(w.ctx, null, CFG), [], 'unknown account: left alone');
+  assert.deepEqual(syncOwnership(w.ctx, B, CFG), [ART]);
+  assert.equal(readRegistry(w.ctx).artifacts[ART].rewatch, null);
+});
+
+test('backoff: failures double the interval up to 24 h and count; a good read clears the count', () => {
+  const e = { seen: {}, lastSweepAt: null, intervalMin: 10, touchedAt: 0, addedAt: 0 };
+  const seq = []; const ns = [];
+  for (let i = 0; i < 10; i++) { applySweep(e, {}, 1000 + i, CFG, { failed: true, active: A }); seq.push(e.intervalMin); ns.push(e.fail.n); }
+  assert.deepEqual(seq, [20, 40, 80, 160, 320, 640, 1280, 1440, 1440, 1440], 'doubles, capped at 24 h');
+  assert.equal(FAIL_CAP_MIN, 1440);
+  assert.deepEqual(ns, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(e.fail, { n: 10, acct: A });
+  assert.equal(e.lastSweepAt, 1009);
+  applySweep(e, { t1: { n: 1, resolved: false } }, 2000, CFG, { active: A });
+  assert.equal(e.fail, null, 'a good read clears the count');
+  assert.equal(e.intervalMin, 10, 'and a change resets the interval');
+  applySweep(e, {}, 2001, CFG, { failed: true, active: A });
+  assert.deepEqual([e.fail.n, e.intervalMin], [1, 20], 'the next failure starts the count again');
+  applySweep(e, { t1: { n: 1, resolved: false } }, 2002, CFG, { active: A });
+  applySweep(e, { t1: { n: 1, resolved: false } }, 2003, CFG, { active: A });
+  assert.equal(e.fail, null);
+  assert.ok(e.intervalMin <= 60, 'a quiet good read never leaves the interval above maxPollMin');
+  // the entry of the bug report: interval already at 60, every read fails
+  const stuck = { seen: {}, lastSweepAt: 1, intervalMin: 60, touchedAt: 0, addedAt: 0 };
+  applySweep(stuck, {}, 5, CFG, { failed: true, active: A });
+  assert.equal(stuck.intervalMin, 120, 'no longer stuck at 60');
+});
+
+test('backoff: a change of the loaded account starts it over, and the entry is due at the next sweep', async () => {
+  const e = { artifactId: ART, seen: {}, lastSweepAt: null, intervalMin: 10, touchedAt: 1000 * MIN, addedAt: 0, sessions: [{ cliId: SID1 }], ownerAccount: OTHER_ORG };
+  for (let i = 0; i < 4; i++) applySweep(e, {}, 1000 * MIN + i, CFG, { failed: true, active: A });
+  assert.deepEqual([e.fail.n, e.intervalMin], [4, 160]);
+  const reg = { v: 1, artifacts: { [ART]: e } };
+  const now = 1000 * MIN + 10;
+  assert.equal(dueAtOf(e, A), 1000 * MIN + 3 + 160 * MIN, 'under the same account: backed off');
+  assert.deepEqual(dueEntries(reg, now, CFG, A), []);
+  assert.equal(dueAtOf(e, B), 0, 'another account is loaded: tried at the next sweep');
+  assert.deepEqual(dueEntries(reg, now, CFG, B).map((x) => x.artifactId), [ART]);
+  applySweep(e, {}, now, CFG, { failed: true, active: B });
+  assert.deepEqual([e.fail.n, e.fail.acct, e.intervalMin], [1, B, 20], 'the first failure under the new account starts at pollMin');
+  assert.equal(dueAtOf(e, B), now + 20 * MIN);
+  assert.deepEqual(dueEntries(reg, now + 19 * MIN, CFG, B), []);
+});
+
+test('backoff through the commands: `seen --failed` records the loaded account; `list` shows watchable and failures', async () => {
+  const w = ownedWorld();
+  const run = async (sub, args, active) => { const lines = []; const code = await commentsCommand(sub, [...args, '--json'], { ctx: w.ctx, cfg: CFG, out: (l) => lines.push(l), active }); assert.equal(code, 0); return JSON.parse(lines[0]); };
+  const f1 = await run('seen', [URL2, '--failed'], B);
+  assert.deepEqual([f1.failures, f1.intervalMin], [1, 20]);
+  const f2 = await run('seen', [URL2, '--failed'], B);
+  assert.deepEqual([f2.failures, f2.intervalMin], [2, 40]);
+  const f3 = await run('seen', [URL2, '--failed'], A);
+  assert.deepEqual([f3.failures, f3.intervalMin], [1, 20], 'a different loaded account: the count starts over');
+  const list = await run('list', [], A);
+  const byId = Object.fromEntries(list.entries.map((x) => [x.artifactId, x]));
+  assert.deepEqual([byId[ART].watchable, byId[ART].due], [true, false], 'owned by the loaded account: not due');
+  assert.deepEqual([byId[ART2].watchable, byId[ART2].failures], [false, 1]);
+});
+
+test('rewatch: a new load of the same account (the sign-in time moved) is offered again even if nobody looked in between; old and malformed registry files read cleanly', () => {
+  const w = ownedWorld();
+  const st = loadState(w.ctx);
+  st.signed = { acct: A, at: 1111, prev: null, cooling: {}, unloadedAt: {} };
+  saveState(w.ctx, st);
+  const [first] = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
+  assert.equal(first.loadId, loadIdOf(A, 1111));
+  markRewatched(w.ctx, [first]);
+  assert.deepEqual(collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch'), [], 'this load was handed out');
+  st.signed = { acct: A, at: 2222, prev: B, cooling: {}, unloadedAt: {} };   // away to B and back to A: a new sign-in time, no `home` command in between
+  saveState(w.ctx, st);
+  const again = collectItems(w.ctx, { now: w.now, cfg: CFG, active: A }).filter((i) => i.kind === 'comments-rewatch');
+  assert.equal(again.length, 1);
+  assert.notEqual(again[0].key, first.key, 'the key carries the load, so an old ack does not cover it');
+  // an entry as 0.9.6 wrote it (no fail, no rewatch) and one with junk in both
+  writeFileSync(commentWatchFile(w.ctx), JSON.stringify({ v: 1, artifacts: {
+    [ART]: { sessions: [{ cliId: SID1 }], ownerAccount: A.toUpperCase() },
+    [ART2]: { sessions: [{ cliId: SID1 }], fail: { n: 'x', acct: 5 }, rewatch: 7 },
+  } }));
+  const r = readRegistry(w.ctx);
+  assert.deepEqual([r.artifacts[ART].fail, r.artifacts[ART].rewatch, r.artifacts[ART].ownerAccount], [null, null, A]);
+  assert.deepEqual([r.artifacts[ART2].fail, r.artifacts[ART2].rewatch], [null, null]);
 });
 
 /* ---------------------------------------------------------------- prune */
@@ -578,4 +783,24 @@ test('cli: `comments watch|list|seen` through cli.mjs prints JSON and updates th
   assert.equal(run('seen', URL1, '--threads', 't1:1').changed[0].reason, 'new');
   assert.equal(run('list').entries[0].due, false);
   assert.equal(urlOf(ART), URL1);
+});
+
+test('cli: `home check` through cli.mjs gives no comments-due for an owned artifact, the re-arm item once, and a switch puts it back in the sweep', () => {
+  const w = hookWorld({ home: { routing: true } });
+  const run = (...a) => { const r = w.run([...a, '--json'], NO_ENV); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(commentWatchFile({ acc: w.acc }), JSON.stringify({ v: 1, artifacts: {
+    [ART]: { url: URL1, title: 'Mine', ownerAccount: A, sessions: [{ cliId: SID1, localId: 'local_one', at: 1 }], seen: {}, lastSweepAt: null, intervalMin: 10, addedAt: 1, touchedAt: Date.now() },
+  } }));
+  run('home', 'set', '--session', SID1);
+  const kinds = (j) => j.items.map((i) => i.kind);
+  const first = run('home', 'check', '--session', SID1);
+  assert.deepEqual(kinds(first), ['comments-rewatch'], 'owned by the loaded account: no comments-due, one rewatch');
+  assert.equal(first.items[0].sessions[0].localId, 'local_one');
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), [], 'handed out once');
+  assert.equal(run('comments', 'list').entries[0].due, false);
+  w.setApp({ running: false, signedIn: B });
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), ['comments-due'], 'the other account is loaded: swept again');
+  w.setApp({ running: false, signedIn: A });
+  assert.deepEqual(kinds(run('home', 'check', '--session', SID1)), ['comments-rewatch'], 'and back: asked once more');
 });

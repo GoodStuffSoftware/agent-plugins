@@ -12,7 +12,7 @@ import { join, dirname } from 'node:path';
 import { SID_RE } from './state.mjs';
 import { lookupRecord } from './cmd.mjs';
 import {
-  readRegistry, writeRegistry, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale,
+  readRegistry, writeRegistry, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, applySweep, parseThreads, pruneRegistry, settingsOf, artifactIdOf, urlOf, REFUSED_RE, isStale, ownedBy,
 } from './comments.mjs';
 
 export const COMMENTS_USAGE = 'usage: comments watch <url> --session <cliId> [--local <local_id>] | unwatch <url> --session <cliId> | list | seen <url> --threads "<id>:<n>[:r],..." [--failed]   (add --json for one JSON object)';
@@ -24,6 +24,11 @@ async function queueInfo(ctx, id) {
     const e = readEntry(join(dirname(ctx.acc), 'artifact-queue'), id);
     return { title: e?.title ?? null, ownerAccount: e?.ownerAccount ?? null };
   } catch { return { title: null, ownerAccount: null }; }
+}
+
+/** The account the app is signed in as now (lower case), or null when it cannot be told. */
+async function activeNow(ctx) {
+  try { const { signedInNow } = await import('../accounts/appstate.mjs'); const a = signedInNow(ctx); return typeof a === 'string' && a ? a.toLowerCase() : null; } catch { return null; }
 }
 
 /** Register a session for an artifact: the cli id, the app's local id (the lookup `home set` uses), title and owner from the queue. Returns {entry, added}. */
@@ -77,7 +82,7 @@ function stateOf(ctx, s) {
   return r.archived ? 'archived' : 'live';
 }
 
-export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out = (s) => console.log(s) }) {
+export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out = (s) => console.log(s), active: activeOpt } = {}) {
   const has = (f) => args.includes(f);
   const flag = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--') ? args[i + 1] : undefined; };
   const json = has('--json');
@@ -85,6 +90,7 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
   const fail = (msg, code = 2) => { console.error(msg); return code; };
   const now = ctx.now();
   const s = settingsOf(cfg);
+  const active = sub === 'list' || sub === 'seen' ? (activeOpt !== undefined ? activeOpt : await activeNow(ctx)) : null;   // 0.9.7: the loaded account decides what is due
   const target = args.find((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--') && !['--json', '--failed'].includes(args[i - 1])) && artifactIdOf(a));
   const sidOf = () => String(flag('session') ?? process.env.CLAUDE_CODE_SESSION_ID ?? process.env.CLAUDE_SESSION_ID ?? '').trim().toLowerCase();
   const ago = (t) => (t == null ? 'never' : `${Math.round((now - t) / 60000)} min ago`);
@@ -115,13 +121,13 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
       return { reg, dropped };
     });
     if (dropped.length) log(`comments list: pruned ${dropped.join(', ')}`);
-    const due = new Set(dueEntries(reg, now, cfg).map((e) => e.artifactId));
+    const due = new Set(dueEntries(reg, now, cfg, active).map((e) => e.artifactId));
     const entries = Object.values(reg.artifacts).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1)).map((e) => ({
       artifactId: e.artifactId, url: e.url, title: e.title, ownerAccount: e.ownerAccount, sessions: e.sessions, threads: Object.keys(e.seen).length,
-      lastSweepAt: e.lastSweepAt, intervalMin: e.intervalMin, dueAt: dueAtOf(e), due: due.has(e.artifactId), stale: isStale(e, now),
+      lastSweepAt: e.lastSweepAt, intervalMin: e.intervalMin, dueAt: dueAtOf(e, active), due: due.has(e.artifactId), watchable: ownedBy(e, active), failures: e.fail?.n ?? 0, stale: isStale(e, now),
     }));
     emit({ ok: true, relay: s.relay, pollMin: s.pollMin, maxPollMin: s.maxPollMin, pruned: dropped, entries },
-      [`comment relay: ${s.relay ? 'on' : 'off'} (poll ${s.pollMin} min, up to ${s.maxPollMin})`, ...(entries.length ? entries.map((e) => `  ${e.due ? '[due]' : '[wait]'} ${e.title ?? e.url}  ${e.url}  sessions ${e.sessions.length}  swept ${ago(e.lastSweepAt)}, every ${e.intervalMin} min`) : ['  nothing registered'])].join('\n'));
+      [`comment relay: ${s.relay ? 'on' : 'off'} (poll ${s.pollMin} min, up to ${s.maxPollMin})`, ...(entries.length ? entries.map((e) => `  ${e.due ? '[due]' : e.watchable ? '[live]' : '[wait]'} ${e.title ?? e.url}  ${e.url}  sessions ${e.sessions.length}  swept ${ago(e.lastSweepAt)}, every ${e.intervalMin} min`) : ['  nothing registered'])].join('\n'));
     return 0;
   }
 
@@ -136,7 +142,7 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
       const e = reg.artifacts[id];
       if (!e) return null;
       for (const sess of e.sessions) if (!sess.localId) stateOf(ctx, sess);
-      const changed = applySweep(e, parsed.threads, now, cfg, { failed });
+      const changed = applySweep(e, parsed.threads, now, cfg, { failed, active });
       writeRegistry(ctx, reg);
       return { e, changed };
     });
@@ -144,7 +150,7 @@ export async function commentsCommand(sub, args, { ctx, cfg, log = () => {}, out
     const { e, changed } = res;
     const targets = changed.length ? e.sessions.map((x) => ({ localId: x.localId, cliId: x.cliId, title: e.title })) : [];
     log(`comments seen: ${id} ${failed ? 'read failed' : `${Object.keys(parsed.threads).length} thread(s), ${changed.length} changed`}; next in ${e.intervalMin} min`);
-    emit({ ok: true, url: e.url, title: e.title, failed, changed, targets, intervalMin: e.intervalMin, nextDueAt: dueAtOf(e) },
+    emit({ ok: true, url: e.url, title: e.title, failed, changed, targets, intervalMin: e.intervalMin, failures: e.fail?.n ?? 0, nextDueAt: dueAtOf(e, active) },
       [failed ? 'Read failed: sweep recorded, nothing else changed.' : changed.length ? `${changed.length} thread(s) with new activity:` : 'No new activity.',
         ...changed.map((c) => `  ${c.threadId}  ${c.reason}  (${c.n} comment${c.n === 1 ? '' : 's'})`),
         ...targets.map((t) => `  tell ${t.localId ?? '(no local id)'}  cli ${t.cliId}`), `next sweep in ${e.intervalMin} min`].join('\n'));
