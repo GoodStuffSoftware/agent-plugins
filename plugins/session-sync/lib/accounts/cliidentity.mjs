@@ -18,7 +18,7 @@
  *     a wait for `.claude.json.lock`, and a read-back verify. No `.bak` is made (a copy would be one more place for the block to sit).
  *   - the CLI's own lock is waited for but NOT taken: the lock format of the Claude CLI (file or folder, stale rule, owner) is not documented and no fixture or
  *     observable artifact in this repo establishes it, so writing one could break the CLI's own locking. The residual window (a CLI that locks and reads the file
- *     after our last check and before our rename) is microseconds wide; the hash check plus the read-back verify narrow it, and a retry on the next waiter pass covers a lost write.
+ *     after our last check and before our rename) is microseconds wide; the hash check plus the read-back verify narrow it, and a CLI write that lands after the read-back verify is not re-aligned until the next account change, session start or manual `align`.
  *   - temp files of our own writer older than a few minutes are swept from the config's folder at the start of an align (exact name pattern only).
  *
  * The config path is always injectable (`configPath`); the default is `~/.claude.json`.
