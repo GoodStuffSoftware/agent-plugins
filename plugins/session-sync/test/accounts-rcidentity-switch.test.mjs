@@ -120,3 +120,11 @@ test('W5 rcIdentitySettings: defaults, bounds, off switch', () => {
   assert.equal(rcIdentitySettings({ rcIdentity: { days: 12.9 } }).days, 12);
   assert.equal(typeof loadConfig, 'function');
 });
+
+test('W6 the Remote Control status line shows rewritten conversations and running CLIs left', async () => {
+  const { formatRcNames } = await import('../lib/accounts/rcrepair.mjs');
+  const base = { checked: true, switchAt: 'x', sweep: { ran: true, firstDoneAt: 'a', secondDoneAt: 'b' }, randomNamedCount: 0, randomNamed: [], queuedCount: 0, staleLeft: 0, spawnPending: 0, suppressedCount: 0 };
+  assert.ok(!formatRcNames(base).join('\n').includes('conversation identity'));
+  const txt = formatRcNames({ ...base, identity: { ran: true, rewritten: 4, running: 2 } }).join('\n');
+  assert.match(txt, /4 conversation\(s\) rewritten, 2 running CLI\(s\) left/);
+});

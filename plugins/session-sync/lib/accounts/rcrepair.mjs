@@ -25,7 +25,7 @@ import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS,
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
-import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';
+import { identityTarget, rewriteTranscript, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -369,7 +369,7 @@ export function appCliVersion(ctx, o = {}) {
 export async function rcNameStatus(ctx, o = {}) {
   const now = o.now ?? ctx.now();
   const out = { checked: false, acct: null, switchAt: null, randomNamed: [], randomNamedCount: 0, queuedCount: 0, staleLeft: 0, liveUnknown: false,
-    spawnPending: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
+    spawnPending: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, identity: { ran: false, rewritten: 0, running: 0 }, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
   try {
     const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
     out.acct = acct ? String(acct).slice(0, 8) : null;
@@ -381,6 +381,7 @@ export async function rcNameStatus(ctx, o = {}) {
     const mine = sw !== null && !!done && done.at === sw && done.acct === String(acct).toLowerCase();
     out.sweep = { ran, startedAt: mine && done.startedAt ? new Date(done.startedAt).toISOString() : null,
       firstDoneAt: mine && done.firstDoneAt ? new Date(done.firstDoneAt).toISOString() : null, secondDoneAt: mine && done.secondDoneAt ? new Date(done.secondDoneAt).toISOString() : null };
+    try { const id = readIdentityDone(ctx); if (sw !== null && identityRanFor(id, acct, sw)) out.identity = { ran: true, rewritten: id.changedFiles, running: id.running.length }; } catch { /* a status line never fails the report */ }
     try { out.spawnPending = spawnStatus(ctx, { acct }).pending.length; } catch { /* a status line never fails the report */ }
     const res = await liveRelinkPass(ctx, { dryRun: true, all: true, acct, now, projects: o.projects, rcLog: o.rcLog, cimTimeoutMs: o.cimTimeoutMs ?? 10000,
       ...('liveCliIds' in o ? { liveCliIds: o.liveCliIds } : {}) });
@@ -428,6 +429,7 @@ export function formatRcNames(rc) {
   if (!rc.checked) return [`Remote Control names: not checked${rc.error ? ` (${rc.error})` : ''}.`];
   const sweep = rc.switchAt === null ? 'no switch recorded' : rc.sweep.ran ? `switch sweep ran ${rc.sweep.firstDoneAt}${rc.sweep.secondDoneAt ? `, second pass ${rc.sweep.secondDoneAt}` : ', second pass pending'}` : rc.sweep.startedAt ? 'switch sweep started, not finished' : 'switch sweep has NOT run for this sign-in';
   const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}.`];
+  if (rc.identity?.ran) out.push(`  conversation identity: ${rc.identity.rewritten} conversation(s) rewritten, ${rc.identity.running} running CLI(s) left.`);
   if (rc.suppressedCount > 0) out.push(`  ${suppressedText(rc)}.`);
   if (rc.sweepAttention ?? rc.attention) out.push(`  needs attention: ${rc.sweepWhy ?? rc.attentionWhy}. Run: accounts rc-sweep (the accounts skill, \`Random Remote Control name on a running session\`).`);
   return out;
