@@ -357,7 +357,7 @@ export async function runReady(ctx, o = {}) {
     } catch (e) { rcSpawn = null; warn('rc-spawn-unknown', `Remote Control sessions not checked: ${String(e?.message ?? e).slice(0, 120)}`); }
   }
 
-  // 11 (0.9.3): the target has no stored CLI identity block, so a Remote Control link made after the switch is stamped by the wrong owner (WARN, never a NO-GO)
+  // 11 (0.9.4): the target has no stored CLI identity block, so a Remote Control link made after the switch is stamped by the wrong owner (WARN, never a NO-GO)
   if (o.to && target) {
     try {
       if (!deps.identityStored(ctx, target)) warn('cli-identity-missing', `Remote Control will connect as 'Chat on ${deps.host()}' with history hidden on ${id8(target)}; run accounts cli-identity capture first`);

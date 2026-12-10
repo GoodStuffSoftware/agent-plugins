@@ -108,9 +108,12 @@ export function serializeJson(obj, fmt = {}) {
 /**
  * Atomic text write with NO .bak (global files may hold secrets; a copy next to
  * them would be one more place for them to sit). The temp name matches OURTMP:
- * not a record name, not *.json.tmp, excluded from push, cleaned up after 1 h.
+ * not a record name, not *.json.tmp, excluded from push, swept when stale.
+ * `guardEachRename` (0.9.4, the CLI identity write): run `guard` before EVERY rename attempt, the EPERM/EBUSY/EACCES retries included, so a change
+ * made by another process during a retry pause is seen; default (false) keeps the one guard run and `renameRetry` for every other caller.
+ * `rename` and `sleep` are test seams.
  */
-export function writeTextAtomic(file, text, { guard, mtimeMs } = {}) {
+export function writeTextAtomic(file, text, { guard, mtimeMs, guardEachRename = false, rename = renameSync, sleep = sleepSync } = {}) {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = join(dirname(file), `.session-sync-link-${randomBytes(6).toString('hex')}`);
   let mode = null;
@@ -123,7 +126,15 @@ export function writeTextAtomic(file, text, { guard, mtimeMs } = {}) {
   } finally { closeSync(fd); }
   try {
     if (mtimeMs !== undefined) utimesSync(tmp, mtimeMs / 1000, mtimeMs / 1000);
-    guard?.(); renameRetry(tmp, file);
+    if (guardEachRename) {
+      for (let i = 0; ; i++) {
+        guard?.();
+        try { rename(tmp, file); break; } catch (e) {
+          if (i + 1 >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+          sleep(100);
+        }
+      }
+    } else { guard?.(); renameRetry(tmp, file); }
   } catch (e) { try { unlinkSync(tmp); } catch { /* ignore */ } throw e; }
 }
 

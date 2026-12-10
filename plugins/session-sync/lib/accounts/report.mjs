@@ -241,7 +241,7 @@ export function formatStatus(st, { all = false } = {}) {
   const signed = st.accounts.find((a) => a.signedIn);
   out.push(`Accounts: ${st.accounts.map((a) => `${a.id}${a.signedIn ? '*' : ''}`).join(', ') || 'none'}${signed ? ' (* signed in)' : ''}; ${plural(st.folders.length, 'folder')}.`);
   out.push(...formatSpawn(st.rcSpawn));
-  { const ci = formatCliIdentity(st.cliIdentity); if (ci) out.push(ci); }   // 0.9.3: the CLI's cached identity against the app's account (attached by the status command)
+  { const ci = formatCliIdentity(st.cliIdentity); if (ci) out.push(ci); }   // 0.9.4: the CLI's cached identity against the app's account (attached by the status command)
   if (st.accounts.length < 2) { out.push('Only one account on this machine: nothing to link.'); return out; }
   const answered = st.pairs.filter((p) => p.answer).map((p) => `${p.pair} ${p.answer}${p.via ? ` (${p.via})` : ''}`);
   out.push(`Pairs: ${answered.join('; ') || 'none answered'}${st.pending ? `; ${st.pending} pending (run: accounts answer yes|no)` : ''}.`);

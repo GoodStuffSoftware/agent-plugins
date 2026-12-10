@@ -572,7 +572,7 @@ async function accountsHookStep() {
     try { if (route.mode === 'legacy' && CFG.connectorParity?.enabled !== false) { const ctx = makeCtx(); if (ctx.store) { const t = takeStaleReport(ctx, { days: CFG.connectorParity?.staleDays }); if (t) parts.push(t); } } } catch { /* never block a session */ }
     // 0.5.22 leg B: once per machine and entry, what a plugin-added local connector needs (sign-in, permissions); a claim file, no spawn
     try { if (say && CFG.connectorParity?.localEntries?.length) { const ctx = makeCtx(); if (ctx.store) { const t = takeLocalEntryNotice(ctx); if (t) parts.push(t); } } } catch { /* never block a session */ }
-    // 0.9.3: keep the CLI's cached identity in step with the app's account: capture, then align. Silent, bounded (a short lock wait, two tries), never blocks.
+    // 0.9.4: keep the CLI's cached identity in step with the app's account: capture, then align. Silent, bounded (a short lock wait, two tries), never blocks.
     try { const ctx = makeCtx(); if (ctx.store) identityStep(ctx, { align: true, alignEnabled: CFG.cliIdentity?.align !== false, log, alignOpts: { tries: 2, lockWaitMs: 300, raceWaitMs: 50 } }); } catch { /* never block a session */ }
     await accountsHookStepInner(parts, say);
     try { rcHookArm(); } catch { /* never block a session */ }   // after the account step: that one may have armed the waiter with a reason of its own
@@ -1026,7 +1026,7 @@ async function connectorAddWebCommand(ctx, args) {
  * configured email (config artifactShare.email). `list` reads the registry only and starts nothing.
  */
 /**
- * 0.9.3: `accounts cli-identity status | capture [--profile <folder>] | align [--dry-run]` (each with --json). Codes and 8-character prefixes only: the
+ * 0.9.4: `accounts cli-identity status | capture [--profile <folder>] | align [--dry-run]` (each with --json). Codes and 8-character prefixes only: the
  * `oauthAccount` block is never printed. `align` obeys config cliIdentity.align (false: nothing is written, by hand included); capture always runs.
  */
 async function cliIdentityCommand(ctx, args) {
@@ -1353,7 +1353,7 @@ async function accountsCommand(sub, args) {
     const rcs = rcRestoreNow();
     st.rcNames = await rcNameStatus(ctx, { appRunning: st.app.running, sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' });   // 0.5.20: read only
     try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
-    try { st.cliIdentity = identityReport(ctx); } catch { /* a status line, never a failure */ }   // 0.9.3: prefixes and codes only
+    try { st.cliIdentity = identityReport(ctx); } catch { /* a status line, never a failure */ }   // 0.9.4: prefixes and codes only
     const lines = formatStatus(st, { all: has('--all') });
     try {   // 0.5.24: sessions asked to check their connectors after the latest switch
       const sw = newestSwitchMs(ctx.acc);

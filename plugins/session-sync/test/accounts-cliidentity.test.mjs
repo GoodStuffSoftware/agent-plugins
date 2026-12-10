@@ -1,5 +1,5 @@
 /**
- * 0.9.3 cliidentity.mjs: capture, store and align the `oauthAccount` block of a CLI config file.
+ * 0.9.4 cliidentity.mjs: capture, store and align the `oauthAccount` block of a CLI config file.
  * Fixtures only: every config file here is a temp file with invented ids and names; the real ~/.claude.json is never named, and the module's default path is
  * never used (every call passes `configPath`).
  */
@@ -7,18 +7,18 @@
 import './sandbox-env.mjs';   // must stay the first import
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, mkdtempSync, readdirSync, statSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, mkdtempSync, readdirSync, statSync, renameSync, utimesSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeCtx } from '../lib/accounts/state.mjs';
-import { captureDefault, captureProfile, align, status, readOauthAccount, readStored, identityFile, identityDir, defaultConfigPath } from '../lib/accounts/cliidentity.mjs';
+import { captureDefault, captureProfile, align, status, storedList, readOauthAccount, readStored, identityFile, identityDir, defaultConfigPath } from '../lib/accounts/cliidentity.mjs';
 import { uuid } from './fixtures/store.mjs';
 
 const tmps = [];
 after(() => { for (const d of tmps) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
 const tmp = (label) => { const d = resolve(mkdtempSync(join(tmpdir(), `ss-${label}-`))); tmps.push(d); return d; };
 
-const A = uuid('a', 1);   // santoro-like account
+const A = uuid('a', 1);   // first account
 const B = uuid('b', 2);   // second account
 const C = uuid('c', 3);   // not linked
 const block = (id, tag) => ({
@@ -209,7 +209,7 @@ test('align: the race retry. A change between read and rename is retried from a 
   // never settles: every attempt is raced, bounded, nothing of ours is written
   writeCfg(w.cfg, cfgWith(BA));
   let n = 0;
-  const r2 = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, tries: 3, beforeRename: () => { n++; writeCfg(w.cfg, { ...cfgWith(BA), tick: n }); } });
+  const r2 = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, tries: 3, beforeRename: () => { n++; writeCfg(w.cfg, { ...cfgWith(BA), tick: 'x'.repeat(n * 3) }); } });   // a different SIZE on every tick: no timer granularity involved
   assert.equal(r2.status, 'raced'); assert.equal(r2.wrote, false); assert.equal(n, 3);
   assert.deepEqual(readCfg(w.cfg).oauthAccount, BA);
   assert.ok(!readdirSync(join(w.cfg, '..')).some((x) => x.startsWith('.session-sync-link-')), 'temp files cleaned up after a raced attempt');
@@ -313,4 +313,148 @@ test('no output of any operation carries block fields beyond prefixes (the email
 test('the default config path is in the home folder (not used by any test above)', () => {
   assert.ok(defaultConfigPath().endsWith('.claude.json'));
   assert.ok(defaultConfigPath().startsWith(process.env.SESSION_SYNC_TEST_SANDBOX), 'the sandbox home, never the real one');
+});
+
+/* ---- 0.9.4 fix round: F1 guard on every rename attempt, F2 lock not taken, F3 hash, F4 retry reasons, F5 sweep, F7 symlink, F8 registry id, F9 store-only list ---- */
+
+const ebusy = () => Object.assign(new Error('busy'), { code: 'EBUSY' });
+const leftovers = (dir) => readdirSync(dir).filter((x) => x.startsWith('.session-sync-link-'));
+function alignWorld() {
+  const w = world();
+  writeCfg(w.cfg, cfgWith(BB)); captureDefault(w.ctx, { configPath: w.cfg, linked: [B] });
+  writeCfg(w.cfg, cfgWith(BA));
+  return w;
+}
+
+test('F1 align: a CLI write made while a rename is being retried (EBUSY) is seen by the guard and never overwritten', () => {
+  const w = alignWorld();
+  let renames = 0;
+  const r = align(w.ctx, {
+    loadedAccount: B, configPath: w.cfg, sleep: silentSleep,
+    rename: (from, to) => {
+      renames++;
+      if (renames === 1) { writeCfg(w.cfg, { ...cfgWith(BA), fromCli: 'written-during-the-retry', numStartups: 9 }); throw ebusy(); }
+      renameSync(from, to);
+    },
+  });
+  assert.equal(r.status, 'aligned');
+  assert.equal(renames, 2, 'the stale snapshot was not renamed on the retry: a fresh read built the second one');
+  const out = readCfg(w.cfg);
+  assert.equal(out.fromCli, 'written-during-the-retry'); assert.equal(out.numStartups, 9);
+  assert.deepEqual(out.oauthAccount, BB);
+  assert.deepEqual(leftovers(w.root), []);
+});
+
+test('F1 align: a persistent EBUSY ends as write-failed with the file untouched and no temp left', () => {
+  const w = alignWorld();
+  const before = readFileSync(w.cfg, 'utf8');
+  let n = 0; let guards = 0;
+  const r = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, beforeRename: () => { guards++; }, rename: () => { n++; throw ebusy(); } });
+  assert.equal(r.status, 'write-failed'); assert.equal(r.reason, 'rename-failed'); assert.equal(r.wrote, false);
+  assert.equal(n, 4); assert.equal(guards, 4, 'the guard ran before every rename attempt');
+  assert.equal(readFileSync(w.cfg, 'utf8'), before);
+  assert.deepEqual(leftovers(w.root), []);
+  assertNoLeak(r);
+});
+
+test('F3 align: a same-size rewrite with the mtime restored is still seen (content hash), and verify-failed is reported when the CLI rewrites after our rename', () => {
+  const w = alignWorld();
+  const st0 = statSync(w.cfg);
+  let first = true;
+  const r = align(w.ctx, {
+    loadedAccount: B, configPath: w.cfg, sleep: silentSleep,
+    beforeRename: () => {
+      if (!first) return; first = false;
+      const t = readFileSync(w.cfg, 'utf8');
+      writeFileSync(w.cfg, t.replace('Disp alpha', 'Disp ALPHA'));   // same length, other bytes
+      utimesSync(w.cfg, st0.atime, st0.mtime);                       // same mtime
+    },
+  });
+  assert.equal(r.status, 'aligned');
+  assert.deepEqual(readCfg(w.cfg).oauthAccount, BB);
+
+  // verify-failed: the CLI writes the old identity back right after our rename
+  const w2 = alignWorld();
+  const r2 = align(w2.ctx, { loadedAccount: B, configPath: w2.cfg, sleep: silentSleep, rename: (from, to) => { renameSync(from, to); writeCfg(w2.cfg, cfgWith(BA)); } });
+  assert.equal(r2.status, 'verify-failed'); assert.equal(r2.reason, 'verify-mismatch'); assert.equal(r2.wrote, true);
+  assertNoLeak(r2);
+});
+
+test('align: a BOM + CRLF config keeps its BOM, line endings and every other key through a write', () => {
+  const w = alignWorld();
+  const text = '\uFEFF' + JSON.stringify(cfgWith(BA), null, 2).replace(/\n/g, '\r\n') + '\r\n';
+  writeFileSync(w.cfg, text);
+  const r = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep });
+  assert.equal(r.status, 'aligned');
+  const out = readFileSync(w.cfg, 'utf8');
+  assert.equal(out.charCodeAt(0), 0xFEFF); assert.ok(out.includes('\r\n') && !/[^\r]\n/.test(out)); assert.ok(out.endsWith('\r\n'));
+  const o = JSON.parse(out.slice(1));
+  assert.deepEqual(o.oauthAccount, BB); assert.deepEqual({ ...o, oauthAccount: null }, { ...cfgWith(BA), oauthAccount: null });
+});
+
+test('F4 align: a torn read or a read error is retried inside the loop; a persistent one ends as no-config with a reason code', () => {
+  const w = alignWorld();
+  const good = readFileSync(w.cfg, 'utf8');
+  writeFileSync(w.cfg, good.slice(0, 40));   // torn
+  const sleeps = [];
+  const r = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: (ms) => { sleeps.push(ms); writeFileSync(w.cfg, good); } });
+  assert.equal(r.status, 'aligned'); assert.equal(sleeps.length, 1);
+  writeFileSync(w.cfg, good.slice(0, 40));
+  const r2 = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, tries: 3 });
+  assert.equal(r2.status, 'no-config'); assert.equal(r2.reason, 'torn-parse'); assert.equal(r2.wrote, false);
+  assert.equal(align(w.ctx, { loadedAccount: B, configPath: join(w.root, 'absent.json'), sleep: silentSleep }).reason, 'missing');
+});
+
+test('F5 align: our own stale temp copies are swept from the config folder; fresh ones and other files are left alone', () => {
+  const w = alignWorld();
+  const now = w.ctx.now();
+  const mk = (name, ageMs) => { const p = join(w.root, name); writeFileSync(p, 'x'); utimesSync(p, (now - ageMs) / 1000, (now - ageMs) / 1000); return p; };
+  const stale = mk('.session-sync-link-0123456789ab', 10 * 60 * 1000);
+  const fresh = mk('.session-sync-link-ba9876543210', 60 * 1000);
+  const lookalike = mk('.session-sync-link-0123456789abc', 60 * 60 * 1000);
+  const other = mk('notes.tmp', 60 * 60 * 1000);
+  const dry = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, dryRun: true });
+  assert.equal(dry.status, 'would-align'); assert.ok(existsSync(stale), 'a dry run sweeps nothing');
+  assert.equal(align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep }).status, 'aligned');
+  assert.ok(!existsSync(stale), 'the stale temp was swept');
+  assert.ok(existsSync(fresh) && existsSync(lookalike) && existsSync(other));
+});
+
+test('F2 align: the config lock is waited for and never taken or left behind (the CLI lock format is not established, so we do not write one)', () => {
+  const w = alignWorld();
+  let seen = null;
+  const r = align(w.ctx, { loadedAccount: B, configPath: w.cfg, sleep: silentSleep, beforeRename: () => { seen = existsSync(`${w.cfg}.lock`); } });
+  assert.equal(r.status, 'aligned'); assert.equal(seen, false, 'no lock of ours while we write');
+  assert.ok(!existsSync(`${w.cfg}.lock`));
+  // and after an error too
+  const w2 = alignWorld();
+  align(w2.ctx, { loadedAccount: B, configPath: w2.cfg, sleep: silentSleep, rename: () => { throw ebusy(); } });
+  assert.ok(!existsSync(`${w2.cfg}.lock`));
+});
+
+test('F7 align: a symlinked config is written through to its real file; the link stays a link', (t) => {
+  const w = alignWorld();
+  const real = join(w.root, 'real-claude.json'); const link = join(w.root, 'link-claude.json');
+  renameSync(w.cfg, real);
+  try { symlinkSync(real, link); } catch { t.skip('symlinks are not allowed here'); return; }
+  const r = align(w.ctx, { loadedAccount: B, configPath: link, sleep: silentSleep });
+  assert.equal(r.status, 'aligned');
+  assert.ok(statSync(link).isFile()); assert.ok(readdirSync(w.root).includes('link-claude.json'));
+  assert.deepEqual(readCfg(real).oauthAccount, BB);
+});
+
+test('F8 captureProfile: a short or malformed registered account id is refused', () => {
+  const w = world();
+  const pdir = tmp('prof'); writeCfg(join(pdir, '.claude.json'), cfgWith(BA));
+  for (const acct of ['a', 'abc', 'zzzzzzzz', 'aaaaaaa']) {
+    writeFileSync(join(w.acc, 'cli-profiles.json'), JSON.stringify({ v: 1, profiles: [{ dir: pdir, acct, checkedAt: 1 }] }));
+    assert.equal(captureProfile(w.ctx, pdir).status, 'no-account', acct);
+  }
+  writeFileSync(join(w.acc, 'cli-profiles.json'), JSON.stringify({ v: 1, profiles: [{ dir: pdir, acct: A.slice(0, 8), checkedAt: 1 }] }));
+  assert.equal(captureProfile(w.ctx, pdir).status, 'stored');
+});
+
+test('F9 storedList reads the store only (no config file is needed or touched)', () => {
+  const w = alignWorld();
+  assert.deepEqual(storedList(w.ctx).map((s) => s.acct), [B.slice(0, 8)]);
 });

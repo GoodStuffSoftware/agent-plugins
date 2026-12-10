@@ -111,7 +111,7 @@ export function pluginMirrorSettings(cfg = {}) {
 }
 
 /**
- * CLI identity (0.9.3, accounts/cliidentity.mjs): `align` (default true) lets session-sync write the loaded account's stored `oauthAccount` block into
+ * CLI identity (0.9.4, accounts/cliidentity.mjs): `align` (default true) lets session-sync write the loaded account's stored `oauthAccount` block into
  * `~/.claude.json` at a switch, in the SessionStart hook and by hand. false: align is skipped everywhere; capture still runs. `config cliIdentity.align true|false`.
  */
 export const CLI_IDENTITY_DEFAULTS = Object.freeze({ align: true });

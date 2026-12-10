@@ -1,5 +1,5 @@
 /**
- * cliidentity-step.mjs - 0.9.3: the one place the waiter, the SessionStart hook and `accounts cli-identity` run the CLI identity module from.
+ * cliidentity-step.mjs - 0.9.4: the one place the waiter, the SessionStart hook and `accounts cli-identity` run the CLI identity module from.
  *
  *   identityStep(ctx, {align, alignEnabled, dryRun, configPath, log}) -> {capture, align|null}
  *     capture: captureDefault with linked = accountsOf(listFolders(ctx.store)); always runs.
@@ -14,15 +14,18 @@
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
 import { listFolders, accountsOf } from './folders.mjs';
-import { captureDefault, align as alignDefault, status as identityStatus } from './cliidentity.mjs';
+import { captureDefault, align as alignDefault, status as identityStatus, storedList } from './cliidentity.mjs';
 
 const lower = (s) => String(s ?? '').toLowerCase();
+/** Align results the waiter tries again on later passes (a transient condition, never a settled one). */
+export const ALIGN_RETRY_STATUSES = ['no-config', 'write-failed', 'verify-failed', 'locked', 'raced', 'error'];
 export const stateFile = (ctx) => accPath(ctx, 'cli-identity-state.json');
 
 export function readAlignState(ctx) {
   const j = readJson(stateFile(ctx), null);
   if (!j || typeof j.status !== 'string') return null;
-  return { at: typeof j.at === 'string' ? j.at : null, status: j.status, acct: typeof j.acct === 'string' ? j.acct.slice(0, 8) : null, wrote: j.wrote === true };
+  return { at: typeof j.at === 'string' ? j.at : null, status: j.status, acct: typeof j.acct === 'string' ? j.acct.slice(0, 8) : null, wrote: j.wrote === true,
+    reason: typeof j.reason === 'string' && /^[a-z-]{1,24}$/.test(j.reason) ? j.reason : null };
 }
 
 export function linkedAccounts(ctx) {
@@ -48,7 +51,7 @@ export function identityStep(ctx, { align = false, alignEnabled = true, dryRun =
     const prev = dryRun ? null : readAlignState(ctx);
     // a second look at the same switch finds it done: keep the result that did the work
     if (!dryRun && !(out.align.status === 'already' && prev?.status === 'aligned' && prev.acct === out.align.acct)) {
-      try { writeJsonAtomic(stateFile(ctx), { v: 1, at: new Date(ctx.now()).toISOString(), status: out.align.status, acct: out.align.acct, wrote: !!out.align.wrote }); } catch { /* the report is optional */ }
+      try { writeJsonAtomic(stateFile(ctx), { v: 1, at: new Date(ctx.now()).toISOString(), status: out.align.status, acct: out.align.acct, wrote: !!out.align.wrote, ...(out.align.reason ? { reason: out.align.reason } : {}) }); } catch { /* the report is optional */ }
     }
   } catch { out.align = { status: 'error', acct: null, wrote: false }; say('align error'); }
   return out;
@@ -76,7 +79,7 @@ export function identityReport(ctx, { configPath, loadedAccount = undefined } = 
 export function hasStoredBlock(ctx, acct) {
   const a = lower(acct).slice(0, 8);
   if (!/^[0-9a-f]{8}$/.test(a)) return false;
-  try { return identityStatus(ctx, {}).stored.some((s) => s.acct === a); } catch { return false; }
+  try { return storedList(ctx).some((s) => s.acct === a); } catch { return false; }   // the store only: the real config is not read
 }
 
 /** The `CLI identity:` line of `accounts status` from identityReport(): prefixes and codes only. */
@@ -86,6 +89,6 @@ export function formatCliIdentity(r) {
     ? `${r.current} (${r.matches === true ? 'matches the loaded account' : r.matches === false ? `differs from the loaded account ${r.loaded}` : 'loaded account unknown'})`
     : r.configError ? `unreadable (${r.configError})` : 'none';
   const stored = r.stored.length ? r.stored.join(', ') : 'none';
-  const last = r.last ? `${r.last.status}${r.last.acct ? ` for ${r.last.acct}` : ''}${r.last.at ? ` at ${r.last.at}` : ''}` : 'never';
+  const last = r.last ? `${r.last.status}${r.last.reason ? ` (${r.last.reason})` : ''}${r.last.acct ? ` for ${r.last.acct}` : ''}${r.last.at ? ` at ${r.last.at}` : ''}` : 'never';
   return `CLI identity: ${cur}; stored blocks: ${stored}; last align: ${last}.`;
 }

@@ -1,5 +1,5 @@
 /**
- * 0.9.3 stage 2b: the CLI identity wiring. The waiter order (capture, align, then the switch sweep), the SessionStart hook step that survives errors,
+ * 0.9.4 stage 2b: the CLI identity wiring. The waiter order (capture, align, then the switch sweep), the SessionStart hook step that survives errors,
  * `accounts cli-identity status|capture|align` (each with --json), `config cliIdentity.align false`, the `CLI identity:` status line and the
  * `cli-identity-missing` ready warning. Fixtures and the sandbox only: every config file is a temp file or the sandbox home's own `.claude.json`
  * (CLI children run with HOME pointed at the sandbox); the real ~/.claude.json and every real profile folder are never named.
@@ -490,4 +490,30 @@ test('R2 accounts ready --to with the real check: a stored block for the target 
   assert.ok(existsSync(identityFile(w.ctx, B)));
   r = await run();
   assert.ok(!r.warnings.some((x) => x.code === 'cli-identity-missing'), JSON.stringify(r.warnings));
+});
+
+test('W6 a failed align is tried again on a later pass after a bounded backoff, never in a busy loop; a settled result stops the retries', async () => {
+  const mkStep = (results) => { const calls = []; const step = (ctx, o) => { if (!o.align) return { capture: { status: 'unchanged', acct: null }, align: null }; calls.push(o.loadedAccount); const status = results[Math.min(calls.length - 1, results.length - 1)]; return { capture: { status: 'unchanged', acct: null }, align: { status, acct: ME.slice(0, 8), wrote: false } }; }; return { step, calls }; };
+  // transient failures, then success: retried until it settles, then no more align calls
+  const a = mkStep(['write-failed', 'no-config', 'aligned']);
+  await watch(wworld(), { signedBefore: ME, cliIdentity: { step: a.step, everyMs: 1e9, retryMs: 100 }, liveRelinkFn: async () => ({ sessions: [], bounced: [] }), steps: 40 });
+  assert.equal(a.calls.length, 3, 'two failures, a third try that settles, then nothing more');
+  // a long backoff: the failing align is not repeated on every loop
+  const b = mkStep(['raced']);
+  await watch(wworld(), { signedBefore: ME, cliIdentity: { step: b.step, everyMs: 1e9, retryMs: 1e9 }, liveRelinkFn: async () => ({ sessions: [], bounced: [] }), steps: 40 });
+  assert.equal(b.calls.length, 1, 'one try, then the backoff holds');
+  // a settled result is final
+  const c = mkStep(['no-block']);
+  await watch(wworld(), { signedBefore: ME, cliIdentity: { step: c.step, everyMs: 1e9, retryMs: 100 }, liveRelinkFn: async () => ({ sessions: [], bounced: [] }), steps: 40 });
+  assert.equal(c.calls.length, 1);
+});
+
+test('W7 the state file records the failure reason as a code only', () => {
+  const w = wworld();
+  seed(w);
+  const r = identityStep(w.ctx, { align: true, configPath: join(w.root, 'absent.json'), loadedAccount: ME });
+  assert.equal(r.align.status, 'no-config');
+  const s = readAlignState(w.ctx);
+  assert.equal(s.status, 'no-config'); assert.equal(s.reason, 'missing');
+  assert.ok(formatCliIdentity({ current: null, loaded: null, matches: null, stored: [], last: s, configError: null }).includes('no-config (missing)'));
 });
