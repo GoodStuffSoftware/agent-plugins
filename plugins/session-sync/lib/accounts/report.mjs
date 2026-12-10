@@ -9,7 +9,7 @@
  * setting, no credential and no record content ever appears.
  */
 
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync, statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadState, accPath, readJson, rollbackActive, loadOwnLinks, ownLinks } from './state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, RECORD } from './folders.mjs';
@@ -159,7 +159,10 @@ export function heldConversations(group, state, app, own = null) {
       if (!st) continue;
       // the same rule the engine uses (appstate.nameIsHeld): recorded as held, or alone and written after an unload seen in this app run
       if (!nameIsHeld(state, { id, folder: f.key, inoKey: `${st.dev}:${st.ino}`, nlink: Number(st.nlink), mtimeMs: Number(st.mtimeNs / 1000000n), mtimeNs: st.mtimeNs, size: Number(st.size) }, app.startedAtMs ?? 0, ownLinks(own, id, f.key))) continue;
-      out.push({ id: id8(id.slice(6)), runningIn: id8(f.acct), idleCopyIn: inLoaded.has(id) ? id8(app.signedIn) : null });
+      // 0.9.2: the CLI session id and title, so `ready` can ask whether that session's CLI still runs (null when the record is unreadable)
+      let rec = null; try { rec = JSON.parse(readFileSync(join(f.path, n), 'utf8').replace(/^\uFEFF/, '')); } catch { /* unreadable: liveness stays unknown */ }
+      const cli = typeof rec?.cliSessionId === 'string' && rec.cliSessionId ? rec.cliSessionId.toLowerCase() : null;
+      out.push({ id: id8(id.slice(6)), runningIn: id8(f.acct), idleCopyIn: inLoaded.has(id) ? id8(app.signedIn) : null, localId: id, cliSessionId: cli, title: typeof rec?.title === 'string' ? rec.title : '' });
     }
   }
   return out;
