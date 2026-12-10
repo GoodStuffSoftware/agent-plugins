@@ -34,6 +34,7 @@ import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
 import { makeForeign } from './rclinks.mjs';
 import { liveCliIds } from './proc.mjs';
+import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
 
 export const DAY_MS = 24 * 3600 * 1000;
@@ -193,22 +194,28 @@ export function bounceBeforeClear(file) {
  * with no history-suppression line. claude.ai shows such a session as "Chat on <host>" and hides its earlier messages (CLI 2.1.341 after the
  * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it again does not help:
  * the next resume mints the same flag. Detect and report only. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
- * `fc` is a makeForeign check (its linkBounds dates the link). Returns `{at}` (ms, the link's lower bound) or null.
+ * `fc` is a makeForeign check (its linkBounds dates the link). Returns `{at}` (ms, the earliest bound at or after the sign-in) or null.
  */
 export function suppressedMint(file, entry, cutoff, fc) {
   if (!entry?.bridgeSessionId || entry.noHistoryBackfill !== true || !Number.isFinite(cutoff)) return null;
-  const lower = fc?.linkBounds?.(entry.bridgeSessionId, file)?.lower;
-  if (!Number.isFinite(lower) || lower < cutoff) return null;
+  // dated by its bounds: the nearest timestamp before the link line is only a lower bound (a bridge line carries no timestamp of its own), so a
+  // link also counts when a timestamp after it, or (none follows) the transcript's modified time, is at or after the sign-in
+  const bounds = fc?.linkBounds?.(entry.bridgeSessionId, file);
+  let m = null; try { m = statSync(file).mtimeMs; } catch { /* gone */ }
+  const lower = bounds?.lower;
+  const upper = bounds?.upper;
+  const at = Number.isFinite(lower) && lower >= cutoff ? lower : (Number.isFinite(upper) && upper >= cutoff ? upper : (upper == null && m !== null && m >= cutoff ? m : null));
+  if (at === null) return null;
   let prev = null;
   scanBridgeEntries(file, (o) => { if (o.bridgeSessionId === entry.bridgeSessionId) return false; prev = o; return true; });
   if (prev && prev.bridgeSessionId) return null;   // a different link before it: a gone-bounce, not this
-  return hasHistorySuppression(file) ? null : { at: lower };
+  return hasHistorySuppression(file) ? null : { at };
 }
 
 /**
  * Why does this saved link need clearing? 'noHistoryBackfill' (a random-name bounce link), 'foreign' (minted under another account, per
  * `foreign(bridgeSessionId)`, which comes from the link ledger and the switch history), or null. A link that is already cleared (empty
- * id) needs nothing. The entry's `ownerAccountUuid` is never read: the CLI stamps it from its own cached identity, so on a machine that
+ * id) needs nothing. The entry's `ownerAccountUuid` is never read to judge a link (0.9.3 only echoes it in the suppressed-mint report): the CLI stamps it from its own cached identity, so on a machine that
  * switched accounts every link carries the old account's uuid, healthy ones included.
  */
 export function relinkReason(entry, foreign = () => false, stale = () => false, bounce = () => true) {
@@ -526,13 +533,11 @@ export function checkRelinkOwed(ctx, o = {}) {
   try {
     if (restorePassRanBefore(ctx, o.startedAt)) { clearRelinkOwed(ctx); return null; }
     const plan = rcPlan(ctx, { acct: o.acct, now: o.now, days: o.days, projects: o.projects });
-    // 0.9.3: only relinks the quit step would clear are owed. A link minted after this sign-in began is never one (the quit step's
-    // clear line cannot help it: a suppressed mint comes back the same way), so it is not counted here.
-    const cutoff = plan.foreignCheck?.signInStart;
+    // 0.9.3: only relinks the quit step can fix are owed. A noHistoryBackfill link that is no gone-bounce (the suppressed-mint shape, or a
+    // transcript with a lasting history-suppression line) comes back the same way after a clear, so it is not counted, whatever its date.
     const owedNow = plan.relink.filter((r) => {
-      if (!Number.isFinite(cutoff)) return true;
-      const lower = plan.foreignCheck?.linkBounds?.(r.link, r.transcript)?.lower;
-      return !(Number.isFinite(lower) && lower >= cutoff);
+      const e = lastBridgeEntry(r.transcript);
+      return !(e?.noHistoryBackfill === true && !isGoneBounce(r.transcript, e));
     });
     if (!owedNow.length) { clearRelinkOwed(ctx); return null; }
     try { writeJsonAtomic(relinkOwedFile(ctx), { v: 1, at: new Date(o.now ?? ctx.now()).toISOString(), startedAt: o.startedAt, acct: plan.acct, count: owedNow.length, notified: true }); } catch { /* the notice matters more than the record */ }
@@ -695,7 +700,7 @@ export function decideWake(ctx, o = {}) {
   if (first && now - startedAt > WAKE_BASELINE_MS) return { act: false, reason: 'baseline' };
   // once per app run (this claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
   const owed = checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects });
-  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed, updateRelaunch: !!owed && stopWasUpdateRelaunch(o.appLog ?? defaultAppLog(platform), startedAt) }), ...(owed ? { relinkOwed: owed.count } : {}) };
+  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed, updateRelaunch: !!owed && stopWasUpdateRelaunch(o.appLog ?? (appLogDir(ctx) ? join(appLogDir(ctx), 'main.log') : null), startedAt) }), ...(owed ? { relinkOwed: owed.count } : {}) };
 }
 
 /* ------------------------------------------------------------------ the live relink (the app keeps running) */
@@ -736,12 +741,14 @@ export function liveRelinkCandidates(ctx, o = {}) {
       const p = bounceBeforeClear(tp);
       if (p && fc?.staleLink?.(p.bridgeSessionId, tp) !== true && fc?.foreign?.(p.bridgeSessionId, tp) !== true) out.bounceTrail.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: p.bridgeSessionId, running: rec.isRunning === true });
     }
+    // 0.9.3: a suppressed mint is reported whatever the dating says (a link line carries no timestamp, so the foreign/stale check may call it
+    // either): a candidate it may stay, but a live CLI holds it, so the live pass reports it. Never cleared on this account.
+    if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
+      const sm = suppressedMint(tp, b, fc?.signInStart, fc);
+      if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
+    }
     if (!why) {
-      if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
-        out.guarded++;
-        const sm = suppressedMint(tp, b, fc?.signInStart, fc);   // 0.9.3: reported, never a candidate (clearing it does not help)
-        if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
-      }
+      if (b?.bridgeSessionId && b.noHistoryBackfill === true) out.guarded++;
       continue;
     }   // a noHistoryBackfill link that is no gone-bounce: left alone (isGoneBounce)
     // 0.5.12: was the link minted before the switch (another account, or before this sign-in began)? The switch sweep may clear such a link

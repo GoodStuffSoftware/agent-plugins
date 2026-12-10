@@ -407,7 +407,7 @@ export async function rcNameStatus(ctx, o = {}) {
 export function suppressedText(rc, acct = rc.acct) {
   const owner = rc.suppressedOwner;
   const loaded = String(acct ?? rc.acct ?? '').slice(0, 8);
-  const ownerPart = owner ? (loaded && owner !== loaded ? `link owner ${owner} differs from the loaded account ${loaded}` : `link owner ${owner}`) : 'link owner unknown';
+  const ownerPart = owner ? (loaded && owner.toLowerCase() !== loaded.toLowerCase() ? `link owner ${owner}, loaded account ${loaded}` : `link owner ${owner}`) : 'link owner unknown';
   return `${rc.suppressedCount} session(s) connected as "Chat on ${rc.host ?? '<host>'}" with history hidden; ${ownerPart}; app CLI ${rc.cliVersion ?? 'unknown'}`;
 }
 

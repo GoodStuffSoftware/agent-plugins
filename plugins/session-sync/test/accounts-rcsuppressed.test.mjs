@@ -56,7 +56,7 @@ const sid = (n) => `local_${uuid('c', n)}`;
  * 'bounce' (a different non-empty link, then the nhb link: a gone-bounce), 'suppressionLine' (as afterClear plus a history-suppression line),
  * 'plain' (a titled link, no nhb). `at` dates the lines.
  */
-function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse_nhb${n}` } = {}) {
+function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse_nhb${n}`, later = true } = {}) {
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - 3600_000), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
   const b = (l, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: l, lastSequenceNum: 7, ownerAccountUuid: OLD, ownerOrganizationUuid: ORG, ...extra });
@@ -65,7 +65,7 @@ function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse
   if (shape === 'bounce') lines.push(b('cse_prev'));
   if (shape === 'suppressionLine') lines.push(JSON.stringify({ type: 'history-suppression', sessionId: cli(n) }));
   lines.push(shape === 'plain' ? b(link) : b(link, { noHistoryBackfill: true }));
-  lines.push(JSON.stringify({ type: 'assistant', timestamp: iso(Date.parse(at) + 60_000), message: 'later' }));
+  if (later) lines.push(JSON.stringify({ type: 'assistant', timestamp: iso(Date.parse(at) + 60_000), message: 'later' }));
   const tp = join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
   writeFileSync(tp, lines.join('\n') + '\n');
   setMtime(tp, NOW - 3600_000);
@@ -115,7 +115,8 @@ test('U3 liveRelinkPass: only idle sessions with a live CLI count; a mid-turn on
   assert.deepEqual(treeHashes(w.root), before);
   const real = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll(1) });
   assert.equal(real.cleared.length, 0, 'a suppressed mint is never cleared');
-  assert.equal(readFileSync(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), 'utf8').includes('"bridgeSessionId":""\n{'), false);
+  const only = (h) => Object.fromEntries(Object.entries(h).filter(([k]) => k.startsWith('projects/')));
+  assert.deepEqual(only(treeHashes(w.root)), only(before), 'no transcript was written (no clear line appended); only the link ledger cache may be');
   const none = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: () => null });
   assert.deepEqual(none.suppressed, [], 'an unknown process list reports nothing');
 });
@@ -149,7 +150,7 @@ test('U5 rcNameStatus and formatRcNames: the suppressed count, the owner (8 char
   assert.equal(rc.sweepAttention, false, 'a suppressed mint is not a missing sweep');
   assert.match(rc.attentionWhy, /Chat on DESK/);
   const text = formatRcNames(rc).join('\n');
-  assert.match(text, /2 session\(s\) connected as "Chat on DESK" with history hidden; link owner f237a702 differs from the loaded account 9697bf57; app CLI 2.1.341\./);
+  assert.match(text, /2 session\(s\) connected as "Chat on DESK" with history hidden; link owner f237a702, loaded account 9697bf57; app CLI 2.1.341\./);
   assert.equal(/needs attention/.test(text), false, 'no rc-sweep advice for it');
   assert.ok(noDashes(text));
   assert.deepEqual(treeHashes(w.root), before);
@@ -203,11 +204,11 @@ test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed
   assert.match(d.text, /not a Windows restart/);
 });
 
-test('W2 links minted after the sign-in (a suppressed mint, a gone-bounce) are never owed: no tray line, no owed record', () => {
+test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
-  session(w, 1, { shape: 'bounce', at: AFTER, rec: { cliSessionId: cli(1) } });
-  session(w, 2, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(2) } });
+  session(w, 1, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(1) } });
+  session(w, 2, { shape: 'afterClear', at: BEFORE, rec: { cliSessionId: cli(2) } });   // dated before the sign-in: foreign/stale by the dating, same shape
   const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
   assert.equal(d.act, true);
   assert.equal(d.relinkOwed, undefined);
@@ -217,10 +218,10 @@ test('W2 links minted after the sign-in (a suppressed mint, a gone-bounce) are n
   assert.equal(checkRelinkOwed(w.ctx, { startedAt: lockStartedAtMs(w.ctx), acct: ME, now: w.now, projects: w.projects }), null);
 });
 
-test('W3 a mix: only the quit-fixable relinks are counted', () => {
+test('W3 a mix: only the quit-fixable relinks are counted (a gone-bounce minted after the sign-in is one)', () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
-  session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
+  session(w, 1, { shape: 'bounce', at: AFTER, rec: { cliSessionId: cli(1) } });
   session(w, 2, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(2) } });
   const o = checkRelinkOwed(w.ctx, { startedAt: lockStartedAtMs(w.ctx), acct: ME, now: w.now, projects: w.projects });
   assert.equal(o?.count, 1);
@@ -253,4 +254,24 @@ test('W4 after the app\'s own update relaunch the notice drops the Windows wordi
   assert.match(wakeInstruction({ relinkOwed: true, updateRelaunch: true }), /after the app update/);
   assert.match(wakeInstruction({ relinkOwed: true }), /not a Windows restart/);
   assert.equal(/tray icon/.test(wakeInstruction({ updateRelaunch: true })), false, 'no line when nothing is owed');
+});
+
+test('U8 the idle real shape: messages before the sign-in, old link, clear line, nhb link, nothing after it; only the file time is after the sign-in', () => {
+  const w = world();
+  session(w, 1, { shape: 'afterClear', at: BEFORE, later: false });   // mtime NOW - 1h, after the sign-in
+  session(w, 2, { shape: 'afterClear', at: BEFORE, later: true });    // a pre-sign-in line follows the link: judged as before
+  setMtime(join(w.projects, keyOf(2), `${cli(2)}.jsonl`), SWITCH - DAY);
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.deepEqual(c.suppressed.map((x) => x.id), [sid(1)]);
+  assert.ok(c.suppressed[0].at >= SWITCH);
+});
+
+test('U9 an untouched-since-before-the-sign-in link is not suppressed; a post-sign-in idle one is reported by the live pass', async () => {
+  const w = world();
+  session(w, 1, { shape: 'afterClear', at: BEFORE, later: false });
+  setMtime(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), SWITCH - DAY);
+  assert.equal(liveRelinkCandidates(w.ctx, opts(w)).suppressed.length, 0);
+  session(w, 2, { shape: 'afterClear', at: AFTER, later: false });
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: liveAll(1, 2) });
+  assert.deepEqual(r.suppressed.map((b) => b.cliSessionId), [cli(2)]);
 });
