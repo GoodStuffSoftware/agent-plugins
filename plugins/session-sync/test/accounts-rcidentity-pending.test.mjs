@@ -399,3 +399,22 @@ test('P18 the waiter look is rare by default: at most once every 5 minutes', asy
   const { PENDING_EVERY_MS } = await import('../lib/accounts/transcript-identity.mjs');
   assert.equal(PENDING_EVERY_MS, 5 * 60 * 1000);
 });
+
+test('P19 the accounts lock is held elsewhere: the look writes nothing, keeps the entry and the waiter goes on; the next look fixes it', async () => {
+  const { withAccountsLock } = await import('../lib/accounts/state.mjs');
+  const w = world(); const b = transcript(w, 2);
+  writePending(w.ctx, [entry(w, b)]);
+  const before = readFileSync(b, 'utf8');
+  let release; const held = new Promise((r) => { release = r; });
+  let entered; const inside = new Promise((r) => { entered = r; });
+  const holder = withAccountsLock(w.ctx, async () => { entered(); await held; });
+  await inside;
+  try {
+    const logs = await watch(w, { listProcs: running(), steps: 6 });
+    assert.equal(readFileSync(b, 'utf8'), before, 'nothing written while another pass holds the lock');
+    assert.equal(readPending(w.ctx).length, 1);
+    assert.ok(!logs.some((l) => /identity pending failed/.test(l)));
+  } finally { release(); await holder; }
+  await watch(w, { listProcs: running(), steps: 6 });
+  assert.equal(names(b).accountUuid, ME); assert.equal(readPending(w.ctx).length, 0);
+});

@@ -9,7 +9,7 @@
  * pass's day window), tries, retryAt }] }. Keyed by `file`. An entry is dropped when a pass fixes the file or finds nothing to change, when the file is
  * gone, or when it is older than its day window. Ids in any output are 8-character prefixes (the callers print them); nothing here prints.
  *
- * Imports only state.mjs and the day constant: transcript-identity.mjs (which records and serves) imports this module, not the other way round.
+ * Imports only state.mjs (it keeps its own day constant, so it does not pull in rcrestore.mjs): transcript-identity.mjs (which records and serves) imports this module, not the other way round.
  */
 import { unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';

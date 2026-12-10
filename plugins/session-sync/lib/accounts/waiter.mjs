@@ -598,11 +598,11 @@ export async function runWaiter(ctx, o = {}) {
    * a session is never woken. Same gates as the pass (live list, quiet window, recheck before rename, backup). Background, one at a time, `w.pend` is the promise.
    * o.rcIdentity gates it like the switch-time pass; o.pendingOpts (else o.rcIdentityOpts) = servePending seams; o.pendingEveryMs. Never throws.
    */
-  const pendingLook = () => {
-    if (!watching || w.pendBusy || w.idPassing) return;
+  const pendingLook = (go) => {
+    if (!go || !watching || w.pendBusy || w.idPassing || clock() - w.pendAt < (o.pendingEveryMs ?? PENDING_EVERY_MS)) return;
     let cfg = null;
     try { const c = typeof o.rcIdentity === 'function' ? o.rcIdentity() : o.rcIdentity; cfg = c && c.enabled !== false ? c : null; } catch { cfg = null; }
-    if (!cfg || clock() - w.pendAt < (o.pendingEveryMs ?? PENDING_EVERY_MS)) return;
+    if (!cfg) return;
     w.pendAt = clock();
     let acct = null;
     try { if (!existsSync(pendingFile(ctx))) return; acct = readSignedIn(ctx.userData); } catch { return; }
@@ -735,7 +735,9 @@ export async function runWaiter(ctx, o = {}) {
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
       if (app.running) { identityLook(false); rcIdentityLook(); sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
-      pendingLook();   // 0.9.7: the app may be down (its CLIs closed with it): the listed conversations are still fixed
+      // 0.9.7: the app may be down (its CLIs closed with it): the listed conversations are still fixed, but only once the stop's own work (the owed pass and the
+      // Remote Control restore) is done: the look holds the accounts lock for as long as the rewrites take, and those steps must not find it held at the stop edge
+      pendingLook(app.running || (settled && (w.rcDone || !rcCfg() || w.rcTries >= RC_MAX_TRIES)));
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 

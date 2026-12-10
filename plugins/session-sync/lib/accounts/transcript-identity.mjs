@@ -14,7 +14,7 @@ import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
-import { readPending, writePending, applyPassToPending, pendingExpired } from './identity-pending.mjs';
+import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
 
 const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
 const lc = (s) => String(s ?? '').toLowerCase();
@@ -263,6 +263,8 @@ export async function identityPass(ctx, o = {}) {
       if (skipped.length || upd.dropped || upd.expired) writePending(ctx, upd.entries);
       out.pendingAdded = upd.added; out.pending = upd.entries.length;
     } catch { /* the pending list is best effort: the pass itself is done */ }
+  } else {
+    try { out.pending = pendingCount(ctx, now); } catch { /* report only */ }   // a dry run records nothing but reports what waits
   }
   return out;
 }
@@ -324,8 +326,9 @@ export async function servePending(ctx, o = {}) {
       if (r.status === 'unreadable' && r.reason === 'ENOENT') { out.dropped++; drop(e, 'transcript is gone, dropped'); continue; }
       // error, unreadable, refused-unknown: counted, tried again after a growing gap, then left
       out.failed++;
+      if (r.reason === 'backup-size-mismatch') { out.still++; out.failed--; keep.push(e); continue; }   // the file grew while it was backed up: a writer is back, not a failure to count
       const n = r.damaged ? MAX_ID_TRIES : e.tries + 1;
-      if (n >= MAX_ID_TRIES) { drop(e, `gave up after ${n} tries (${r.reason ?? r.status}); accounts rc-identity --apply or rc-repair <id> --stop-cli fixes it`); continue; }
+      if (n >= MAX_ID_TRIES) { drop(e, `${r.damaged ? 'gave up (the rewrite left a half-written copy)' : `gave up after ${n} tries`} (${r.reason ?? r.status}); accounts rc-identity --apply or rc-repair <id> --stop-cli fixes it`); continue; }
       changedList.v = true; e.tries = n; e.retryAt = now + ID_RETRY_GAPS_MS[Math.min(n, ID_RETRY_GAPS_MS.length) - 1]; keep.push(e);
       log?.(`rc-identity pending: ${p8(e.cli)}: not rewritten (${r.reason ?? r.status}); tried again later`);
     }
