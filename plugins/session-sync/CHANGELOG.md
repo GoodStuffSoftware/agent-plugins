@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+* **session-sync:** a conversation the identity pass skipped because its CLI was running is fixed by the waiter soon after that CLI exits, not only at the next account switch. The switch-time pass and `accounts rc-identity --apply` record each skipped conversation in `accounts/rc-identity-pending.json`; the waiter checks only that list on its own poll (about once a minute, also while the app is down), and for each entry whose CLI has closed and whose transcript has been quiet for 15 seconds runs the same rewrite with the same checks and backup, logging the outcome in `sync.log`. It never stops a CLI or touches a running file. A different loaded account is used as the target, an entry with nothing to change is dropped, entries expire after the pass day window, and a failing rewrite is given up after 3 tries.
+* **session-sync:** the `Remote Control names:` line of `accounts ready` and `accounts status` (and their `--json`) shows how many conversations wait to be fixed when their CLI closes; `accounts rc-identity --json` reports `pendingAdded` and `pending`.
+
+### Tests
+
+* **session-sync:** `accounts-rcidentity-pending`.
+
 ## 0.9.6 - 2026-12-10
 
 ### Fixed
