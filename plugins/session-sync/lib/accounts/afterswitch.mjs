@@ -90,7 +90,7 @@ export async function buildReport(ctx, o = {}) {
   }, { accounts: 0, behind: [], gaps: [] });
   if (o.live) {
     steps.rcNames = await (async () => {
-      try { const { rcNameStatus } = await import('./rcrepair.mjs'); const r = await rcNameStatus(ctx, { now }); return { checked: r.checked, randomNamed: r.randomNamedCount, queued: r.queuedCount, staleLeft: r.staleLeft, spawnPending: r.spawnPending, attention: r.attention, attentionWhy: r.attentionWhy }; } catch (e) { return { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
+      try { const { rcNameStatus } = await import('./rcrepair.mjs'); const r = await rcNameStatus(ctx, { now }); return { checked: r.checked, randomNamed: r.randomNamedCount, queued: r.queuedCount, staleLeft: r.staleLeft, spawnPending: r.spawnPending, attention: r.sweepAttention ?? r.attention, attentionWhy: r.sweepWhy ?? r.attentionWhy, suppressed: r.suppressedCount ?? 0 }; } catch (e) { return { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
     })();
     steps.bus = await (async () => {
       try { const { busFailures } = await import('./busfail.mjs'); const r = busFailures(ctx, { since: sw, busUrls: o.busUrls ?? [], now }); return { sessions: r.sessions.length, reason: r.reason }; } catch (e) { return { sessions: null, error: String(e?.message ?? e).slice(0, 200) }; }
@@ -131,7 +131,7 @@ export function formatReport(rep) {
   if (s.artifacts) out.push(`artifact queue: ${s.artifacts.pending} pending, ${s.artifacts.open} open`);
   if (s.connectorCheck) out.push(`scheduled-task connector check: ${s.connectorCheck.forSwitch ? `${s.connectorCheck.checkedTasks} task(s) checked${s.connectorCheck.flagged.length ? `; flagged: ${s.connectorCheck.flagged.join(', ')}` : ''}${s.connectorCheck.unconfirmed?.length ? `; unconfirmed (the account's connector list had not settled; re-judged at each home check): ${s.connectorCheck.unconfirmed.join(', ')}` : ''}` : 'not recorded for this switch'}`);
   if (s.plugins) out.push(`plugins across accounts: ${s.plugins.gaps.length || s.plugins.behind.length ? [...s.plugins.gaps.map((g) => `${g.plugin} is in ${g.haveIn.join(', ')} but not in ${g.missingIn} (${g.text})`), ...(s.plugins.behind.length ? [`app copies behind the CLI install: ${s.plugins.behind.join(', ')}${s.plugins.mirror ? ' (the waiter mirrors them; or run accounts plugins mirror)' : ' (mirror is off)'}`] : [])].join('; ') : 'every account has the same plugins, copies current'}`);
-  if (s.rcNames) out.push(`Remote Control names: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued, ${s.rcNames.staleLeft} stale links left${s.rcNames.attention ? `; ATTENTION: ${s.rcNames.attentionWhy}` : ''}` : `not checked (${s.rcNames.error ?? 'unknown'})`}`);
+  if (s.rcNames) out.push(`Remote Control names: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued, ${s.rcNames.staleLeft} stale links left${s.rcNames.attention ? `; ATTENTION: ${s.rcNames.attentionWhy}` : ''}${s.rcNames.suppressed > 0 ? `; ${s.rcNames.suppressed} session(s) connected as "Chat on <host>" (reported only; see accounts status)` : ''}` : `not checked (${s.rcNames.error ?? 'unknown'})`}`);
   if (s.bus) out.push(`bus failures since the switch: ${s.bus.sessions ?? 'unknown'}`);
   return out;
 }

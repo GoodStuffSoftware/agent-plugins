@@ -1,0 +1,277 @@
+/**
+ * 0.9.3: a link minted with `noHistoryBackfill` right after the sign-in (claude.ai shows "Chat on <host>" and hides the earlier messages) is
+ * detected and reported, never cleared; the status line and the attention flag say so; `accounts ready` warns without a NO-GO; the wake notice
+ * gives the tray-quit line only for relinks the quit would clear, and drops the Windows wording after the app's own update relaunch.
+ * Synthetic stores and transcripts in temp folders only; `liveCliIds`, `now`, the app log and the CLI folder are injected.
+ */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeRoot, addFolder, putRecord, uuid, setMtime, treeHashes } from './fixtures/store.mjs';
+import { liveRelinkCandidates, liveRelinkPass, suppressedMint, checkRelinkOwed, decideWake, wakeInstruction, stopWasUpdateRelaunch, RELINK_OWED_TEXT, RELINK_OWED_TEXT_UPDATE, relinkOwedFile, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
+import { switchHistoryFile, makeForeign } from '../lib/accounts/rclinks.mjs';
+import { rcNameStatus, formatRcNames, appCliVersion, suppressedText } from '../lib/accounts/rcrepair.mjs';
+import { runReady } from '../lib/accounts/ready.mjs';
+import { lockStartedAtMs } from '../lib/accounts/appstate.mjs';
+
+const ME = '9697bf57-0000-4000-8000-0000000000a1';
+const OLD = 'f237a702-0000-4000-8000-0000000000a2';
+const ORG = uuid('f', 1);
+const NOW = Date.now();
+const SWITCH = NOW - 6 * 3600_000;
+const DAY = 86400_000;
+const iso = (ms) => new Date(ms).toISOString();
+const AFTER = iso(SWITCH + 3600_000);        // minted after the sign-in
+const BEFORE = iso(SWITCH - 3 * DAY);        // minted before it
+const CLEAR = (c) => `{"type":"bridge-session","sessionId":"${c}","bridgeSessionId":"","lastSequenceNum":0}`;
+const noDashes = (t) => !new RegExp(`${String.fromCharCode(0x2014)}|${String.fromCharCode(0x2013)}`).test(t);
+
+const roots = [];
+afterEach(() => { for (const d of roots.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+
+function world() {
+  const r = makeRoot('supp');
+  roots.push(r.root);
+  writeFileSync(join(r.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: ME }));
+  const projects = join(r.root, 'projects');
+  mkdirSync(projects, { recursive: true });
+  const folder = addFolder(r.store, ME, ORG);
+  r.ctx.platform = 'win32';
+  r.ctx.rcLog = null;
+  r.ctx.setNow(NOW);
+  mkdirSync(r.acc, { recursive: true });
+  writeFileSync(switchHistoryFile(r.ctx), JSON.stringify([{ at: iso(SWITCH - 30 * DAY), acct: OLD }, { at: iso(SWITCH), acct: ME }]));
+  writeFileSync(join(r.userData, 'lockfile'), '');
+  return { ...r, projects, folder, now: NOW };
+}
+
+const keyOf = (n) => `C:\\synthetic\\project-${n}`.replace(/[^a-zA-Z0-9]/g, '-');
+const cli = (n) => uuid('d', n);
+const sid = (n) => `local_${uuid('c', n)}`;
+
+/**
+ * A session. `shape`: 'first' (the nhb link is the first link), 'afterClear' (a link, our clear line, then the nhb link: the real case),
+ * 'bounce' (a different non-empty link, then the nhb link: a gone-bounce), 'suppressionLine' (as afterClear plus a history-suppression line),
+ * 'plain' (a titled link, no nhb). `at` dates the lines.
+ */
+function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse_nhb${n}`, later = true } = {}) {
+  putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - 3600_000), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
+  mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
+  const b = (l, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: l, lastSequenceNum: 7, ownerAccountUuid: OLD, ownerOrganizationUuid: ORG, ...extra });
+  const lines = [JSON.stringify({ type: 'user', timestamp: at, message: 'hello' }), JSON.stringify({ type: 'assistant', timestamp: at, message: 'hi' })];
+  if (shape === 'afterClear' || shape === 'suppressionLine') lines.push(b('cse_old'), CLEAR(cli(n)));
+  if (shape === 'bounce') lines.push(b('cse_prev'));
+  if (shape === 'suppressionLine') lines.push(JSON.stringify({ type: 'history-suppression', sessionId: cli(n) }));
+  lines.push(shape === 'plain' ? b(link) : b(link, { noHistoryBackfill: true }));
+  if (later) lines.push(JSON.stringify({ type: 'assistant', timestamp: iso(Date.parse(at) + 60_000), message: 'later' }));
+  const tp = join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
+  writeFileSync(tp, lines.join('\n') + '\n');
+  setMtime(tp, NOW - 3600_000);
+  return tp;
+}
+
+const opts = (w, extra = {}) => ({ projects: w.projects, rcLog: null, now: NOW, ...extra });
+const liveAll = (...ns) => () => new Set(ns.map(cli));
+
+function shapes() {
+  const w = world();
+  session(w, 1, { shape: 'afterClear' });                        // suppressed
+  session(w, 2, { shape: 'first' });                             // suppressed
+  session(w, 3, { shape: 'bounce' });                            // a gone-bounce: the old rule
+  session(w, 4, { shape: 'suppressionLine' });                   // the CLI says it suppressed history on purpose
+  session(w, 5, { shape: 'afterClear', at: BEFORE });            // minted before the sign-in
+  session(w, 6, { shape: 'plain', link: 'cse_titled6' });        // an ordinary titled link
+  return w;
+}
+
+test('U1 liveRelinkCandidates: a link minted after the sign-in with noHistoryBackfill and no different link before it is reported as suppressed, never a candidate', () => {
+  const w = shapes();
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.deepEqual(c.suppressed.map((x) => x.id).sort(), [sid(1), sid(2)].sort());
+  assert.ok(c.suppressed.every((x) => x.owner === OLD && Number.isFinite(x.at) && x.at >= SWITCH));
+  assert.equal(c.candidates.some((x) => [sid(1), sid(2)].includes(x.id)), false, 'no automatic repair is queued for them');
+  assert.ok(c.guarded >= 2);
+});
+
+test('U2 the old gone-bounce, the history-suppression line, a pre-switch link and a titled link stay as they were (not suppressed)', async () => {
+  const w = shapes();
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  for (const n of [3, 4, 6]) assert.equal(c.suppressed.some((x) => x.id === sid(n)), false, `session ${n}`);
+  assert.equal(c.suppressed.some((x) => x.id === sid(5)), false, 'minted before the sign-in');
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: liveAll(1, 2, 3, 4, 5, 6) });
+  assert.deepEqual(r.bounced.map((b) => b.cliSessionId), [cli(3)], 'the gone-bounce is still a bounce');
+  assert.deepEqual(r.suppressed.map((b) => b.cliSessionId).sort(), [cli(1), cli(2)].sort());
+});
+
+test('U3 liveRelinkPass: only idle sessions with a live CLI count; a mid-turn one, one with no CLI, and the session the hook runs in do not; nothing is written', async () => {
+  const w = world();
+  session(w, 1); session(w, 2, { rec: { isRunning: true } }); session(w, 3); session(w, 4);
+  const before = treeHashes(w.root);
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, hookCliSessionId: cli(4), liveCliIds: liveAll(1, 2, 4) });
+  assert.deepEqual(r.suppressed.map((b) => b.cliSessionId), [cli(1)]);
+  assert.equal(r.candidates, 0);
+  assert.deepEqual(treeHashes(w.root), before);
+  const real = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll(1) });
+  assert.equal(real.cleared.length, 0, 'a suppressed mint is never cleared');
+  const only = (h) => Object.fromEntries(Object.entries(h).filter(([k]) => k.startsWith('projects/')));
+  assert.deepEqual(only(treeHashes(w.root)), only(before), 'no transcript was written (no clear line appended); only the link ledger cache may be');
+  const none = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: () => null });
+  assert.deepEqual(none.suppressed, [], 'an unknown process list reports nothing');
+});
+
+test('U4 no switch known: nothing is called suppressed', () => {
+  const w = world();
+  rmSync(switchHistoryFile(w.ctx));
+  session(w, 1);
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.deepEqual(c.suppressed, []);
+  const fc = makeForeign(w.ctx, ME, { projects: w.projects, rcLog: null });
+  assert.equal(suppressedMint(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), { bridgeSessionId: 'cse_nhb1', noHistoryBackfill: true }, undefined, fc), null);
+});
+
+function cliDir(w, names = ['2.1.339', '2.1.341', '2.1.40', 'junk'], sub = 'claude-code') {
+  const d = join(w.root, sub);
+  for (const n of names) mkdirSync(join(d, n), { recursive: true });
+  return d;
+}
+const status = (w, extra = {}) => rcNameStatus(w.ctx, { ...opts(w), liveCliIds: liveAll(1, 2, 3, 4, 5, 6), now: NOW, cliDir: cliDir(w), host: 'DESK', sweepExpected: false, ...extra });
+
+test('U5 rcNameStatus and formatRcNames: the suppressed count, the owner (8 chars), the newest CLI folder and the host in one line; attention is set; read only', async () => {
+  const w = shapes();
+  const before = treeHashes(w.root);
+  const rc = await status(w);
+  assert.equal(rc.suppressedCount, 2);
+  assert.equal(rc.suppressedOwner, OLD.slice(0, 8));
+  assert.equal(rc.cliVersion, '2.1.341');
+  assert.equal(rc.host, 'DESK');
+  assert.equal(rc.attention, true);
+  assert.equal(rc.sweepAttention, false, 'a suppressed mint is not a missing sweep');
+  assert.match(rc.attentionWhy, /Chat on DESK/);
+  const text = formatRcNames(rc).join('\n');
+  assert.match(text, /2 session\(s\) connected as "Chat on DESK" with history hidden; link owner f237a702, loaded account 9697bf57; app CLI 2.1.341\./);
+  assert.equal(/needs attention/.test(text), false, 'no rc-sweep advice for it');
+  assert.ok(noDashes(text));
+  assert.deepEqual(treeHashes(w.root), before);
+});
+
+test('U6 no suppressed session: no extra line, no attention from it; a missing CLI folder reads as unknown', async () => {
+  const w = world();
+  session(w, 1, { shape: 'plain', link: 'cse_t1' });
+  const rc = await status(w);
+  assert.equal(rc.suppressedCount, 0);
+  assert.equal(rc.cliVersion, null);
+  assert.equal(formatRcNames(rc).some((l) => /Chat on/.test(l)), false);
+  assert.equal(appCliVersion({ userData: join(w.root, 'nowhere') }), null);
+  assert.equal(appCliVersion({}, {}), null);
+  assert.equal(appCliVersion({ userData: w.root }, { dir: cliDir(w, ['2.1.9', '2.1.10'], 'cc2') }), '2.1.10', 'numeric, not text, order');
+  const same = suppressedText({ suppressedCount: 1, suppressedOwner: ME.slice(0, 8), acct: ME.slice(0, 8), host: 'H', cliVersion: null });
+  assert.match(same, /link owner 9697bf57; app CLI unknown/);
+});
+
+test('U7 accounts ready: the suppressed sessions are a warning (rc-names-suppressed), never a NO-GO reason; a missing sweep still is', async () => {
+  const w = shapes();
+  const other = addFolder(w.store, OLD, uuid('f', 2));
+  putRecord(other.path, 90, { title: 'other account' });
+  const home = join(w.root, 'home');
+  mkdirSync(home, { recursive: true });
+  const deps = { app: () => ({ running: true, signedIn: ME, startedAtMs: 0 }), sleep: async () => {}, waitMs: 0 };
+  const rcOpts = { projects: w.projects, rcLog: null, liveCliIds: liveAll(1, 2), cliDir: cliDir(w), host: 'DESK', sweepExpected: false };
+  w.ctx.setNow(NOW);
+  const r = await runReady(w.ctx, { to: OLD, home, self: { path: join(w.root, 'self'), version: '0.9.3' }, rc: rcOpts, deps });
+  assert.equal(r.rc.suppressedCount, 2);
+  assert.equal(r.reasons.some((x) => x.code === 'rc-names-suppressed'), false, 'not a blocking reason');
+  assert.ok((r.warnings ?? []).some((x) => x.code === 'rc-names-suppressed' && /Chat on DESK/.test(x.text ?? x.message ?? '')), 'a warning');
+  const stub = { ...deps, rcNames: async () => ({ checked: true, attention: true, sweepAttention: true, sweepWhy: 'no switch sweep has run for the current sign-in', attentionWhy: 'x', suppressedCount: 0, sweep: {} }) };
+  const r2 = await runReady(w.ctx, { to: OLD, home, self: { path: join(w.root, 'self'), version: '0.9.3' }, deps: stub });
+  assert.ok(r2.reasons.some((x) => x.code === 'rc-sweep-missing'));
+});
+
+/* ------------------------------------------------------------------ the wake notice */
+
+const put = (w, n, over = {}) => putRecord(w.folder.path, n, { lastActivityAt: iso(w.now - 60_000), ...over });
+const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(n), now: w.now, projects: w.projects, ...extra });
+const tpOf = (w, n) => join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
+
+test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed: the tray line, with the Windows wording', () => {
+  const w = world();
+  put(w, 1, { cliSessionId: cli(1) });
+  session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
+  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  assert.equal(d.relinkOwed, 1);
+  assert.ok(d.text.includes(RELINK_OWED_TEXT));
+  assert.match(d.text, /not a Windows restart/);
+});
+
+test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', () => {
+  const w = world();
+  put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
+  session(w, 1, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(1) } });
+  session(w, 2, { shape: 'afterClear', at: BEFORE, rec: { cliSessionId: cli(2) } });   // dated before the sign-in: foreign/stale by the dating, same shape
+  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  assert.equal(d.act, true);
+  assert.equal(d.relinkOwed, undefined);
+  assert.equal(d.text.includes(RELINK_OWED_TEXT), false);
+  assert.equal(/tray icon/.test(d.text), false);
+  assert.equal(existsSync(relinkOwedFile(w.ctx)), false);
+  assert.equal(checkRelinkOwed(w.ctx, { startedAt: lockStartedAtMs(w.ctx), acct: ME, now: w.now, projects: w.projects }), null);
+});
+
+test('W3 a mix: only the quit-fixable relinks are counted (a gone-bounce minted after the sign-in is one)', () => {
+  const w = world();
+  put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
+  session(w, 1, { shape: 'bounce', at: AFTER, rec: { cliSessionId: cli(1) } });
+  session(w, 2, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(2) } });
+  const o = checkRelinkOwed(w.ctx, { startedAt: lockStartedAtMs(w.ctx), acct: ME, now: w.now, projects: w.projects });
+  assert.equal(o?.count, 1);
+});
+
+function localTs(ms) {
+  const d = new Date(ms); const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+test('W4 after the app\'s own update relaunch the notice drops the Windows wording; an unrelated or distant log line does not', () => {
+  const w = world();
+  put(w, 1, { cliSessionId: cli(1) });
+  session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
+  const run = lockStartedAtMs(w.ctx);
+  const log = join(w.root, 'main.log');
+  writeFileSync(log, `${localTs(run - 60_000)} [info] stealth-relaunch: Version changed since the last launch (2.1.339 -> 2.1.341)\n`);
+  assert.equal(stopWasUpdateRelaunch(log, run), true);
+  const d = decide(w, 1, { appLog: log });
+  assert.equal(d.relinkOwed, 1);
+  assert.ok(d.text.includes(RELINK_OWED_TEXT_UPDATE));
+  assert.match(d.text, /after the app update/);
+  assert.equal(/Windows restart/.test(d.text), false);
+  assert.match(d.text, /tray icon/);
+  assert.ok(noDashes(RELINK_OWED_TEXT_UPDATE));
+  assert.equal(RELINK_OWED_TEXT_UPDATE.split(/[.!?]\s/).length, 1);
+  writeFileSync(log, `${localTs(run - 3 * 3600_000)} [info] stealth-relaunch: Version changed since the last launch\n${localTs(run)} [info] something else\n`);
+  assert.equal(stopWasUpdateRelaunch(log, run), false, 'a relaunch hours earlier is another stop');
+  assert.equal(stopWasUpdateRelaunch(join(w.root, 'missing.log'), run), false);
+  assert.match(wakeInstruction({ relinkOwed: true, updateRelaunch: true }), /after the app update/);
+  assert.match(wakeInstruction({ relinkOwed: true }), /not a Windows restart/);
+  assert.equal(/tray icon/.test(wakeInstruction({ updateRelaunch: true })), false, 'no line when nothing is owed');
+});
+
+test('U8 the idle real shape: messages before the sign-in, old link, clear line, nhb link, nothing after it; only the file time is after the sign-in', () => {
+  const w = world();
+  session(w, 1, { shape: 'afterClear', at: BEFORE, later: false });   // mtime NOW - 1h, after the sign-in
+  session(w, 2, { shape: 'afterClear', at: BEFORE, later: true });    // a pre-sign-in line follows the link: judged as before
+  setMtime(join(w.projects, keyOf(2), `${cli(2)}.jsonl`), SWITCH - DAY);
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.deepEqual(c.suppressed.map((x) => x.id), [sid(1)]);
+  assert.ok(c.suppressed[0].at >= SWITCH);
+});
+
+test('U9 an untouched-since-before-the-sign-in link is not suppressed; a post-sign-in idle one is reported by the live pass', async () => {
+  const w = world();
+  session(w, 1, { shape: 'afterClear', at: BEFORE, later: false });
+  setMtime(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), SWITCH - DAY);
+  assert.equal(liveRelinkCandidates(w.ctx, opts(w)).suppressed.length, 0);
+  session(w, 2, { shape: 'afterClear', at: AFTER, later: false });
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: liveAll(1, 2) });
+  assert.deepEqual(r.suppressed.map((b) => b.cliSessionId), [cli(2)]);
+});

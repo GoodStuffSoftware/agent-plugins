@@ -224,6 +224,8 @@ A session whose Claude process runs can show a random Remote Control name on cla
 6. Verify: `node "<plugin>/lib/cli.mjs" accounts rc-repair <id> --verify` prints the last link id, whether it has `noHistoryBackfill`, and PASS or FAIL. PASS means a new `cse_` id without `noHistoryBackfill`.
 7. Tell the user to archive the old random-name entry on claude.ai, signed in as the account that shows it. Archiving before step 6 passes makes the next connect mint another random name.
 
+**A "Chat on <host>" session is a different case (0.9.3).** The `Remote Control names:` line can add `N session(s) connected as "Chat on <host>" with history hidden; link owner <id>[, loaded account <id>]; app CLI <version>`. Those sessions hold a link minted with `noHistoryBackfill` after the sign-in, right after a clear line. The steps above do not fix them: the next resume mints the same flag, and `accounts rc-sweep` leaves them alone. Do not stop their CLIs and do not promise that quitting Claude restores them. Report the line and the CLI version as a finding, and `accounts ready` shows it as the warning `rc-names-suppressed` (not a NO-GO). The owner is only echoed for the finding: on a switched machine healthy links carry the previous account's id too, so a differing owner is not evidence by itself.
+
 ## Don't overstate
 
 Report what `accounts status` actually shows. "Linked" is true only when it says `Linked: yes` and the last pass is ok; a waiter armed for a quit that has not happened is not a link. If a pass says it is owed, say it will finish when the app next stops, not that it is done.

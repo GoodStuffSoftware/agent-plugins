@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.3 - 2026-12-10
+
+### Fixed
+
+* **session-sync:** sessions that claude.ai shows as "Chat on <host>" are now reported. After the 2026-12-10 switch the app's CLI (2.1.341) minted every resumed session's link with history hidden, right after the sweep's clear line, and the report still said 0 random names because it counted only gone-bounces. `accounts status`, `accounts ready` and the after-switch report now print the count, the link owner, the loaded account and the CLI version. `accounts ready` shows it as a warning (`rc-names-suppressed`), not a NO-GO. These sessions are reported only: clearing the link does not help, so no repair is queued.
+* **session-sync:** the wake notice no longer says "quit Claude once from the tray icon" for links minted after the sign-in, which a quit never clears. After the app's own update relaunch it also drops "not a Windows restart".
+
+### Tests
+
+* **session-sync:** `accounts-rcsuppressed` (detection, the status line and attention, the ready warning, the wake notice).
+
 ## 0.9.2 - 2026-12-10
 
 ### Fixed
