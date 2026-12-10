@@ -22,7 +22,7 @@
  * restart gap or a flapping lockfile never triggers it.
  */
 
-import { openSync, writeSync, closeSync, unlinkSync, mkdirSync, watch } from 'node:fs';
+import { openSync, writeSync, closeSync, unlinkSync, mkdirSync, existsSync, watch } from 'node:fs';
 import { dirname } from 'node:path';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, writeJsonAtomic, loadState, saveState, withAccountsLock } from './state.mjs';
@@ -41,7 +41,8 @@ import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
 import { createMirrorWatch } from './pluginmirror.mjs';
-import { identityPass, MAX_ID_TRIES, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { identityPass, servePending, PENDING_EVERY_MS, MAX_ID_TRIES, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { pendingFile } from './identity-pending.mjs';
 import { liveCliProcs } from './proc.mjs';
 import { identityStep, ALIGN_RETRY_STATUSES } from './cliidentity-step.mjs';
 
@@ -590,6 +591,38 @@ export async function runWaiter(ctx, o = {}) {
       finally { w.idPassing = false; }
     })();
   };
+  /**
+   * 0.9.7: conversations the identity pass skipped because their CLI was running (accounts/rc-identity-pending.json) are fixed soon after that CLI exits. Runs
+   * on the loop's own poll, whether or not the app runs (an app quit closes its CLIs; this waiter outlives the app), throttled to `pendingEveryMs` (the process
+   * list is one PowerShell call); the first look after the waiter starts is immediate. Only listed files are looked at; a CLI is never stopped or signalled and
+   * a session is never woken. Same gates as the pass (live list, quiet window, recheck before rename, backup). Background, one at a time, `w.pend` is the promise.
+   * o.rcIdentity gates it like the switch-time pass; o.pendingOpts (else o.rcIdentityOpts) = servePending seams; o.pendingEveryMs. Never throws.
+   */
+  const pendingLook = () => {
+    if (!watching || w.pendBusy || w.idPassing) return;
+    let cfg = null;
+    try { const c = typeof o.rcIdentity === 'function' ? o.rcIdentity() : o.rcIdentity; cfg = c && c.enabled !== false ? c : null; } catch { cfg = null; }
+    if (!cfg || clock() - w.pendAt < (o.pendingEveryMs ?? PENDING_EVERY_MS)) return;
+    w.pendAt = clock();
+    let acct = null;
+    try { if (!existsSync(pendingFile(ctx))) return; acct = readSignedIn(ctx.userData); } catch { return; }
+    if (!acct) return;
+    w.pendBusy = true;
+    w.pend = (async () => {
+      try {
+        const po = { ...(o.rcIdentityOpts ?? {}), ...(o.pendingOpts ?? {}) };
+        const lk = await withAccountsLock(ctx, () => servePending(ctx, { acct, log: (l) => o.log?.(`waiter: ${l}`), listProcs: po.listProcs ?? (() => liveCliProcs({ platform: ctx.platform })), quietMs: po.quietMs, writeSeams: po.writeSeams }));
+        if (!lk.ok) return;   // the accounts lock is busy: the next look tries again
+        const r = lk.value;
+        const key = `${r.reason ?? ''}|${r.unknown}|${r.entries}|${r.fixed}|${r.still}|${r.failed}`;
+        if ((r.fixed || r.dropped || r.expired || r.failed || r.unknown || r.reason) && w.pendLoggedKey !== key) {
+          w.pendLoggedKey = key;
+          o.log?.(`waiter: identity pending: ${r.fixed} fixed, ${r.dropped + r.expired} dropped, ${r.still} still waiting${r.failed ? `, ${r.failed} failed` : ''}${r.unknown ? ' (process list unreadable, nothing written)' : ''}${r.reason ? ` (${r.reason})` : ''}`);
+        }
+      } catch (e) { o.log?.(`waiter: identity pending failed: ${e?.message ?? e}`); }
+      finally { w.pendBusy = false; }
+    })();
+  };
   const switchSweep = sweepLook;   // the switch seen by this watcher's own pass is a hint: the record on disk decides
   /**
    * Sessions started from claude.ai under another account (rcspawn.mjs). While the app runs: detect and report only ("pending, fixed at the
@@ -628,7 +661,7 @@ export async function runWaiter(ctx, o = {}) {
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
     rcDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
     idAligned: null, idAt: -Infinity, idFails: 0, idRetryAt: 0, idFailAcct: undefined,
-    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0, idPass: null, idPassing: false, idPassFailUntil: 0,
+    sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0, idPass: null, idPassing: false, idPassFailUntil: 0, pend: null, pendBusy: false, pendAt: -Infinity, pendLoggedKey: '',
     turnEnd: null, turnEnding: false, turnEndNext: new Map() };
   const rcRefreshMs = o.rcRefreshMs ?? MARKER_REFRESH_MS;
   const uiGapMs = o.uiGapMs ?? (testPoll ? 0 : 1500);
@@ -702,6 +735,7 @@ export async function runWaiter(ctx, o = {}) {
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
       if (app.running) { identityLook(false); rcIdentityLook(); sweepLook(); turnEndLook(); afterSwitchLook(); }   // 0.5.20: every loop, not only the first of a new watcher or the edge of the own pass
+      pendingLook();   // 0.9.7: the app may be down (its CLIs closed with it): the listed conversations are still fixed
       if (!app.running) w.liveAt = clock();
       else if ((rcCfg() || spawnCfg()) && clock() - w.liveAt >= (o.liveEveryMs ?? rcCfg()?.liveEveryMs ?? RC_DEFAULTS.liveEveryMs)) { w.liveAt = clock(); if (rcCfg()) await liveStep(false); spawnLook(); }
 
@@ -797,6 +831,7 @@ export async function runWaiter(ctx, o = {}) {
     return { exit: 'expired' };
   } finally {
     try { await w.idPass; } catch { /* logged inside */ }   // a pass in flight (it yields between files) finishes before the waiter returns
+    try { await w.pend; } catch { /* logged inside */ }
     for (const wt of watchers.values()) { try { wt?.close?.(); } catch { /* ignore */ } }
     releaseWaiter(ctx);
   }

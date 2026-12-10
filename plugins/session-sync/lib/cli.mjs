@@ -1110,8 +1110,9 @@ async function rcIdentityCommand(ctx, args) {
   if (r.unknown) lines.push('The process list could not be read, so nothing was rewritten (a running CLI cannot be ruled out). Run it again.');
   if (r.gaveUp) lines.push(`${r.gaveUp} file(s) failed to rewrite on earlier tries and were skipped.`);
   if (r.running.length) lines.push(`${r.running.length} conversation(s) have a running CLI (or were written to in the last seconds) and were left alone: fix each with accounts rc-repair <id> --stop-cli.`);
+  if (apply && r.pending) lines.push(`${r.pendingAdded} added to the pending list (${r.pending} waiting in all): the waiter fixes each soon after its CLI closes.`);
   if (!apply && files.length) lines.push('Add --apply to write the changes (a backup goes to accounts/rc-restore/backup first).');
-  emit({ ok: r.failed + r.deferred === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, historySuppression: r.hsRows ?? 0, running: r.running.length, failed: r.failed + r.deferred, unknown: r.unknown, files }, lines);
+  emit({ ok: r.failed + r.deferred === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, historySuppression: r.hsRows ?? 0, running: r.running.length, pendingAdded: r.pendingAdded ?? 0, pending: r.pending ?? 0, failed: r.failed + r.deferred, unknown: r.unknown, files }, lines);
   return r.failed + r.deferred === 0 && !r.unknown ? 0 : 1;
 }
 

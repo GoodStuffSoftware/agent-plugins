@@ -14,6 +14,7 @@ import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
+import { readPending, writePending, applyPassToPending, pendingExpired } from './identity-pending.mjs';
 
 const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
 const lc = (s) => String(s ?? '').toLowerCase();
@@ -223,7 +224,7 @@ export const ID_RETRY_GAPS_MS = [60000, 300000, 1200000];
 
 export async function identityPass(ctx, o = {}) {
   const t = identityTarget(ctx, o.acct);
-  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, hsRows: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false };
+  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, hsRows: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false, pendingAdded: 0, pending: 0 };
   if (!t) return { ...out, reason: 'no-target' };
   const now = o.now ?? ctx.now();
   const procs = o.listProcs ? await o.listProcs() : null;
@@ -231,16 +232,18 @@ export async function identityPass(ctx, o = {}) {
   out.unknown = live === null;
   const dir = o.apply ? accPath(ctx, 'rc-restore', 'backup', stamp(now)) : null;
   const fails = o.failures instanceof Map ? o.failures : new Map();   // file -> {n, until}: a file that keeps failing is tried a few times with growing gaps, then left
+  const days = o.days ?? 30;
+  const skipped = []; const settled = [];   // 0.9.7: files a CLI held (recorded as pending) and files fixed or already right (dropped from the pending list)
   for (const f of recentTranscripts(o.projects ?? defaultProjects(), o.days ?? 30, now)) {
     await new Promise((res) => setImmediate(res));
     const fl = o.apply ? fails.get(f) : null;
     if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
     if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
     const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
-    if (r.status === 'unchanged') { fails.delete(f); continue; }
+    if (r.status === 'unchanged') { fails.delete(f); settled.push(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, writePath: r.writePath ?? null, file: f });
-    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; }
-    else if (r.status === 'refused-live' || r.status === 'refused-recent') out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
+    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; settled.push(f); }
+    else if (r.status === 'refused-live' || r.status === 'refused-recent') { out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) }); if (o.apply) skipped.push({ file: f, cli: r.cliFull, acct: t.acct, org: t.org }); }
     else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
     else if (r.status !== 'would-change') {
       if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
@@ -252,6 +255,78 @@ export async function identityPass(ctx, o = {}) {
       } else out.failed++;
     }
   }
+  out.ok = true;
+  if (o.apply && o.pending !== false) {
+    try {
+      const cur = readPending(ctx);
+      const upd = applyPassToPending(cur, { skipped, settled, now, days });
+      if (skipped.length || upd.dropped || upd.expired) writePending(ctx, upd.entries);
+      out.pendingAdded = upd.added; out.pending = upd.entries.length;
+    } catch { /* the pending list is best effort: the pass itself is done */ }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ 0.9.7: serve the pending list */
+
+/** The waiter looks at the pending list at most this often (the process list is one PowerShell call). */
+export const PENDING_EVERY_MS = 60 * 1000;
+
+/**
+ * Fix the pending conversations whose CLI has closed. Called by the waiter under the accounts lock; never stops or signals a CLI, never wakes a session.
+ * The loaded account is the target (an entry recorded for another account is re-evaluated against it; nothing to change: dropped). Per entry, cheap
+ * checks first (expired, file gone, written inside the quiet window), then ONE process list for the rest (unreadable: nothing is written), then the
+ * same rewriteTranscript as the pass: same live check, quiet window, recheck-before-rename and backup. A file whose CLI is still live is left listed.
+ * o: {acct (loaded account), now, listProcs (async () => [{pid, ids}] | null), quietMs, writeSeams, log}
+ * @returns {{ok:boolean, reason?:string, entries:number, fixed:number, dropped:number, expired:number, still:number, failed:number, retargeted:number, unknown:boolean}}
+ */
+export async function servePending(ctx, o = {}) {
+  const out = { ok: false, entries: 0, fixed: 0, dropped: 0, expired: 0, still: 0, failed: 0, retargeted: 0, unknown: false };
+  const now = o.now ?? ctx.now();
+  const log = o.log;
+  let list = readPending(ctx);
+  out.entries = list.length;
+  if (!list.length) return { ...out, ok: true };
+  const keep = []; const changedList = { v: false };
+  const drop = (e, why) => { changedList.v = true; log?.(`rc-identity pending: ${p8(e.cli)}: ${why}`); };
+  const t = identityTarget(ctx, o.acct);
+  const quiet = o.quietMs ?? QUIET_MS;
+  const cand = [];
+  for (const e of list) {
+    if (pendingExpired(e, now)) { out.expired++; drop(e, `expired after ${e.days} day(s), dropped`); continue; }
+    if (!t) { keep.push(e); continue; }   // the loaded account is unknown here: nothing can be judged, nothing is dropped
+    if (e.acct !== t.acct || e.org !== t.org) { out.retargeted++; changedList.v = true; log?.(`rc-identity pending: ${p8(e.cli)}: target changed to ${p8(t.acct)}/${p8(t.org)}`); e.acct = t.acct; e.org = t.org; }
+    let st;
+    try { st = statSync(e.file); } catch (err) {
+      if (err?.code === 'ENOENT') { out.dropped++; drop(e, 'transcript is gone, dropped'); continue; }
+      keep.push(e); continue;
+    }
+    if (now < e.retryAt || (quiet > 0 && now - st.mtimeMs < quiet)) { out.still++; keep.push(e); continue; }   // recent writes or a retry gap: the CLI may be mid-turn
+    cand.push(e);
+  }
+  if (!t) { out.reason = 'no-target'; if (changedList.v) writePending(ctx, [...keep, ...cand]); return out; }
+  if (cand.length) {
+    const procs = o.listProcs ? await o.listProcs() : null;
+    const live = procs ? new Set(procs.flatMap((p) => p.ids.map(lc))) : null;
+    if (live === null) { out.unknown = true; keep.push(...cand); cand.length = 0; }
+    const dir = cand.length ? accPath(ctx, 'rc-restore', 'backup', stamp(now)) : null;
+    for (const e of cand) {
+      await new Promise((res) => setImmediate(res));
+      if (live.has(e.cli)) { out.still++; keep.push(e); continue; }   // still running: left alone, stays listed
+      const r = rewriteTranscript(e.file, t, { apply: true, live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+      if (r.status === 'changed') { out.fixed++; drop(e, `fixed after its CLI closed (${r.rows} row(s)${r.hs ? `, ${r.hs} history-suppression row(s) removed` : ''}, ${r.writePath ?? 'rename'})`); continue; }
+      if (r.status === 'unchanged') { out.dropped++; drop(e, 'nothing to change, dropped'); continue; }
+      if (r.status === 'refused-live' || r.status === 'refused-recent' || r.status === 'aborted') { out.still++; keep.push(e); continue; }   // a CLI or a writer came back: try later
+      if (r.status === 'unreadable' && r.reason === 'ENOENT') { out.dropped++; drop(e, 'transcript is gone, dropped'); continue; }
+      // error, unreadable, refused-unknown: counted, tried again after a growing gap, then left
+      out.failed++;
+      const n = r.damaged ? MAX_ID_TRIES : e.tries + 1;
+      if (n >= MAX_ID_TRIES) { drop(e, `gave up after ${n} tries (${r.reason ?? r.status}); accounts rc-identity --apply or rc-repair <id> --stop-cli fixes it`); continue; }
+      changedList.v = true; e.tries = n; e.retryAt = now + ID_RETRY_GAPS_MS[Math.min(n, ID_RETRY_GAPS_MS.length) - 1]; keep.push(e);
+      log?.(`rc-identity pending: ${p8(e.cli)}: not rewritten (${r.reason ?? r.status}); tried again later`);
+    }
+  }
+  if (changedList.v) writePending(ctx, keep);
   out.ok = true;
   return out;
 }
