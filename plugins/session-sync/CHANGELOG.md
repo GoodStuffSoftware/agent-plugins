@@ -4,11 +4,11 @@
 
 ### Fixed
 
-* **session-sync:** `accounts ready` no longer reports `mid-turn` for a held conversation whose Claude CLI stopped. On 2026-12-09 and 10 a parked session with no live process and no activity for hours kept the NO-GO until the desktop app quit, because the hold check never looked at the process list. Now `ready` reads it (the helper rc-sweep and rc-repair use, which matches `--resume` and `--session-id`). With no CLI for the session and a clean read, the hold is a stale hold: a `held-stale` warning ("held copy of <title> has no running CLI: stale hold, safe to switch"), `staleHolds` in `--json`, no NO-GO. A running CLI, an unreadable process list or a record without a CLI session id keeps the `mid-turn` NO-GO. Holds are not released or rewritten, and `state.json` is unchanged.
+* **session-sync:** `accounts ready` no longer reports `mid-turn` for a held conversation whose Claude CLI stopped. On 2026-12-09 and 10 a parked session with no live process and no activity for hours kept the NO-GO until the desktop app quit, because the hold check never looked at the process list. Now `ready` reads it (the process helper rc-repair uses, which matches `--resume` and `--session-id`). With no CLI for the session and a clean read, the hold is a stale hold: a `held-stale` warning ("held copy of <title> has no running CLI: stale hold, safe to switch"), `staleHolds` in `--json`, no NO-GO. A running CLI, an unreadable process list or a record without a CLI session id keeps the `mid-turn` NO-GO. Holds are not released or rewritten, and `state.json` is unchanged. A stale hold no longer excludes the session from the checkpoint plan. `accounts status` still lists the held name.
 
 ### Tests
 
-* **session-sync:** `accounts-ready` covers held with no CLI (GO plus the warning), held with a live CLI (NO-GO) and held with an unreadable process list (NO-GO).
+* **session-sync:** `accounts-ready` covers held with no CLI (GO plus the warning), held with a live CLI (NO-GO) and held with an unreadable process list, a record without a CLI session id and a clean empty list.
 
 ## 0.9.1 - 2026-12-09
 

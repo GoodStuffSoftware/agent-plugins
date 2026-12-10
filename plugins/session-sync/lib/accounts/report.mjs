@@ -161,8 +161,11 @@ export function heldConversations(group, state, app, own = null) {
       if (!nameIsHeld(state, { id, folder: f.key, inoKey: `${st.dev}:${st.ino}`, nlink: Number(st.nlink), mtimeMs: Number(st.mtimeNs / 1000000n), mtimeNs: st.mtimeNs, size: Number(st.size) }, app.startedAtMs ?? 0, ownLinks(own, id, f.key))) continue;
       // 0.9.2: the CLI session id and title, so `ready` can ask whether that session's CLI still runs (null when the record is unreadable)
       let rec = null; try { rec = JSON.parse(readFileSync(join(f.path, n), 'utf8').replace(/^\uFEFF/, '')); } catch { /* unreadable: liveness stays unknown */ }
-      const cli = typeof rec?.cliSessionId === 'string' && rec.cliSessionId ? rec.cliSessionId.toLowerCase() : null;
-      out.push({ id: id8(id.slice(6)), runningIn: id8(f.acct), idleCopyIn: inLoaded.has(id) ? id8(app.signedIn) : null, localId: id, cliSessionId: cli, title: typeof rec?.title === 'string' ? rec.title : '' });
+      const cli = typeof rec?.cliSessionId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rec.cliSessionId) ? rec.cliSessionId.toLowerCase() : null;
+      const held = { id: id8(id.slice(6)), runningIn: id8(f.acct), idleCopyIn: inLoaded.has(id) ? id8(app.signedIn) : null };
+      // non-enumerable: `accounts status --json` shows no full id and no record content
+      Object.defineProperties(held, { localId: { value: id }, cliSessionId: { value: cli }, title: { value: typeof rec?.title === 'string' ? rec.title : '' } });
+      out.push(held);
     }
   }
   return out;

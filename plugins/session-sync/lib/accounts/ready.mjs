@@ -292,9 +292,12 @@ export async function runReady(ctx, o = {}) {
     if (held.length) { try { procs = await deps.listProcs(); } catch { procs = null; } }
     for (const h of held) {
       const names = [h.cliSessionId, h.localId?.replace(/^local_/, '')].filter(Boolean).map((x) => String(x).toLowerCase());
-      const known = Array.isArray(procs) && !!h.cliSessionId;
-      const live = known && procs.some((p) => (p.ids ?? []).some((i) => names.includes(String(i).toLowerCase())));
-      if (known && !live) staleHolds.push({ id: h.id, title: h.title || null, runningIn: h.runningIn });
+      let stale = false;
+      try {
+        // fail safe: any odd shape of the list or a record without a CLI id keeps the NO-GO
+        stale = Array.isArray(procs) && !!h.cliSessionId && !procs.some((p) => (p.ids ?? []).some((i) => names.includes(String(i).toLowerCase())));
+      } catch { stale = false; }
+      if (stale) staleHolds.push({ id: h.id, title: String(h.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || null, runningIn: h.runningIn });
       else midTurn.push({ id: h.id, runningIn: h.runningIn });
     }
     for (const s of staleHolds) warn('held-stale', `held copy of ${s.title || s.id} has no running CLI: stale hold, safe to switch`);

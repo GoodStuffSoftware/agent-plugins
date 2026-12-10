@@ -284,6 +284,27 @@ test('ready (0.9.2): an unreadable process list (null or a throw) keeps the mid-
   }
 });
 
+test('ready (0.9.2): a clean empty list is stale; a record with no CLI session id or bad JSON stays NO-GO; held entries add no printed fields', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  putRecord(w.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, w.clock.tick());
+  const empty = await w.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(empty.verdict, 'GO');
+  assert.equal(empty.staleHolds.length, 1);
+  const no = world({ waiterVersion: '0.5.17' });
+  putRecord(no.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z', cliSessionId: null }, no.clock.tick());
+  const r1 = await no.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(r1.verdict, 'NO-GO');
+  assert.equal(r1.midTurn.length, 1);
+  const bad = world({ waiterVersion: '0.5.17' });
+  const p = putRecord(bad.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, bad.clock.tick());
+  writeFileSync(p, '{not json');
+  setMtime(p, bad.clock.tick());
+  const r2 = await bad.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(r2.verdict, 'NO-GO');
+  assert.equal(r2.midTurn.length, 1);
+  assert.deepEqual(Object.keys(r2.midTurn[0]).sort(), ['id', 'runningIn']);
+});
+
 test('ready: an app copy of the target account that cannot be brought up to the cache is a NO-GO; an unlinked pair is a NO-GO', async () => {
   const w = world({ waiterVersion: '0.5.17' });
   const r = await w.run({ to: B, home: tmp('empty-home'), self: { path: w.cache, version: '0.5.11' } });   // no cache copy at all: nothing to mirror from
