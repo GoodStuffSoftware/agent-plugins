@@ -141,7 +141,7 @@ export async function rcRepair(ctx, o = {}) {
       // the backup above already holds the original, so the rewrite takes none (backupDir null); the CLI is stopped, so live is an empty set
       let identity = null;
       if (idTarget) {
-        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, ctx, now: nowMs(), log });
+        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log });
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. Nothing else was written; run it again.`, { ...base, stopped, backup }); return; }
       }
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;

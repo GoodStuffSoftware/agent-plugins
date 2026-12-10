@@ -64,7 +64,7 @@ async function watch(w, { rcIdentity, listProcs, steps = 12 } = {}) {
       clock: () => (t += 100),
       sleep: async () => { if (++sleeps >= steps) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } } },
       rcRestore: { enabled: false, days: 3, liveRelink: 'idle-only' }, rcOpts: { projects: w.projects, rcLog: null },
-      sweepRecentMs: 30 * DAY, rcIdentity, rcIdentityOpts: { listProcs, projects: w.projects }, log: (l) => logs.push(l),
+      sweepRecentMs: 30 * DAY, rcIdentity, rcIdentityOpts: { quietMs: 0, listProcs, projects: w.projects }, log: (l) => logs.push(l),
     });
   } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
   return logs;

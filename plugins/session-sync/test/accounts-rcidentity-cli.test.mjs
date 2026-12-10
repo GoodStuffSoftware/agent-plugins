@@ -21,7 +21,7 @@ function setup() {
     const dir = join(w.home, '.claude', 'projects', 'P1'); mkdirSync(dir, { recursive: true });
     const tp = join(dir, `${cli}.jsonl`);
     writeFileSync(tp, ['{"type":"user"}', cred(OB, B), '{"type":"assistant"}'].join('\n') + '\n');
-    const t = new Date(Date.now() - ageDays * 86400_000); utimesSync(tp, t, t);
+    const t = new Date(Date.now() - ageDays * 86400_000 - 60_000); utimesSync(tp, t, t);
     return tp;
   };
   return { w, recent: mk(CLI1, 1), old: mk(CLI2, 20) };

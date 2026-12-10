@@ -9,9 +9,9 @@
  * Buffer.indexOf on the key strings; only a row that changes is re-serialized (utf8 JSON, a trailing \r kept); every other byte is copied as is.
  * Writes: backup -> temp file -> recheck mtime and size -> rename. Refuses while a live CLI holds the conversation. Ids are printed as 8-char prefixes only.
  */
-import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync, utimesSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
 
@@ -19,17 +19,26 @@ const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrgani
 const lc = (s) => String(s ?? '').toLowerCase();
 export const p8 = (u) => (u ? String(u).slice(0, 8) : '(none)');
 
-/** The target identity of an account: its uuid and the org folder (the one with the most records) under the app's claude-code-sessions store. */
+/**
+ * The target identity of an account: its uuid and the org folder under the app's claude-code-sessions store. The app's CLI runs on the app's sign-in, and
+ * the credential_org row it writes itself names that org, so the store folder is authoritative (not the terminal CLI's ~/.claude.json identity). With more
+ * than one org folder for the account: the one session-sync records as loaded (state.loadedSnapshot), then the one with the newest record.
+ */
 export function identityTarget(ctx, acct) {
   const a = lc(acct);
   if (!a || !ctx.store) return null;
-  let best = null;
+  const cands = [];
   for (const f of listFolders(ctx.store)) {
     if (lc(f.acct) !== a) continue;
-    let n = 0; try { n = readdirSync(f.path).length; } catch { /* empty */ }
-    if (!best || n > best.n) best = { acct: lc(f.acct), org: lc(f.org), n };
+    let newest = 0; let n = 0;
+    try { for (const nm of readdirSync(f.path)) { n++; try { newest = Math.max(newest, statSync(join(f.path, nm)).mtimeMs); } catch { /* gone */ } } } catch { /* empty */ }
+    cands.push({ org: lc(f.org), key: lc(f.key), newest, n });
   }
-  return best ? { acct: best.acct, org: best.org } : null;
+  if (!cands.length) return null;
+  let loaded = new Set();
+  try { loaded = new Set(Object.keys(loadState(ctx).loadedSnapshot ?? {}).map(lc)); } catch { /* none */ }
+  cands.sort((x, y) => (loaded.has(y.key) - loaded.has(x.key)) || (y.newest - x.newest) || (y.n - x.n) || (x.org < y.org ? -1 : 1));
+  return { acct: a, org: cands[0].org };
 }
 
 /** Fix a parsed row in place. Returns the number of things changed (0 = already right). */
@@ -86,8 +95,12 @@ export function inspectBuffer(buf, t) {
  * @param {{acct:string, org:string}} t  full uuids
  * @param {{apply?:boolean, live?:Set<string>|null, backupDir?:string|null (null: the caller already backed up), ctx?:object, now?:number, log?:Function, beforeRename?:Function}} o
  *   live: ids of conversations with a running CLI (null = unknown). Apply refuses while the conversation is live or the list is unknown.
- * @returns {{status:'unchanged'|'would-change'|'changed'|'refused-live'|'refused-unknown'|'aborted'|'unreadable'|'error', rows:number, cli:string, backup?:string, reason?:string}}
+ * @returns {{status:'unchanged'|'would-change'|'changed'|'refused-live'|'refused-recent'|'refused-unknown'|'aborted'|'unreadable'|'error', rows:number, cli:string, backup?:string, reason?:string}}
  */
+let tmpSeq = 0;
+/** A file written this recently may have a CLI the process list cannot name (a plain terminal claude): left alone like a running one. */
+export const QUIET_MS = 15000;
+
 export function rewriteTranscript(file, t, o = {}) {
   const cli = basename(file).replace(/\.jsonl$/i, '').toLowerCase();
   const res = { status: 'unchanged', rows: 0, cli: p8(cli), cliFull: cli };
@@ -99,12 +112,14 @@ export function rewriteTranscript(file, t, o = {}) {
   if (!o.apply) return { ...res, status: 'would-change', running: o.live ? o.live.has(cli) : null };
   if (o.live == null) return { ...res, status: 'refused-unknown' };
   if (o.live.has(cli)) return { ...res, status: 'refused-live' };
-  const tmp = `${file}.rcident.tmp`;
+  const quiet = o.quietMs ?? QUIET_MS;
+  if (quiet > 0 && (o.now ?? Date.now()) - st0.mtimeMs < quiet) return { ...res, status: 'refused-recent' };
+  const tmp = `${file}.${process.pid}.${++tmpSeq}.rcident.tmp`;
   try {
     if (o.backupDir !== null) {
       const dir = o.backupDir ?? accPath(o.ctx, 'rc-restore', 'backup', stamp(o.now ?? o.ctx.now()));
       mkdirSync(dir, { recursive: true });
-      const b = join(dir, `${cli}.jsonl`);
+      const b = join(dir, `${cli}.identity.jsonl`);
       copyFileSync(file, b);
       if (statSync(b).size !== st0.size) return { ...res, status: 'error', reason: 'backup-size-mismatch' };
       res.backup = dir;
@@ -115,6 +130,9 @@ export function rewriteTranscript(file, t, o = {}) {
       for (const r of rows) { writeSync(fd, buf, pos, r.start - pos); writeSync(fd, r.bytes); pos = r.end; }
       writeSync(fd, buf, pos, buf.length - pos);
     } finally { closeSync(fd); }
+    let want = buf.length; for (const r of rows) want += r.bytes.length - (r.end - r.start);
+    if (statSync(tmp).size !== want) { unlinkSync(tmp); return { ...res, status: 'error', reason: 'short-write' }; }
+    try { utimesSync(tmp, st0.atime, st0.mtime); } catch { /* best effort */ }
     o.beforeRename?.();
     const st1 = statSync(file);
     if (st1.size !== st0.size || st1.mtimeMs !== st0.mtimeMs) { unlinkSync(tmp); return { ...res, status: 'aborted', reason: 'file-changed' }; }
@@ -147,23 +165,39 @@ export function recentTranscripts(projects, days, now) {
  * The pass over every recent transcript. o: {acct (target), days (30), apply, projects, now, listProcs (async () => [{pid, ids}] | null), log}
  * @returns {{ok, target:{acct,org}|null, files:[...], changed:number (rows), changedFiles, running:[{cli, rows}], failed, unknown}}
  */
+export const MAX_ID_TRIES = 3;
+export const ID_RETRY_GAPS_MS = [60000, 300000, 1200000];
+
 export async function identityPass(ctx, o = {}) {
   const t = identityTarget(ctx, o.acct);
-  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, changedFiles: 0, running: [], failed: 0, unknown: false };
+  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false };
   if (!t) return { ...out, reason: 'no-target' };
   const now = o.now ?? ctx.now();
   const procs = o.listProcs ? await o.listProcs() : null;
   const live = procs ? new Set(procs.flatMap((p) => p.ids.map(lc))) : null;
   out.unknown = live === null;
   const dir = o.apply ? accPath(ctx, 'rc-restore', 'backup', stamp(now)) : null;
+  const fails = o.failures instanceof Map ? o.failures : new Map();   // file -> {n, until}: a file that keeps failing is tried a few times with growing gaps, then left
   for (const f of recentTranscripts(o.projects ?? defaultProjects(), o.days ?? 30, now)) {
-    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log });
-    if (r.status === 'unchanged') continue;
+    await new Promise((res) => setImmediate(res));
+    const fl = o.apply ? fails.get(f) : null;
+    if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
+    if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
+    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs });
+    if (r.status === 'unchanged') { fails.delete(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, file: f });
     if (r.status === 'changed') { out.changed += r.rows; out.changedFiles++; }
-    else if (r.status === 'refused-live') out.running.push({ cli: r.cli, rows: r.rows });
+    else if (r.status === 'refused-live' || r.status === 'refused-recent') out.running.push({ cli: r.cli, rows: r.rows });
     else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows });
-    else if (r.status !== 'would-change') out.failed++;
+    else if (r.status !== 'would-change') {
+      if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
+        const n = (fails.get(f)?.n ?? 0) + 1;
+        const until = now + ID_RETRY_GAPS_MS[Math.min(n, ID_RETRY_GAPS_MS.length) - 1];
+        fails.set(f, { n, until });
+        if (n >= MAX_ID_TRIES) { out.gaveUp++; o.log?.(`rc-identity: ${r.cli}: gave up after ${n} tries (${r.reason ?? r.status}); left as is`); }
+        else { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? until : Math.min(out.nextRetryAt, until); }
+      } else out.failed++;
+    }
   }
   out.ok = true;
   return out;

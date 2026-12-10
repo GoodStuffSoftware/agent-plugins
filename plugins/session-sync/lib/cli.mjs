@@ -32,7 +32,7 @@ import { notify, registerWindowsSender } from './notify.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
-import { makeCtx, loadState, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
+import { makeCtx, loadState, withAccountsLock, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './accounts/folders.mjs';
 import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
 import { identityPass, identityTarget } from './accounts/transcript-identity.mjs';
@@ -1095,17 +1095,24 @@ async function rcIdentityCommand(ctx, args) {
   if (!acct || !identityTarget(ctx, acct)) { emit({ ok: false, command: 'rc-identity', reason: 'no-target' }, ['No target account: sign in, or pass --to <account>.']); return 3; }
   const known = new Map();   // cliSessionId -> {local, title}
   for (const a of all) for (const r of accountRecords(ctx, a)) { const c = String(r.rec.cliSessionId ?? '').toLowerCase(); if (c && !known.has(c)) known.set(c, { local: String(r.rec.sessionId ?? ''), title: String(r.rec.title ?? '') }); }
-  const r = await identityPass(ctx, { acct, days, apply, listProcs: () => liveCliProcs({ platform: platform() }), log });
+  const pass = () => identityPass(ctx, { acct, days, apply, listProcs: () => (process.env.SESSION_SYNC_TEST_CLI_PROCS ? Promise.resolve(JSON.parse(process.env.SESSION_SYNC_TEST_CLI_PROCS)) : liveCliProcs({ platform: platform() })), log });
+  let r;
+  if (apply) {
+    const lk = await withAccountsLock(ctx, pass);   // the same lock as the waiter pass and rc-repair
+    if (!lk.ok) { emit({ ok: false, command: 'rc-identity', reason: 'locked' }, ['Another accounts operation is running (the lock is held). Try again shortly.']); return 3; }
+    r = lk.value;
+  } else r = await pass();
   if (!r.ok) { emit({ ok: false, command: 'rc-identity', reason: r.reason }, [`Nothing done: ${r.reason}.`]); return 3; }
   const files = r.files.map((f) => { const k = known.get(f.cliFull); return { cli: f.cli, local: k?.local ? `local_${k.local.replace(/^local_/i, '').slice(0, 8)}` : null, title: k?.title || null, status: f.status, rows: f.rows }; });
   const lines = [`${apply ? 'Rewrote' : 'Dry run: would rewrite'} credential_org rows of conversations touched in the last ${days} day(s) to account ${r.target.acct} (org ${r.target.org}).`];
   for (const f of files) lines.push(`  ${f.cli}${f.local ? ` ${f.local}` : ''}${f.title ? ` "${f.title.slice(0, 50)}"` : ''}: ${f.rows} row(s), ${f.status}`);
   if (!files.length) lines.push('  Every recent conversation already names that account.');
   if (r.unknown) lines.push('The process list could not be read, so nothing was rewritten (a running CLI cannot be ruled out). Run it again.');
-  if (r.running.length) lines.push(`${r.running.length} conversation(s) have a running CLI and were left alone: fix each with accounts rc-repair <id> --stop-cli.`);
+  if (r.gaveUp) lines.push(`${r.gaveUp} file(s) failed to rewrite on earlier tries and were skipped.`);
+  if (r.running.length) lines.push(`${r.running.length} conversation(s) have a running CLI (or were written to in the last seconds) and were left alone: fix each with accounts rc-repair <id> --stop-cli.`);
   if (!apply && files.length) lines.push('Add --apply to write the changes (a backup goes to accounts/rc-restore/backup first).');
-  emit({ ok: r.failed === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, running: r.running.length, failed: r.failed, unknown: r.unknown, files }, lines);
-  return r.failed === 0 && !r.unknown ? 0 : 1;
+  emit({ ok: r.failed + r.deferred === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, running: r.running.length, failed: r.failed + r.deferred, unknown: r.unknown, files }, lines);
+  return r.failed + r.deferred === 0 && !r.unknown ? 0 : 1;
 }
 
 async function cliProfileCommand(ctx, args) {

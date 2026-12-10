@@ -41,7 +41,7 @@ import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
 import { createMirrorWatch } from './pluginmirror.mjs';
-import { identityPass, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { identityPass, MAX_ID_TRIES, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
 import { liveCliProcs } from './proc.mjs';
 import { identityStep, ALIGN_RETRY_STATUSES } from './cliidentity-step.mjs';
 
@@ -564,20 +564,26 @@ export async function runWaiter(ctx, o = {}) {
       at = acct ? recentSwitch(ctx, acct, ctx.now(), o.sweepRecentMs ?? SWEEP_RECENT_MS, { rcLog: o.rcOpts?.rcLog }) : null;
     } catch (e) { o.log?.(`waiter: identity look failed: ${e?.message ?? e}`); return; }
     if (at === null || identityRanFor(readIdentityDone(ctx), acct, at)) return;
+    if (w.idFailsAt !== `${acct}@${at}`) { w.idFails = new Map(); w.idFailsAt = `${acct}@${at}`; }   // the per-file retry record lives for one sign-in
     w.idPassing = true;
     w.idPass = (async () => {
       try {
-        const lk = await withAccountsLock(ctx, () => identityPass(ctx, { acct, days: cfg.days ?? 30, apply: true, projects: o.rcOpts?.projects, log: (l) => o.log?.(l),
+        const lk = await withAccountsLock(ctx, () => identityPass(ctx, { acct, days: cfg.days ?? 30, apply: true, projects: o.rcOpts?.projects, log: (l) => o.log?.(l), failures: w.idFails,
           listProcs: () => liveCliProcs({ platform: ctx.platform }), ...(o.rcIdentityOpts ?? {}) }));
         if (!lk.ok) { w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS; return; }
         const r = lk.value;
-        if (!r.ok || r.unknown || r.failed > 0) {
-          w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
-          o.log?.(`waiter: identity pass incomplete (${r.reason ?? (r.unknown ? 'process list unreadable' : `${r.failed} file(s) not rewritten`)}); ${r.changedFiles} conversation(s) rewritten so far, tried again later`);
-          if (!r.ok || r.unknown) return;
+        if (!r.ok || r.unknown || r.failed > 0 || r.deferred > 0) {
+          // a file that failed is tried again after a growing gap (identityPass), at most MAX_ID_TRIES times; the pass is not re-run before the earliest of them
+          const gap = r.nextRetryAt !== null && r.nextRetryAt !== undefined ? Math.max(SWEEP_FAIL_WAIT_MS, r.nextRetryAt - ctx.now()) : SWEEP_FAIL_WAIT_MS;
+          w.idPassFailUntil = clock() + gap;
+          if (w.idLoggedKey !== `${r.reason ?? ''}|${r.deferred}|${r.failed}|${r.changedFiles}`) {
+            w.idLoggedKey = `${r.reason ?? ''}|${r.deferred}|${r.failed}|${r.changedFiles}`;
+            o.log?.(`waiter: identity pass incomplete (${r.reason ?? (r.unknown ? 'process list unreadable' : `${r.deferred + r.failed} file(s) not rewritten`)}); ${r.changedFiles} conversation(s) rewritten so far, tried again later`);
+          }
+          return;
         }
-        const rec = { acct, at, doneAt: ctx.now(), changed: r.changed, changedFiles: r.changedFiles, failed: r.failed, running: r.running.map((x) => ({ cli: x.cli, rows: x.rows })) };
-        if (r.failed > 0) return;   // not recorded as done: the next look runs again (rows already right are skipped)
+        const rec = { acct, at, doneAt: ctx.now(), changed: r.changed, changedFiles: r.changedFiles, failed: r.failed + (r.gaveUp ?? 0), running: r.running.map((x) => ({ cli: x.cli, rows: x.rows })) };
+        if (r.gaveUp) o.log?.(`waiter: identity pass gave up on ${r.gaveUp} file(s) after ${MAX_ID_TRIES} tries each; run accounts rc-identity --apply after fixing the cause`);
         if (!writeIdentityDone(ctx, rec)) w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
         o.log?.(`waiter: identity pass done for ${acct.slice(0, 8)}: ${r.changedFiles} conversation(s) rewritten (${r.changed} row(s)), ${r.running.length} running CLI(s) left`);
       } catch (e) { w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS; o.log?.(`waiter: identity pass failed: ${e?.message ?? e}`); }
@@ -790,6 +796,7 @@ export async function runWaiter(ctx, o = {}) {
     }
     return { exit: 'expired' };
   } finally {
+    try { await w.idPass; } catch { /* logged inside */ }   // a pass in flight (it yields between files) finishes before the waiter returns
     for (const wt of watchers.values()) { try { wt?.close?.(); } catch { /* ignore */ } }
     releaseWaiter(ctx);
   }

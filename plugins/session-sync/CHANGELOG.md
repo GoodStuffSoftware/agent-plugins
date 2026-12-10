@@ -9,6 +9,7 @@
 * **session-sync:** `accounts rc-repair <id> --stop-cli` also rewrites the identity rows (`--dry-run` shows the count).
 * **session-sync:** the settings `rcIdentity.enabled` (default `true`) and `rcIdentity.days` (default 30).
 * **session-sync:** `accounts status` and the after-switch report show how many conversations were rewritten and how many running CLIs were left.
+* **session-sync:** the identity rewrite is safe to repeat: a file that fails is retried at most 3 times with growing gaps then left, the backup is `<id>.identity.jsonl`, the temp file is unique, size-checked and excluded from sync, the file time is kept, files written in the last 15 s are treated as running, `rc-identity --apply` takes the accounts lock, and the target org is the loaded org folder (else the newest) of the account.
 
 ### Tests
 
