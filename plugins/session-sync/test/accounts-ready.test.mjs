@@ -64,6 +64,7 @@ function world({ waiterVersion = '0.5.16', rpmVersion = '0.5.11', linked = true 
     replaceOld: () => { calls.replace++; setWaiter(null); return { replaced: true }; },
     launch: (args, o) => { calls.launch.push({ args, cli: o.cli }); setWaiter('0.5.17'); return { ok: true, pid: 1 }; },
     child: (cli) => { calls.child.push(cli); setWaiter('0.5.17'); return { ok: true, status: 0 }; },
+    listProcs: async () => null,
     sleep: async () => {}, waitMs: 0, config: () => ({ enabled: true }), share: () => ({ browsers: {} }), emails: () => ({}),
   };
   return { r, ctx: r.ctx, home, clock, fA, fB, cache, rpm, calls, deps, setWaiter, state,
@@ -244,6 +245,64 @@ test('ready: a session still running in the account that is not loaded is a NO-G
   assert.equal(r.midTurn.length, 1);
   assert.equal(r.midTurn[0].id, uuid('c', 2).slice(0, 8));
   assert.ok(r.reasons.some((x) => x.code === 'mid-turn'));
+});
+
+test('ready (0.9.2): a held copy with no running CLI is a stale hold: told, not a NO-GO', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  putRecord(w.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z', title: 'Old chat' }, w.clock.tick());
+  const r = await w.run({ to: B, deps: { listProcs: async () => [{ pid: 7, ids: [uuid('d', 9)], resume: [uuid('d', 9)] }] } });
+  assert.equal(r.verdict, 'GO', JSON.stringify(r.reasons));
+  assert.equal(r.midTurn.length, 0);
+  assert.equal(r.staleHolds.length, 1);
+  assert.equal(r.staleHolds[0].title, 'Old chat');
+  const wn = r.warnings.find((x) => x.code === 'held-stale');
+  assert.ok(wn && /Old chat has no running CLI: stale hold, safe to switch/.test(wn.text), JSON.stringify(r.warnings));
+  assert.ok(formatReady(r).includes('WARN held copy of Old chat has no running CLI: stale hold, safe to switch'));
+});
+
+test('ready (0.9.2): a held copy whose CLI runs (--resume or --session-id) stays a mid-turn NO-GO', async () => {
+  for (const ids of [[uuid('d', 2)], [uuid('d', 2).toUpperCase()]]) {
+    const w = world({ waiterVersion: '0.5.17' });
+    putRecord(w.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, w.clock.tick());
+    const r = await w.run({ to: B, deps: { listProcs: async () => [{ pid: 7, ids, resume: [] }] } });
+    assert.equal(r.verdict, 'NO-GO');
+    assert.equal(r.midTurn.length, 1);
+    assert.equal(r.staleHolds.length, 0);
+    assert.ok(r.reasons.some((x) => x.code === 'mid-turn'));
+    assert.ok(!r.warnings.some((x) => x.code === 'held-stale'));
+  }
+});
+
+test('ready (0.9.2): an unreadable process list (null or a throw) keeps the mid-turn NO-GO', async () => {
+  for (const listProcs of [async () => null, async () => { throw new Error('boom'); }]) {
+    const w = world({ waiterVersion: '0.5.17' });
+    putRecord(w.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, w.clock.tick());
+    const r = await w.run({ to: B, deps: { listProcs } });
+    assert.equal(r.verdict, 'NO-GO');
+    assert.equal(r.midTurn.length, 1);
+    assert.equal(r.staleHolds.length, 0);
+  }
+});
+
+test('ready (0.9.2): a clean empty list is stale; a record with no CLI session id or bad JSON stays NO-GO; held entries add no printed fields', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  putRecord(w.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, w.clock.tick());
+  const empty = await w.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(empty.verdict, 'GO');
+  assert.equal(empty.staleHolds.length, 1);
+  const no = world({ waiterVersion: '0.5.17' });
+  putRecord(no.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z', cliSessionId: null }, no.clock.tick());
+  const r1 = await no.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(r1.verdict, 'NO-GO');
+  assert.equal(r1.midTurn.length, 1);
+  const bad = world({ waiterVersion: '0.5.17' });
+  const p = putRecord(bad.fB.path, 2, { lastActivityAt: '2026-10-01T12:00:00.000Z' }, bad.clock.tick());
+  writeFileSync(p, '{not json');
+  setMtime(p, bad.clock.tick());
+  const r2 = await bad.run({ to: B, deps: { listProcs: async () => [] } });
+  assert.equal(r2.verdict, 'NO-GO');
+  assert.equal(r2.midTurn.length, 1);
+  assert.deepEqual(Object.keys(r2.midTurn[0]).sort(), ['id', 'runningIn']);
 });
 
 test('ready: an app copy of the target account that cannot be brought up to the cache is a NO-GO; an unlinked pair is a NO-GO', async () => {

@@ -27,6 +27,7 @@ import { desktopCopies } from './desktop.mjs';
 import { compareVersions, PLUGIN_VERSION } from './version.mjs';
 import { inventory, classify, makeSummarizer } from './rectify.mjs';
 import { heldConversations } from './report.mjs';
+import { liveCliProcs } from './proc.mjs';
 import { waiterStatus, replaceOldWaiter, ensureWaiter } from './waiter.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { mirrorRpmCopy } from './pluginmirror.mjs';
@@ -212,7 +213,7 @@ export async function runReady(ctx, o = {}) {
   const self = o.self ?? { kind: 'self', path: SELF_ROOT, version: PLUGIN_VERSION ?? '' };
   const deps = {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
-    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x),
+    child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x), listProcs: () => liveCliProcs({ platform: ctx.platform }),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
     config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), ...(o.deps ?? {}),
   };
@@ -279,12 +280,27 @@ export async function runReady(ctx, o = {}) {
   // 4: the session records (after the takeover: a pass it ran may have repaired some)
   let behind = { target: 0, source: 0, targetIds: [], sourceIds: [], missing: { target: 0, source: 0 } };
   let midTurn = [];
+  const staleHolds = [];
   if (!state.linked || group.length < 2) why('not-linked', 'the accounts are not linked (accounts status)');
   else {
     if (!group.some((f) => f.acct === target)) why('target-not-linked', `account ${id8(target)} is not part of the linked group`);
     behind = behindCounts(ctx, group, state, target);
     if (behind.target) why('behind-target', `${behind.target} session copy(ies) in the target account are behind`);
-    midTurn = heldConversations(group, state, deps.app(ctx), loadOwnLinks(ctx)).map((h) => ({ id: h.id, runningIn: h.runningIn }));
+    const held = heldConversations(group, state, deps.app(ctx), loadOwnLinks(ctx));
+    // 0.9.2: a held name whose session has no running CLI (process list read cleanly) is a stale hold: told, never a NO-GO. Unknown stays a NO-GO.
+    let procs = null;
+    if (held.length) { try { procs = await deps.listProcs(); } catch { procs = null; } }
+    for (const h of held) {
+      const names = [h.cliSessionId, h.localId?.replace(/^local_/, '')].filter(Boolean).map((x) => String(x).toLowerCase());
+      let stale = false;
+      try {
+        // fail safe: any odd shape of the list or a record without a CLI id keeps the NO-GO
+        stale = Array.isArray(procs) && !!h.cliSessionId && !procs.some((p) => (p.ids ?? []).some((i) => names.includes(String(i).toLowerCase())));
+      } catch { stale = false; }
+      if (stale) staleHolds.push({ id: h.id, title: String(h.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || null, runningIn: h.runningIn });
+      else midTurn.push({ id: h.id, runningIn: h.runningIn });
+    }
+    for (const s of staleHolds) warn('held-stale', `held copy of ${s.title || s.id} has no running CLI: stale hold, safe to switch`);
     if (midTurn.length) why('mid-turn', `${midTurn.length} session(s) still running: ${midTurn.map((m) => m.id).join(', ')}`);
   }
 
@@ -342,7 +358,7 @@ export async function runReady(ctx, o = {}) {
   return {
     ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint, rcSpawn,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
-    copies, waiter: { before, after, takeover: take }, behind, midTurn, rc, elapsedMs: Date.now() - t0,
+    copies, waiter: { before, after, takeover: take }, behind, midTurn, staleHolds, rc, elapsedMs: Date.now() - t0,
   };
 }
 
