@@ -189,6 +189,23 @@ export function bounceBeforeClear(file) {
 }
 
 /**
+ * 0.9.2: a link minted after the current sign-in with `noHistoryBackfill`, right after our own clear line (or as the first link), in a transcript
+ * with no history-suppression line. claude.ai shows such a session as "Chat on <host>" and hides its earlier messages (CLI 2.1.341 after the
+ * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it again does not help:
+ * the next resume mints the same flag. Detect and report only. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
+ * `fc` is a makeForeign check (its linkBounds dates the link). Returns `{at}` (ms, the link's lower bound) or null.
+ */
+export function suppressedMint(file, entry, cutoff, fc) {
+  if (!entry?.bridgeSessionId || entry.noHistoryBackfill !== true || !Number.isFinite(cutoff)) return null;
+  const lower = fc?.linkBounds?.(entry.bridgeSessionId, file)?.lower;
+  if (!Number.isFinite(lower) || lower < cutoff) return null;
+  let prev = null;
+  scanBridgeEntries(file, (o) => { if (o.bridgeSessionId === entry.bridgeSessionId) return false; prev = o; return true; });
+  if (prev && prev.bridgeSessionId) return null;   // a different link before it: a gone-bounce, not this
+  return hasHistorySuppression(file) ? null : { at: lower };
+}
+
+/**
  * Why does this saved link need clearing? 'noHistoryBackfill' (a random-name bounce link), 'foreign' (minted under another account, per
  * `foreign(bridgeSessionId)`, which comes from the link ledger and the switch history), or null. A link that is already cleared (empty
  * id) needs nothing. The entry's `ownerAccountUuid` is never read: the CLI stamps it from its own cached identity, so on a machine that
@@ -481,6 +498,8 @@ export async function rcLogonStep(ctx, o = {}) {
  * Only an ordinary app quit (the tray icon) gives the waiter the time. The record says so; the wake instruction tells the user once.
  */
 export const RELINK_OWED_TEXT = 'Your Remote Control session names were not restored after that restart: quit Claude once from the tray icon (not a Windows restart) and reopen it to get them back.';
+/** 0.9.2: the same line for a stop that was the app's own update relaunch (not an OS restart, so the Windows wording is dropped). */
+export const RELINK_OWED_TEXT_UPDATE = 'Your Remote Control session names were not restored after the app update: quit Claude once from the tray icon and reopen it to get them back.';
 export const relinkOwedFile = (ctx) => accPath(ctx, 'rc-relink-owed.json');
 
 /** The relink is settled (done, or no longer needed): drop the record. Never throws. */
@@ -507,10 +526,39 @@ export function checkRelinkOwed(ctx, o = {}) {
   try {
     if (restorePassRanBefore(ctx, o.startedAt)) { clearRelinkOwed(ctx); return null; }
     const plan = rcPlan(ctx, { acct: o.acct, now: o.now, days: o.days, projects: o.projects });
-    if (!plan.relink.length) { clearRelinkOwed(ctx); return null; }
-    try { writeJsonAtomic(relinkOwedFile(ctx), { v: 1, at: new Date(o.now ?? ctx.now()).toISOString(), startedAt: o.startedAt, acct: plan.acct, count: plan.relink.length, notified: true }); } catch { /* the notice matters more than the record */ }
-    return { count: plan.relink.length };
+    // 0.9.2: only relinks the quit step would clear are owed. A link minted after this sign-in began is never one (the quit step's
+    // clear line cannot help it: a suppressed mint comes back the same way), so it is not counted here.
+    const cutoff = plan.foreignCheck?.signInStart;
+    const owedNow = plan.relink.filter((r) => {
+      if (!Number.isFinite(cutoff)) return true;
+      const lower = plan.foreignCheck?.linkBounds?.(r.link, r.transcript)?.lower;
+      return !(Number.isFinite(lower) && lower >= cutoff);
+    });
+    if (!owedNow.length) { clearRelinkOwed(ctx); return null; }
+    try { writeJsonAtomic(relinkOwedFile(ctx), { v: 1, at: new Date(o.now ?? ctx.now()).toISOString(), startedAt: o.startedAt, acct: plan.acct, count: owedNow.length, notified: true }); } catch { /* the notice matters more than the record */ }
+    return { count: owedNow.length };
   } catch { return null; }
+}
+
+const UPDATE_RELAUNCH = /stealth-relaunch: Version changed/i;
+
+/**
+ * 0.9.2: was the stop before this app run the app's own update relaunch? The main log says so ("stealth-relaunch: Version changed since the
+ * last launch") within a few minutes of the run's start. Never throws; false when the log is unreadable.
+ */
+export function stopWasUpdateRelaunch(logFile, startedAtMs, { beforeMs = 10 * 60 * 1000, afterMs = 5 * 60 * 1000 } = {}) {
+  let fd; try { fd = openSync(logFile, 'r'); } catch { return false; }
+  try {
+    const size = fstatSync(fd).size; const len = Math.min(size, 3 * 1024 * 1024);
+    const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, size - len);
+    for (const line of buf.toString('utf8').split(/\r?\n/)) {
+      if (!UPDATE_RELAUNCH.test(line)) continue;
+      const m = LOG_TS.exec(line);
+      const t = m ? new Date(`${m[1]}T${m[2]}`).getTime() : NaN;
+      if (Number.isFinite(t) && t >= startedAtMs - beforeMs && t <= startedAtMs + afterMs) return true;
+    }
+    return false;
+  } catch { return false; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }
 
 /** The words of the balloons (no em dashes; counts, not ids). */
@@ -559,7 +607,7 @@ export function readLaunchOutcome(logFile, sinceMs) {
 export const WAKE_MESSAGE = 'Remote Control reconnect after the Claude app restart. No action needed: reply with the single word ok. Do not run any tools or resume any work.';
 
 /** The one-time instruction a session's agent gets on its first real prompt after an app restart. */
-export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wakeMax, relinkOwed = false } = {}) {
+export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wakeMax, relinkOwed = false, updateRelaunch = false } = {}) {
   const lines = [
     'session-sync: the Claude desktop app was restarted, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
     '1. Tell the user, in one line: "Reconnecting Remote Control for your recent sessions. Each one gets one short turn."',
@@ -569,7 +617,7 @@ export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wak
   ];
   if (relinkOwed) {
     const last = lines.pop();
-    lines.push(`4. Then tell the user, in one line, exactly: "${RELINK_OWED_TEXT}"`, last.replace('beyond those two lines', 'beyond those three lines'));
+    lines.push(`4. Then tell the user, in one line, exactly: "${updateRelaunch ? RELINK_OWED_TEXT_UPDATE : RELINK_OWED_TEXT}"`, last.replace('beyond those two lines', 'beyond those three lines'));
   }
   return lines.join('\n');
 }
@@ -616,7 +664,8 @@ export const wakeClaimFile = (ctx, startedAtMs) => accPath(ctx, `rc-wake-${start
  * lock marker), so exactly one session acts per restart. The claim is taken only by a session that qualifies: a scheduled task or an
  * unattended run that happens to prompt first must not use it up.
  * The claiming prompt also checks, once, whether a relink stayed owed (checkRelinkOwed); if so the instruction carries one more line for
- * the user (RELINK_OWED_TEXT). The check is not on the fast path: every later prompt returns at the claim.
+ * the user (RELINK_OWED_TEXT, or RELINK_OWED_TEXT_UPDATE when the stop was the app's own update relaunch). 0.9.2: only relinks the quit step
+ * would clear count; a link minted after the sign-in never does. The check is not on the fast path: every later prompt returns at the claim.
  * o: { settings, sessionId, platform, now, projects (the transcripts folder, tests) }
  * @returns {{act:boolean, reason:string, text?:string, relinkOwed?:number}}
  */
@@ -646,7 +695,7 @@ export function decideWake(ctx, o = {}) {
   if (first && now - startedAt > WAKE_BASELINE_MS) return { act: false, reason: 'baseline' };
   // once per app run (this claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
   const owed = checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects });
-  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed }), ...(owed ? { relinkOwed: owed.count } : {}) };
+  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed, updateRelaunch: !!owed && stopWasUpdateRelaunch(o.appLog ?? defaultAppLog(platform), startedAt) }), ...(owed ? { relinkOwed: owed.count } : {}) };
 }
 
 /* ------------------------------------------------------------------ the live relink (the app keeps running) */
@@ -665,7 +714,7 @@ const lc = (s) => String(s ?? '').toLowerCase();
  */
 export function liveRelinkCandidates(ctx, o = {}) {
   const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
-  const out = { acct, records: 0, noTranscript: 0, guarded: 0, candidates: [], bounceTrail: [], foreignCheck: null };
+  const out = { acct, records: 0, noTranscript: 0, guarded: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
   if (!acct) return out;
   const now = o.now ?? ctx.now();
   const days = o.days ?? RC_DEFAULTS.days;
@@ -687,7 +736,14 @@ export function liveRelinkCandidates(ctx, o = {}) {
       const p = bounceBeforeClear(tp);
       if (p && fc?.staleLink?.(p.bridgeSessionId, tp) !== true && fc?.foreign?.(p.bridgeSessionId, tp) !== true) out.bounceTrail.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: p.bridgeSessionId, running: rec.isRunning === true });
     }
-    if (!why) { if (b?.bridgeSessionId && b.noHistoryBackfill === true) out.guarded++; continue; }   // a noHistoryBackfill link that is no gone-bounce: left alone (isGoneBounce)
+    if (!why) {
+      if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
+        out.guarded++;
+        const sm = suppressedMint(tp, b, fc?.signInStart, fc);   // 0.9.2: reported, never a candidate (clearing it does not help)
+        if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
+      }
+      continue;
+    }   // a noHistoryBackfill link that is no gone-bounce: left alone (isGoneBounce)
     // 0.5.12: was the link minted before the switch (another account, or before this sign-in began)? The switch sweep may clear such a link
     // inside the quiet window (liveRelinkPass); a link minted after the switch (a bounce, a fresh mint) keeps the quiet gate.
     // (a 'foreign' or 'stale' reason says so already; a noHistoryBackfill link is dated by its bounds only: no ledger entry is made for it here)
@@ -719,13 +775,13 @@ export function liveLine(res) {
  *   skippedLive:number, quiet:number, running:number, unknown:number, self:number, raced:number, deferred:number, failed:number, stale:number,
  *   undated:number (links the history could not date: left alone by the foreign check), undatedStale:number (undatable links judged stale by the
  *   transcript's modified time), guarded:number (noHistoryBackfill links left alone, see isGoneBounce), bounced:[{id, cliSessionId, title, link}]
- *   (0.5.12: idle sessions whose live CLI holds a gone-bounce link minted after the switch), sessions:[{id, cliSessionId, title, why, link, outcome}] (the verdict of each candidate)}>}
+ *   (0.5.12: idle sessions whose live CLI holds a gone-bounce link minted after the switch), suppressed:[{id, cliSessionId, title, link, owner, at}] (0.9.2: idle sessions whose live CLI holds a link minted with noHistoryBackfill after the sign-in, right after a clear line: reported, never cleared), sessions:[{id, cliSessionId, title, why, link, outcome}] (the verdict of each candidate)}>}
  */
 export async function liveRelinkPass(ctx, o = {}) {
   const s = o.settings ?? RC_DEFAULTS;
   const dry = o.dryRun === true;
   const log = o.log ?? (() => {});
-  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [] };
+  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [] };
   if (!dry && (s.enabled === false || s.liveRelink !== 'idle-only')) return { ...res, reason: 'disabled' };
   if (!ctx.store || !ctx.userData) return { ...res, reason: 'no-store' };
   const nowMs = () => o.now ?? ctx.now();
@@ -766,12 +822,14 @@ export async function liveRelinkPass(ctx, o = {}) {
   // the ledger and the history are a cache of what this pass just learned (atomic, add-only): kept by every pass that may write, so a
   // link seen now is dated by when it was first seen even when nothing is cleared this time. A dry run keeps nothing.
   if (!dry) scan.foreignCheck.flush();
-  if (!cands.length && !scan.bounceTrail.length) return res;   // nothing to look at: the OS is not asked
+  if (!cands.length && !scan.bounceTrail.length && !scan.suppressed.length) return res;   // nothing to look at: the OS is not asked
 
   const live = await readLive();
   if (live === null) { res.unknown = cands.length; for (const c of cands) mark(c, 'unknown'); if (!dry && cands.length) log(liveLine(res)); return res; }
   // 0.5.12: bounced sessions whose clear line already followed the bounce: idle, the CLI live (it holds the random-named link in memory)
   if (res.cutoff != null) for (const t of scan.bounceTrail) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.bounced.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link });
+  // 0.9.2: idle sessions whose live CLI holds a link minted with history suppressed right after the sign-in ("Chat on <host>"): reported only
+  if (res.cutoff != null) for (const t of scan.suppressed) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.suppressed.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link, owner: t.owner, at: t.at });
   if (!cands.length) return res;
   const todo = [];
   for (const c of cands) {

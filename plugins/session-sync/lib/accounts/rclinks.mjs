@@ -370,5 +370,5 @@ export function makeForeign(ctx, acct, o = {}) {
       observeLinks(ctx, fresh);
     } catch { /* a cache: the next pass rebuilds it */ }
   }
-  return { foreign, classify, staleLink, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
+  return { foreign, classify, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
 }
