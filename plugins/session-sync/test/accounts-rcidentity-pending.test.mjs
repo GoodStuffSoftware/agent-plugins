@@ -371,3 +371,31 @@ test('P16 rewriteTranscript is untouched by the list (same statuses for the same
   const r = rewriteTranscript(b, { acct: ME, org: ORG }, { apply: true, live: new Set([cliOf(2)]), ctx: w.ctx, now: NOW });
   assert.equal(r.status, 'refused-live'); assert.equal(existsSync(pendingFile(w.ctx)), false, 'only the pass records');
 });
+
+test('P17 rc-repair --stop-cli drops its own pending entry (and leaves the others); a dry run and a refusal leave it listed', async () => {
+  const { rcRepair } = await import('../lib/accounts/rcrepair.mjs');
+  const w = world();
+  const cli = cliOf(5);
+  putRecord(addFolder(w.store, ME, ORG).path, 5, { title: 'S5', cliSessionId: cli, cwd: 'C:\\synthetic\\p5' });
+  const dir = join(w.projects, 'C--synthetic-p5'); mkdirSync(dir, { recursive: true });
+  const tp = join(dir, `${cli}.jsonl`);
+  writeFileSync(tp, [JSON.stringify({ type: 'user', message: 'hi' }), cred(OLD_ORG, OLD), JSON.stringify({ type: 'bridge-session', sessionId: cli, bridgeSessionId: 'cse_x', noHistoryBackfill: true })].join('\n') + '\n');
+  const other = transcript(w, 6);
+  writePending(w.ctx, [entry(w, tp), entry(w, other)]);
+  const st = { list: [{ pid: 77, ids: [cli], resume: [cli] }] };
+  const seams = { listProcs: async () => st.list.map((p) => ({ ...p })), stopPids: (p) => { st.list = st.list.filter((x) => !p.includes(x.pid)); return p; } };
+  const dry = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, dryRun: true, ...seams });
+  assert.equal(dry.status, 'dry-run'); assert.equal(readPending(w.ctx).length, 2);
+  const refused = await rcRepair(w.ctx, { id: cli, projects: w.projects, ...seams });   // CLI live, no --stop-cli
+  assert.equal(refused.ok, false); assert.equal(readPending(w.ctx).length, 2);
+  const r = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, ...seams });
+  assert.equal(r.status, 'cleared');
+  const left = readPending(w.ctx);
+  assert.equal(left.length, 1); assert.equal(left[0].file, other);
+  assert.equal(pendingCount(w.ctx, NOW), 1, 'the status count follows at once');
+});
+
+test('P18 the waiter look is rare by default: at most once every 5 minutes', async () => {
+  const { PENDING_EVERY_MS } = await import('../lib/accounts/transcript-identity.mjs');
+  assert.equal(PENDING_EVERY_MS, 5 * 60 * 1000);
+});

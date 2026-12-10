@@ -26,7 +26,7 @@ import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { identityTarget, rewriteTranscript, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
-import { pendingCount } from './identity-pending.mjs';
+import { pendingCount, dropPending } from './identity-pending.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -146,6 +146,7 @@ export async function rcRepair(ctx, o = {}) {
         identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, ...(o.writeSeams ?? {}) });
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. ${identity.damaged ? `THE TRANSCRIPT MAY BE TRUNCATED: the finished copy is ${identity.tmp}, the original is in ${dir}.` : 'Nothing else was written; run it again.'}`, { ...base, stopped, backup }); return; }
       }
+      if (identity && (identity.status === 'changed' || identity.status === 'unchanged')) dropPending(ctx, transcript);   // 0.9.7: fixed here, so the pending list no longer owes it
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
       appendClearLine(transcript, cli);

@@ -12,6 +12,7 @@
  * Imports only state.mjs and the day constant: transcript-identity.mjs (which records and serves) imports this module, not the other way round.
  */
 import { unlinkSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -38,6 +39,19 @@ export function writePending(ctx, entries) {
     if (!entries.length) { try { unlinkSync(pendingFile(ctx)); } catch { /* none */ } return true; }
     writeJsonAtomic(pendingFile(ctx), { v: 1, entries });
     return true;
+  } catch { return false; }
+}
+
+/** The same file on disk, whatever the separators or (on Windows) the case. */
+const sameFile = (a, b) => { const n = (x) => { const r = resolve(String(x)); return process.platform === 'win32' ? r.toLowerCase() : r; }; return n(a) === n(b); };
+
+/** 0.9.7: a repair that fixed (or found nothing to change in) one transcript drops its own entry, so the status count does not lag. Never throws. */
+export function dropPending(ctx, file) {
+  try {
+    const cur = readPending(ctx);
+    const keep = cur.filter((e) => !sameFile(e.file, file));
+    if (keep.length === cur.length) return false;
+    return writePending(ctx, keep);
   } catch { return false; }
 }
 

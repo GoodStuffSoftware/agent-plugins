@@ -269,8 +269,12 @@ export async function identityPass(ctx, o = {}) {
 
 /* ------------------------------------------------------------------ 0.9.7: serve the pending list */
 
-/** The waiter looks at the pending list at most this often (the process list is one PowerShell call). */
-export const PENDING_EVERY_MS = 60 * 1000;
+/**
+ * The waiter looks at the pending list at most this often. Serving it lists the CLI processes (one hidden PowerShell call on Windows), and the waiter's
+ * other process listings are internal to their own passes (the live relink, every 10 minutes and only while the app runs, returns ids only), so there is
+ * no listing to share: the look is rare instead, and does no listing at all when the list is empty or no entry is past its quiet window.
+ */
+export const PENDING_EVERY_MS = 5 * 60 * 1000;
 
 /**
  * Fix the pending conversations whose CLI has closed. Called by the waiter under the accounts lock; never stops or signals a CLI, never wakes a session.
