@@ -25,6 +25,7 @@ import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS,
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
+import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -109,9 +110,12 @@ export async function rcRepair(ctx, o = {}) {
   if (live.length && toStop.length < live.length) {
     return refuse('cli-not-stoppable', `A CLI for that conversation (pid ${live.filter((p) => !p.resume.includes(cli)).map((p) => p.pid).join(', ')}) does not name it with --resume, so it is not stopped here. Nothing was changed.`, { ...base, pids: live.map((p) => p.pid) });
   }
+  // 0.9.5: the transcript's credential_org rows must name the loaded account, or the restarted CLI mints a link without history
+  const idTarget = o.identity === false ? null : identityTarget(ctx, acct);
   if (o.dryRun) {
-    return { ok: true, status: 'dry-run', ...base, link: entry?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
-      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and append the clear line (last link ${entry?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).` };
+    const idRows = idTarget ? rewriteTranscript(transcript, idTarget, { apply: false }).rows : 0;
+    return { ok: true, status: 'dry-run', ...base, identityRows: idRows, link: entry?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
+      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and append the clear line (last link ${entry?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).${idRows ? ` ${idRows} identity row(s) would be rewritten to the loaded account.` : ''}` };
   }
 
   // the lock is taken before the stop, so a held lock leaves the CLI running; a stop is always reported, whatever follows
@@ -134,11 +138,18 @@ export async function rcRepair(ctx, o = {}) {
       mkdirSync(dir, { recursive: true });
       const backup = join(dir, `${cli}.jsonl`);
       copyFileSync(transcript, backup);
+      // the backup above already holds the original, so the rewrite takes none (backupDir null); the CLI is stopped, so live is an empty set
+      let identity = null;
+      if (idTarget) {
+        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, ctx, now: nowMs(), log });
+        if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. Nothing else was written; run it again.`, { ...base, stopped, backup }); return; }
+      }
+      const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       appendClearLine(transcript, cli);
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
-      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup,
-        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
+      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows,
+        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
     } catch (err) {
       result = refuse('failed', `The repair failed: ${String(err?.message ?? err).slice(0, 200)}${stopped.length ? ` (the CLI was already stopped, pid ${stopped.join(', ')})` : ''}.`, { ...base, stopped });
     }
