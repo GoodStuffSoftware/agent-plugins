@@ -2,7 +2,7 @@
 import './sandbox-env.mjs';
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, statSync, utimesSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, statSync, utimesSync, readdirSync, renameSync as renameSyncReal } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { rewriteTranscript, inspectBuffer, replaceFile } from '../lib/accounts/transcript-identity.mjs';
@@ -105,4 +105,19 @@ test('H9 a non-busy rename error is not retried', () => {
   assert.equal(n, 1);
 });
 
-import { renameSync as renameSyncReal } from 'node:fs';
+test('H10 a CRLF file whose last line is a suppression row with no newline keeps the previous terminator', () => {
+  const d = mk(); const f = join(d, `${ID}.jsonl`); writeFileSync(f, keep1 + '\r\n' + keep2 + '\r\n' + hs('migration')); old(f);
+  const r = rewriteTranscript(f, T, opts(d));
+  assert.equal(r.status, 'changed'); assert.equal(r.hs, 1);
+  assert.equal(readFileSync(f, 'utf8'), keep1 + '\r\n' + keep2 + '\r\n');
+});
+
+test('H11 an in-place write that fails keeps the finished copy and reports the damage', () => {
+  const d = mk(); const f = file(d, [keep1, hs('migration'), keep2]); old(f);
+  const renameFn = () => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); };
+  const writeFn = () => { throw Object.assign(new Error('disk'), { code: 'ENOSPC' }); };
+  const r = rewriteTranscript(f, T, opts(d, { renameFn, sleepFn: () => {}, writeFn }));
+  assert.equal(r.status, 'error'); assert.equal(r.reason, 'in-place-failed'); assert.equal(r.damaged, true);
+  assert.equal(readFileSync(r.tmp, 'utf8'), keep1 + '\n' + keep2 + '\n');   // the finished copy survives
+  assert.ok(existsSync(join(d, 'bk', `${ID}.identity.jsonl`)));
+});

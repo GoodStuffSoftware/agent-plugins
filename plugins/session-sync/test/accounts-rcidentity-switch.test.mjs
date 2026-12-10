@@ -49,7 +49,7 @@ function transcript(w, n, ageMs = 3600_000) {
 }
 const names = (tp) => JSON.parse(readFileSync(tp, 'utf8').split('\n')[1]).attachment;
 
-async function watch(w, { rcIdentity, listProcs, steps = 12 } = {}) {
+async function watch(w, { rcIdentity, listProcs, steps = 12, idOpts = {} } = {}) {
   const { runWaiter } = await import('../lib/accounts/waiter.mjs');
   const appFile = join(w.root, 'app.json');
   writeFileSync(appFile, JSON.stringify({ running: true, signedIn: ME, startedAtMs: 1 }));
@@ -64,7 +64,7 @@ async function watch(w, { rcIdentity, listProcs, steps = 12 } = {}) {
       clock: () => (t += 100),
       sleep: async () => { if (++sleeps >= steps) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } } },
       rcRestore: { enabled: false, days: 3, liveRelink: 'idle-only' }, rcOpts: { projects: w.projects, rcLog: null },
-      sweepRecentMs: 30 * DAY, rcIdentity, rcIdentityOpts: { quietMs: 0, listProcs, projects: w.projects }, log: (l) => logs.push(l),
+      sweepRecentMs: 30 * DAY, rcIdentity, rcIdentityOpts: { quietMs: 0, listProcs, projects: w.projects, ...idOpts }, log: (l) => logs.push(l),
     });
   } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
   return logs;
@@ -141,4 +141,14 @@ test('W7 0.9.6 the switch-time pass also deletes history-suppression rows (stopp
   assert.equal(readFileSync(b, 'utf8'), beforeB, 'the running CLI is not touched');
   const d = readIdentityDone(w.ctx);
   assert.equal(d.changedFiles, 1); assert.equal(d.hsRows, 2);
+});
+
+test('W8 0.9.6 the switch-time pass forwards the write seams: a refused rename falls back to an in-place write', async () => {
+  const w = world(); const a = transcript(w, 1);
+  writeFileSync(a, [JSON.stringify({ type: 'user', message: 'hi' }), hsRow('migration'), cred(OLD_ORG, OLD)].join('\n') + '\n'); setMtime(a, NOW - 3600_000);
+  await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running(), idOpts: { writeSeams: { renameFn: () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); }, sleepFn: () => {} } } });
+  const lines = readFileSync(a, 'utf8').split('\n');
+  assert.equal(lines.length, 3); assert.ok(!readFileSync(a, 'utf8').includes('history-suppression'));
+  assert.equal(JSON.parse(lines[1]).attachment.organizationUuid, ORG);
+  assert.equal(readIdentityDone(w.ctx).changedFiles, 1);
 });

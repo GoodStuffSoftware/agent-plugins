@@ -72,3 +72,25 @@ test('0.9.6 rc-repair --stop-cli deletes history-suppression rows (dry run count
   const root = join(w.acc, 'rc-restore', 'backup'); const dirs = readdirSync(root);
   assert.equal(readFileSync(join(root, dirs[0], `${cli}.jsonl`), 'utf8'), before);
 });
+
+const busyRename = () => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); };
+
+test('0.9.6 rc-repair forwards the write seams: a refused rename falls back to an in-place write and says so', async () => {
+  const w = world();
+  writeFileSync(w.tp, [JSON.stringify({ type: 'user', message: 'hi' }), hsRow('migration'), JSON.stringify({ type: 'bridge-session', sessionId: cli, bridgeSessionId: 'cse_x', noHistoryBackfill: true })].join('\n') + '\n');
+  const r = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, writeSeams: { renameFn: busyRename, sleepFn: () => {} }, ...live() });
+  assert.equal(r.status, 'cleared'); assert.equal(r.writePath, 'in-place'); assert.equal(r.historySuppressionRows, 1);
+  assert.match(r.text, /written in place/);
+  assert.ok(!readFileSync(w.tp, 'utf8').includes('history-suppression'));
+});
+
+test('0.9.6 rc-repair names a damaged transcript when the in-place write fails', async () => {
+  const w = world();
+  writeFileSync(w.tp, [JSON.stringify({ type: 'user', message: 'hi' }), hsRow('migration'), JSON.stringify({ type: 'bridge-session', sessionId: cli, bridgeSessionId: 'cse_x', noHistoryBackfill: true })].join('\n') + '\n');
+  const writeFn = () => { throw Object.assign(new Error('disk'), { code: 'ENOSPC' }); };
+  const r = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, writeSeams: { renameFn: busyRename, sleepFn: () => {}, writeFn }, ...live() });
+  assert.equal(r.ok, false);
+  assert.match(r.text, /TRUNCATED/);
+  const tmp = readdirSync(join(w.projects, 'C--synthetic-project-1')).filter((n) => n.endsWith('.tmp'));
+  assert.equal(tmp.length, 1);   // the finished copy is kept
+});

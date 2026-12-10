@@ -231,10 +231,10 @@ A session whose Claude process runs can show a random Remote Control name on cla
 
 A conversation can show its Remote Control link on claude.ai with no history. Cause: the transcript holds `credential_org` rows that name the other account, or `history-suppression` lines (the CLI writes a new one at every load), so the CLI hides the history on that link. The fix rewrites the first and deletes the second.
 
-After a completed switch the waiter rewrites those rows to the loaded account in every transcript modified in the last 30 days (`config rcIdentity.days <1-365>`; `config rcIdentity.enabled false` turns it off). It does this once per sign-in, with a backup under `accounts/rc-restore/backup/<stamp>/`. A conversation whose CLI is running is never rewritten: it is listed, and `accounts status` and the after-switch report say how many conversations were rewritten and how many running CLIs were left.
+After a completed switch the waiter rewrites those rows to the loaded account (and deletes the `history-suppression` lines) in every transcript modified in the last 30 days (`config rcIdentity.days <1-365>`; `config rcIdentity.enabled false` turns it off). It does this once per sign-in, with a backup under `accounts/rc-restore/backup/<stamp>/`. A conversation whose CLI is running is never rewritten: it is listed, and `accounts status` and the after-switch report say how many conversations were rewritten and how many running CLIs were left.
 
 - `node "<plugin>/lib/cli.mjs" accounts rc-identity [--to <account>] [--days N] [--json]` shows what would change (dry run). Add `--apply` to write it. Ids are 8 characters.
-- A running session: use the `Random Remote Control name on a running session` procedure above; `rc-repair <id> --stop-cli` rewrites the identity rows too.
+- A running session: use the `Random Remote Control name on a running session` procedure above; `rc-repair <id> --stop-cli` rewrites the identity rows and deletes the `history-suppression` lines too.
 
 ## Don't overstate
 

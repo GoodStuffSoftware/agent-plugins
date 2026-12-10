@@ -5,7 +5,7 @@
 ### Fixed
 
 * **session-sync:** a Remote Control link still came back without history when the transcript held `history-suppression` rows, the third thing the CLI checks after `credential_org` rows and `preCompactOrganizations`. The CLI writes one with cause `restored_owner_mismatch` and adds a `migration` row at every load, so they never clear. The switch-time pass, `accounts rc-identity --apply` and `accounts rc-repair <id> --stop-cli` now delete those lines (same gates, same single backup). A dry run and `--json` count them per file.
-* **session-sync:** on Windows the final rename of a rewritten transcript can fail with EPERM or EBUSY when another process briefly holds the file. It is retried a few times with short waits; if it still fails and the file is unchanged since it was read, the bytes are written in place (the backup exists) and the temp file is removed. The output says which path was used (`rename` or `in-place`).
+* **session-sync:** on Windows the final rename of a rewritten transcript can fail with EPERM or EBUSY when another process briefly holds the file. It is retried a few times with short waits; if it still fails and the file is unchanged since it was read, the bytes are written in place (the backup exists) and the temp file is removed. The output says which path was used (`rename` or `in-place`; rc-repair text mentions it only for in-place). If the in-place write itself fails, the finished copy is kept next to the transcript and the output says the transcript may be truncated and names the backup.
 
 ### Tests
 
