@@ -142,8 +142,8 @@ export async function rcRepair(ctx, o = {}) {
       // the backup above already holds the original, so the rewrite takes none (backupDir null); the CLI is stopped, so live is an empty set
       let identity = null;
       if (idTarget) {
-        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log });
-        if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. Nothing else was written; run it again.`, { ...base, stopped, backup }); return; }
+        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, ...(o.writeSeams ?? {}) });
+        if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. ${identity.damaged ? `THE TRANSCRIPT MAY BE TRUNCATED: the finished copy is ${identity.tmp}, the original is in ${dir}.` : 'Nothing else was written; run it again.'}`, { ...base, stopped, backup }); return; }
       }
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
@@ -151,7 +151,7 @@ export async function rcRepair(ctx, o = {}) {
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
       result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, writePath: identity?.writePath ?? null,
-        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}${hsRows ? `; ${hsRows} history-suppression row(s) deleted` : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
+        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}${hsRows ? `; ${hsRows} history-suppression row(s) deleted` : ''}${identity?.writePath === 'in-place' ? ' (written in place after the rename was refused)' : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
     } catch (err) {
       result = refuse('failed', `The repair failed: ${String(err?.message ?? err).slice(0, 200)}${stopped.length ? ` (the CLI was already stopped, pid ${stopped.join(', ')})` : ''}.`, { ...base, stopped });
     }

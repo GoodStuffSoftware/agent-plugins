@@ -94,7 +94,7 @@ export function inspectBuffer(buf, t) {
 
 const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait available */ } };
 export const RENAME_BACKOFF_MS = [20, 50, 100, 200];
-const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const BUSY = new Set(['EPERM', 'EBUSY']);
 
 /**
  * 0.9.6: put the finished temp file over the target. rename, retried a few times with short backoff when another process briefly holds the file
@@ -105,22 +105,31 @@ const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
 export function replaceFile(tmp, file, st0, o = {}) {
   const rn = o.renameFn ?? renameSync; const sl = o.sleepFn ?? sleepSync;
   const gaps = o.backoffMs ?? RENAME_BACKOFF_MS;
+  const unchanged = () => { const st = statSync(file); if (st.size !== st0.size || st.mtimeMs !== st0.mtimeMs) throw Object.assign(new Error('file-changed'), { code: 'file-changed' }); };
   let err;
   for (let i = 0; i <= gaps.length; i++) {
+    if (i > 0) unchanged();   // the holder may be a writer: never rename over a target that moved on
     try { rn(tmp, file); return 'rename'; } catch (e) {
       err = e;
       if (!BUSY.has(e?.code)) throw e;
       if (i < gaps.length) sl(gaps[i]);
     }
   }
-  const st = statSync(file);
-  if (st.size !== st0.size || st.mtimeMs !== st0.mtimeMs) throw Object.assign(new Error('file-changed'), { code: 'file-changed' });
-  try {
-    const data = readFileSync(tmp);
+  const data = readFileSync(tmp);   // read first: the target check below is the last step before the file is opened (truncated)
+  unchanged();
+  const wr = o.writeFn ?? writeSync;
+  const put = () => {
     const fd = openSync(file, 'w');
-    try { let p = 0; while (p < data.length) p += writeSync(fd, data, p, data.length - p); } finally { closeSync(fd); }
-    try { utimesSync(file, st0.atime, st0.mtime); } catch { /* best effort */ }
-  } catch (e) { throw Object.assign(new Error(String(e?.message ?? e)), { code: e?.code ?? err?.code ?? 'in-place-failed' }); }
+    try { let p = 0; while (p < data.length) p += wr(fd, data, p, data.length - p); } finally { closeSync(fd); }
+  };
+  try { put(); } catch (e1) {
+    // the target was truncated by the open: one more full attempt, else keep the temp file (the finished content) and say so
+    try { put(); } catch {
+      throw Object.assign(new Error(`in-place write failed (${e1?.code ?? 'error'}); target may be truncated; finished copy kept at ${tmp}`), { code: 'in-place-failed', keepTmp: true, tmp });
+    }
+  }
+  try { utimesSync(file, st0.atime, st0.mtime); } catch { /* best effort */ }
+  void err;
   try { unlinkSync(tmp); } catch { /* best effort */ }
   return 'in-place';
 }
@@ -181,6 +190,10 @@ export function rewriteTranscript(file, t, o = {}) {
     if (o.ctx && o.backupDir !== null) { try { pruneBackups(o.ctx, o.now ?? o.ctx.now()); } catch { /* best effort */ } }
     return { ...res, status: 'changed' };
   } catch (e) {
+    if (e?.keepTmp) {
+      o.log?.(`rc-identity: ${res.cli}: ${e.message}; the original is in the backup`);
+      return { ...res, status: 'error', reason: 'in-place-failed', damaged: true, tmp: e.tmp, backup: res.backup };
+    }
     try { unlinkSync(tmp); } catch { /* none */ }
     return { ...res, status: 'error', reason: String(e?.code ?? e?.message ?? 'error').slice(0, 40) };
   }
@@ -223,7 +236,7 @@ export async function identityPass(ctx, o = {}) {
     const fl = o.apply ? fails.get(f) : null;
     if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
     if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
-    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs });
+    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
     if (r.status === 'unchanged') { fails.delete(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, writePath: r.writePath ?? null, file: f });
     if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; }
@@ -231,7 +244,7 @@ export async function identityPass(ctx, o = {}) {
     else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
     else if (r.status !== 'would-change') {
       if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
-        const n = (fails.get(f)?.n ?? 0) + 1;
+        const n = r.damaged ? MAX_ID_TRIES : (fails.get(f)?.n ?? 0) + 1;   // a half-written file is never retried (the finished copy is kept)
         const until = now + ID_RETRY_GAPS_MS[Math.min(n, ID_RETRY_GAPS_MS.length) - 1];
         fails.set(f, { n, until });
         if (n >= MAX_ID_TRIES) { out.gaveUp++; o.log?.(`rc-identity: ${r.cli}: gave up after ${n} tries (${r.reason ?? r.status}); left as is`); }
