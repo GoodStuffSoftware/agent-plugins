@@ -2,14 +2,21 @@
 
 ## Unreleased
 
+### Changed
+
+* **session-sync:** the home chat is no longer woken every hour for a comment sweep that cannot find anything. An artifact owned by the loaded account is not due for a sweep (that account can watch it live), and no `comments-due` item, or waiter `new` exit for one, appears while nothing is due.
+* **session-sync:** failed comment reads back off. Each consecutive `comments seen <url> --failed` under the same loaded account doubles the interval, up to 24 hours (before, it stayed at `comments.maxPollMin`, 60 minutes by default). A good read, or a change of the loaded account, starts the count over, so after a switch the artifact is tried at the next sweep. `comments list` and `comments seen` report `failures`, and `list` marks the entries the loaded account can watch (`watchable`).
+
 ### Added
 
 * **session-sync:** a conversation the identity pass skipped because its CLI was running is fixed by the waiter soon after that CLI exits, not only at the next account switch. The switch-time pass and `accounts rc-identity --apply` record each skipped conversation in `accounts/rc-identity-pending.json`; the waiter checks only that list on its own poll (at most every 5 minutes, with no process listing while the list is empty; also while the app is down), and for each entry whose CLI has closed and whose transcript has been quiet for 15 seconds runs the same rewrite with the same checks and backup, logging the outcome in `sync.log`. It never stops a CLI or touches a running file. A different loaded account is used as the target, an entry with nothing to change is dropped, entries expire after the pass day window, and a failing rewrite is given up after 3 tries. `accounts rc-repair <id> --stop-cli` drops the entry of the conversation it fixed.
 * **session-sync:** the `Remote Control names:` line of `accounts ready` and `accounts status` (and their `--json`) shows how many conversations wait to be fixed when their CLI closes; `accounts rc-identity --json` reports `pendingAdded` and `pending`.
+* **session-sync:** a `comments-rewatch` home item. The first `home check` after the loaded account becomes the owner of a registered artifact lists it, once per artifact per account load, with the sessions to ask (`sessions` with a `localId`, `noLocalId` for the rest). The `home` skill sends each session one message to arm `ArtifactComments watch` on that url and names the sessions without a `localId` in its report. When the loaded account changes away from the owner, the artifact goes back to the sweep.
 
 ### Tests
 
 * **session-sync:** `accounts-rcidentity-pending`.
+* **session-sync:** cases in `comments` for owned entries, the rewatch item (once per load, back to sweep after a switch), backoff to the cap, resets, and no `comments-due` item when none is due.
 
 ## 0.9.6 - 2026-12-10
 
