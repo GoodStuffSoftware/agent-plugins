@@ -1103,15 +1103,15 @@ async function rcIdentityCommand(ctx, args) {
     r = lk.value;
   } else r = await pass();
   if (!r.ok) { emit({ ok: false, command: 'rc-identity', reason: r.reason }, [`Nothing done: ${r.reason}.`]); return 3; }
-  const files = r.files.map((f) => { const k = known.get(f.cliFull); return { cli: f.cli, local: k?.local ? `local_${k.local.replace(/^local_/i, '').slice(0, 8)}` : null, title: k?.title || null, status: f.status, rows: f.rows }; });
-  const lines = [`${apply ? 'Rewrote' : 'Dry run: would rewrite'} credential_org rows of conversations touched in the last ${days} day(s) to account ${r.target.acct} (org ${r.target.org}).`];
-  for (const f of files) lines.push(`  ${f.cli}${f.local ? ` ${f.local}` : ''}${f.title ? ` "${f.title.slice(0, 50)}"` : ''}: ${f.rows} row(s), ${f.status}`);
+  const files = r.files.map((f) => { const k = known.get(f.cliFull); return { cli: f.cli, local: k?.local ? `local_${k.local.replace(/^local_/i, '').slice(0, 8)}` : null, title: k?.title || null, status: f.status, rows: f.rows, historySuppression: f.hs ?? 0, writePath: f.writePath ?? null }; });
+  const lines = [`${apply ? 'Rewrote' : 'Dry run: would rewrite'} credential_org rows (and delete history-suppression rows) of conversations touched in the last ${days} day(s) to account ${r.target.acct} (org ${r.target.org}).`];
+  for (const f of files) lines.push(`  ${f.cli}${f.local ? ` ${f.local}` : ''}${f.title ? ` "${f.title.slice(0, 50)}"` : ''}: ${f.rows} row(s)${f.historySuppression ? `, ${f.historySuppression} history-suppression row(s)` : ''}, ${f.status}${f.writePath ? ` (${f.writePath})` : ''}`);
   if (!files.length) lines.push('  Every recent conversation already names that account.');
   if (r.unknown) lines.push('The process list could not be read, so nothing was rewritten (a running CLI cannot be ruled out). Run it again.');
   if (r.gaveUp) lines.push(`${r.gaveUp} file(s) failed to rewrite on earlier tries and were skipped.`);
   if (r.running.length) lines.push(`${r.running.length} conversation(s) have a running CLI (or were written to in the last seconds) and were left alone: fix each with accounts rc-repair <id> --stop-cli.`);
   if (!apply && files.length) lines.push('Add --apply to write the changes (a backup goes to accounts/rc-restore/backup first).');
-  emit({ ok: r.failed + r.deferred === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, running: r.running.length, failed: r.failed + r.deferred, unknown: r.unknown, files }, lines);
+  emit({ ok: r.failed + r.deferred === 0 && !r.unknown, command: 'rc-identity', apply, days, target: r.target, rewritten: r.changedFiles, rows: r.changed, historySuppression: r.hsRows ?? 0, running: r.running.length, failed: r.failed + r.deferred, unknown: r.unknown, files }, lines);
   return r.failed + r.deferred === 0 && !r.unknown ? 0 : 1;
 }
 

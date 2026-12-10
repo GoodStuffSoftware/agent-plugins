@@ -139,7 +139,7 @@ export function resolveAll() {
       '.deckhand-bus-token',
       '.deckhand-machine-oauth.json',
       'statsig/**',
-      // 0.9.5: the temp file of a transcript identity rewrite (renamed over the transcript within a second)
+      // 0.9.5: the temp file of a transcript identity rewrite (renamed over the transcript; on Windows, if the rename stays refused, written in place over it and then removed)
       '**/*.rcident.tmp',
       'shell-snapshots/**',
       // agent-companion working files change mid-copy and cause most sync.log errors

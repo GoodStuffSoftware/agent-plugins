@@ -15,7 +15,7 @@ import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
 
-const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"')];
+const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
 const lc = (s) => String(s ?? '').toLowerCase();
 export const p8 = (u) => (u ? String(u).slice(0, 8) : '(none)');
 
@@ -79,15 +79,59 @@ export function inspectBuffer(buf, t) {
       at = buf.indexOf(nd, e);
     }
   }
-  const rows = []; let cand = 0; let unparsable = 0;
+  const rows = []; let cand = 0; let unparsable = 0; let hs = 0;
   for (const s of [...spans.keys()].sort((x, y) => x - y)) {
     const e = spans.get(s); cand++;
     const cr = e > s && buf[e - 1] === 13;
     let o; try { o = JSON.parse(buf.toString('utf8', s, cr ? e - 1 : e)); } catch { unparsable++; continue; }
+    // 0.9.6: a history-suppression metadata row (no uuid, nothing chains to it) makes the CLI refuse the history backfill: the whole line goes
+    if (o && typeof o === 'object' && o.type === 'history-suppression') { hs++; rows.push({ start: s, end: e < buf.length ? e + 1 : e, changes: 0, del: true, bytes: Buffer.alloc(0) }); continue; }
     const changes = fixRow(o, t);
     if (changes) rows.push({ start: s, end: e, changes, bytes: Buffer.from(JSON.stringify(o) + (cr ? '\r' : ''), 'utf8') });
   }
-  return { rows, candidates: cand, unparsable };
+  return { rows, hs, candidates: cand, unparsable };
+}
+
+const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait available */ } };
+export const RENAME_BACKOFF_MS = [20, 50, 100, 200];
+const BUSY = new Set(['EPERM', 'EBUSY']);
+
+/**
+ * 0.9.6: put the finished temp file over the target. rename, retried a few times with short backoff when another process briefly holds the file
+ * (Windows EPERM/EBUSY); then, if the target still matches what was read (mtime and size), write the bytes in place over it (the backup exists) and
+ * remove the temp file. Returns 'rename' | 'in-place'; throws {code:'file-changed'} when the target changed, or the last error.
+ * Seams: o.renameFn, o.sleepFn, o.backoffMs.
+ */
+export function replaceFile(tmp, file, st0, o = {}) {
+  const rn = o.renameFn ?? renameSync; const sl = o.sleepFn ?? sleepSync;
+  const gaps = o.backoffMs ?? RENAME_BACKOFF_MS;
+  const unchanged = () => { const st = statSync(file); if (st.size !== st0.size || st.mtimeMs !== st0.mtimeMs) throw Object.assign(new Error('file-changed'), { code: 'file-changed' }); };
+  let err;
+  for (let i = 0; i <= gaps.length; i++) {
+    if (i > 0) unchanged();   // the holder may be a writer: never rename over a target that moved on
+    try { rn(tmp, file); return 'rename'; } catch (e) {
+      err = e;
+      if (!BUSY.has(e?.code)) throw e;
+      if (i < gaps.length) sl(gaps[i]);
+    }
+  }
+  const data = readFileSync(tmp);   // read first: the target check below is the last step before the file is opened (truncated)
+  unchanged();
+  const wr = o.writeFn ?? writeSync;
+  const put = () => {
+    const fd = openSync(file, 'w');
+    try { let p = 0; while (p < data.length) p += wr(fd, data, p, data.length - p); } finally { closeSync(fd); }
+  };
+  try { put(); } catch (e1) {
+    // the target was truncated by the open: one more full attempt, else keep the temp file (the finished content) and say so
+    try { put(); } catch {
+      throw Object.assign(new Error(`in-place write failed (${e1?.code ?? 'error'}); target may be truncated; finished copy kept at ${tmp}`), { code: 'in-place-failed', keepTmp: true, tmp });
+    }
+  }
+  try { utimesSync(file, st0.atime, st0.mtime); } catch { /* best effort */ }
+  void err;
+  try { unlinkSync(tmp); } catch { /* best effort */ }
+  return 'in-place';
 }
 
 /**
@@ -106,8 +150,8 @@ export function rewriteTranscript(file, t, o = {}) {
   const res = { status: 'unchanged', rows: 0, cli: p8(cli), cliFull: cli };
   let st0; let buf;
   try { st0 = statSync(file); buf = readFileSync(file); } catch (e) { return { ...res, status: 'unreadable', reason: String(e?.code ?? 'read').slice(0, 20) }; }
-  const { rows, unparsable } = inspectBuffer(buf, t);
-  res.rows = rows.length; res.unparsable = unparsable;
+  const { rows, hs, unparsable } = inspectBuffer(buf, t);
+  res.rows = rows.length - hs; res.hs = hs; res.unparsable = unparsable;
   if (!rows.length) return res;
   if (!o.apply) return { ...res, status: 'would-change', running: o.live ? o.live.has(cli) : null };
   if (o.live == null) return { ...res, status: 'refused-unknown' };
@@ -136,11 +180,20 @@ export function rewriteTranscript(file, t, o = {}) {
     o.beforeRename?.();
     const st1 = statSync(file);
     if (st1.size !== st0.size || st1.mtimeMs !== st0.mtimeMs) { unlinkSync(tmp); return { ...res, status: 'aborted', reason: 'file-changed' }; }
-    renameSync(tmp, file);
-    o.log?.(`rc-identity: ${res.cli}: ${rows.length} row(s) now name ${p8(t.acct)}/${p8(t.org)}`);
+    let how;
+    try { how = replaceFile(tmp, file, st0, o); } catch (e) {
+      if (e?.code === 'file-changed') { try { unlinkSync(tmp); } catch { /* none */ } return { ...res, status: 'aborted', reason: 'file-changed' }; }
+      throw e;
+    }
+    res.writePath = how;
+    o.log?.(`rc-identity: ${res.cli}: ${res.rows} row(s) now name ${p8(t.acct)}/${p8(t.org)}${hs ? `, ${hs} history-suppression row(s) removed` : ''} (${how})`);
     if (o.ctx && o.backupDir !== null) { try { pruneBackups(o.ctx, o.now ?? o.ctx.now()); } catch { /* best effort */ } }
     return { ...res, status: 'changed' };
   } catch (e) {
+    if (e?.keepTmp) {
+      o.log?.(`rc-identity: ${res.cli}: ${e.message}; the original is in the backup`);
+      return { ...res, status: 'error', reason: 'in-place-failed', damaged: true, tmp: e.tmp, backup: res.backup };
+    }
     try { unlinkSync(tmp); } catch { /* none */ }
     return { ...res, status: 'error', reason: String(e?.code ?? e?.message ?? 'error').slice(0, 40) };
   }
@@ -170,7 +223,7 @@ export const ID_RETRY_GAPS_MS = [60000, 300000, 1200000];
 
 export async function identityPass(ctx, o = {}) {
   const t = identityTarget(ctx, o.acct);
-  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false };
+  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, hsRows: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false };
   if (!t) return { ...out, reason: 'no-target' };
   const now = o.now ?? ctx.now();
   const procs = o.listProcs ? await o.listProcs() : null;
@@ -183,15 +236,15 @@ export async function identityPass(ctx, o = {}) {
     const fl = o.apply ? fails.get(f) : null;
     if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
     if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
-    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs });
+    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
     if (r.status === 'unchanged') { fails.delete(f); continue; }
-    out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, file: f });
-    if (r.status === 'changed') { out.changed += r.rows; out.changedFiles++; }
-    else if (r.status === 'refused-live' || r.status === 'refused-recent') out.running.push({ cli: r.cli, rows: r.rows });
-    else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows });
+    out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, writePath: r.writePath ?? null, file: f });
+    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; }
+    else if (r.status === 'refused-live' || r.status === 'refused-recent') out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
+    else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
     else if (r.status !== 'would-change') {
       if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
-        const n = (fails.get(f)?.n ?? 0) + 1;
+        const n = r.damaged ? MAX_ID_TRIES : (fails.get(f)?.n ?? 0) + 1;   // a half-written file is never retried (the finished copy is kept)
         const until = now + ID_RETRY_GAPS_MS[Math.min(n, ID_RETRY_GAPS_MS.length) - 1];
         fails.set(f, { n, until });
         if (n >= MAX_ID_TRIES) { out.gaveUp++; o.log?.(`rc-identity: ${r.cli}: gave up after ${n} tries (${r.reason ?? r.status}); left as is`); }
@@ -212,7 +265,7 @@ export function readIdentityDone(ctx) {
   const j = readJson(identityDoneFile(ctx), null);
   if (!j || typeof j !== 'object' || !Number.isFinite(j.at)) return null;
   const num = (v) => (Number.isFinite(v) ? v : 0);
-  return { acct: lc(j.acct), at: j.at, doneAt: Number.isFinite(j.doneAt) ? j.doneAt : null, changed: num(j.changed), changedFiles: num(j.changedFiles), failed: num(j.failed),
+  return { acct: lc(j.acct), at: j.at, doneAt: Number.isFinite(j.doneAt) ? j.doneAt : null, changed: num(j.changed), hsRows: num(j.hsRows), changedFiles: num(j.changedFiles), failed: num(j.failed),
     running: Array.isArray(j.running) ? j.running.filter((r) => r && typeof r.cli === 'string').map((r) => ({ cli: r.cli.slice(0, 8), rows: num(r.rows) })) : [] };
 }
 

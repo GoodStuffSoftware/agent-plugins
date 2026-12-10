@@ -122,7 +122,7 @@ export function cliIdentitySettings(cfg = {}) {
 
 /**
  * Transcript identity (0.9.5, accounts/transcript-identity.mjs): after a switch, conversations modified in the last `days` days (1-365, default 30) whose
- * CLI is not running are rewritten so their credential_org rows name the loaded account (else Remote Control links mint without history).
+ * CLI is not running are rewritten so their credential_org rows name the loaded account and their history-suppression rows are deleted (else Remote Control links mint without history).
  * `config rcIdentity.enabled true|false`, `config rcIdentity.days <n>`.
  */
 export const RC_IDENTITY_DEFAULTS = Object.freeze({ enabled: true, days: 30 });

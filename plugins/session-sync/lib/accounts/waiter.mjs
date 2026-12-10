@@ -582,7 +582,7 @@ export async function runWaiter(ctx, o = {}) {
           }
           return;
         }
-        const rec = { acct, at, doneAt: ctx.now(), changed: r.changed, changedFiles: r.changedFiles, failed: r.failed + (r.gaveUp ?? 0), running: r.running.map((x) => ({ cli: x.cli, rows: x.rows })) };
+        const rec = { acct, at, doneAt: ctx.now(), changed: r.changed, hsRows: r.hsRows ?? 0, changedFiles: r.changedFiles, failed: r.failed + (r.gaveUp ?? 0), running: r.running.map((x) => ({ cli: x.cli, rows: x.rows })) };
         if (r.gaveUp) o.log?.(`waiter: identity pass gave up on ${r.gaveUp} file(s) after ${MAX_ID_TRIES} tries each; run accounts rc-identity --apply after fixing the cause`);
         if (!writeIdentityDone(ctx, rec)) w.idPassFailUntil = clock() + SWEEP_FAIL_WAIT_MS;
         o.log?.(`waiter: identity pass done for ${acct.slice(0, 8)}: ${r.changedFiles} conversation(s) rewritten (${r.changed} row(s)), ${r.running.length} running CLI(s) left`);
