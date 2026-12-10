@@ -61,3 +61,20 @@ test('rc-identity --json and --to a prefix', () => {
   assert.equal(r2.status, 3);
   assert.equal(row(recent).organizationUuid, OB);
 });
+
+test('0.9.6 rc-identity counts history-suppression rows per file (text and --json), --apply deletes them', () => {
+  const { w, recent } = setup();
+  const hs = (c) => JSON.stringify({ type: 'history-suppression', sessionId: CLI1, cause: c, ts: 1 });
+  writeFileSync(recent, ['{"type":"user"}', cred(OA, A), hs('restored_owner_mismatch'), hs('migration'), '{"type":"assistant"}'].join('\n') + '\n');
+  const t = new Date(Date.now() - 86400_000); utimesSync(recent, t, t);
+  const j = JSON.parse(w.run(['accounts', 'rc-identity', '--json']).stdout);
+  const f1 = j.files.find((f) => f.cli === CLI1.slice(0, 8)); assert.equal(f1.historySuppression, 2); assert.equal(f1.rows, 0); assert.equal(j.historySuppression, 0, 'a dry run has changed nothing');
+  const txt = w.run(['accounts', 'rc-identity']).stdout;
+  assert.match(txt, /2 history-suppression row\(s\)/);
+  assert.equal(readFileSync(recent, 'utf8').split('\n').length, 6, 'dry run wrote nothing');
+  const a = w.run(['accounts', 'rc-identity', '--apply', '--json']);
+  assert.equal(a.status, 0, a.stderr + a.stdout);
+  const ja = JSON.parse(a.stdout);
+  assert.equal(ja.historySuppression, 2); assert.equal(ja.files.find((f) => f.cli === CLI1.slice(0, 8)).writePath, 'rename');
+  assert.equal(readFileSync(recent, 'utf8'), ['{"type":"user"}', cred(OA, A), '{"type":"assistant"}'].join('\n') + '\n');
+});

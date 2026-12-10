@@ -113,9 +113,10 @@ export async function rcRepair(ctx, o = {}) {
   // 0.9.5: the transcript's credential_org rows must name the loaded account, or the restarted CLI mints a link without history
   const idTarget = o.identity === false ? null : identityTarget(ctx, acct);
   if (o.dryRun) {
-    const idRows = idTarget ? rewriteTranscript(transcript, idTarget, { apply: false }).rows : 0;
-    return { ok: true, status: 'dry-run', ...base, identityRows: idRows, link: entry?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
-      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and append the clear line (last link ${entry?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).${idRows ? ` ${idRows} identity row(s) would be rewritten to the loaded account.` : ''}` };
+    const idDry = idTarget ? rewriteTranscript(transcript, idTarget, { apply: false }) : null;
+    const idRows = idDry?.rows ?? 0; const hsRows = idDry?.hs ?? 0;
+    return { ok: true, status: 'dry-run', ...base, identityRows: idRows, historySuppressionRows: hsRows, link: entry?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
+      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and append the clear line (last link ${entry?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).${idRows ? ` ${idRows} identity row(s) would be rewritten to the loaded account.` : ''}${hsRows ? ` ${hsRows} history-suppression row(s) would be deleted.` : ''}` };
   }
 
   // the lock is taken before the stop, so a held lock leaves the CLI running; a stop is always reported, whatever follows
@@ -145,11 +146,12 @@ export async function rcRepair(ctx, o = {}) {
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. Nothing else was written; run it again.`, { ...base, stopped, backup }); return; }
       }
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
+      const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
       appendClearLine(transcript, cli);
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
-      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows,
-        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
+      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, writePath: identity?.writePath ?? null,
+        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}${hsRows ? `; ${hsRows} history-suppression row(s) deleted` : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
     } catch (err) {
       result = refuse('failed', `The repair failed: ${String(err?.message ?? err).slice(0, 200)}${stopped.length ? ` (the CLI was already stopped, pid ${stopped.join(', ')})` : ''}.`, { ...base, stopped });
     }

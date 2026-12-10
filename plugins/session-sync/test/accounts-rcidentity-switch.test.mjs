@@ -128,3 +128,17 @@ test('W6 the Remote Control status line shows rewritten conversations and runnin
   const txt = formatRcNames({ ...base, identity: { ran: true, rewritten: 4, running: 2 } }).join('\n');
   assert.match(txt, /4 conversation\(s\) rewritten, 2 running CLI\(s\) left/);
 });
+
+const hsRow = (cause, extra = {}) => JSON.stringify({ type: 'history-suppression', sessionId: 'x', cause, ts: 1, ...extra });
+
+test('W7 0.9.6 the switch-time pass also deletes history-suppression rows (stopped conversation only)', async () => {
+  const w = world(); const a = transcript(w, 1); const b = transcript(w, 2);
+  const withHs = (tp) => writeFileSync(tp, [JSON.stringify({ type: 'user', message: 'hi' }), hsRow('restored_owner_mismatch', { vetoedAgainstAccountUuid: OLD }), hsRow('migration'), JSON.stringify({ type: 'assistant', message: 'yo' })].join('\n') + '\n');
+  withHs(a); withHs(b); setMtime(a, NOW - 3600_000); setMtime(b, NOW - 3600_000);
+  const beforeB = readFileSync(b, 'utf8');
+  await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running(cliOf(2)) });
+  assert.equal(readFileSync(a, 'utf8'), [JSON.stringify({ type: 'user', message: 'hi' }), JSON.stringify({ type: 'assistant', message: 'yo' })].join('\n') + '\n');
+  assert.equal(readFileSync(b, 'utf8'), beforeB, 'the running CLI is not touched');
+  const d = readIdentityDone(w.ctx);
+  assert.equal(d.changedFiles, 1); assert.equal(d.hsRows, 2);
+});
