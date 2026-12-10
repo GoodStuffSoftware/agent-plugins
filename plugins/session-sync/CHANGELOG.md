@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.5 - 2026-12-10
+
+### Added
+
+* **session-sync:** history no longer disappears from a Remote Control link after a switch. After a switch, conversations touched in the last 30 days that name the other account are rewritten to the loaded account (backup first); a conversation with a running CLI is listed and left.
+* **session-sync:** `accounts rc-identity [--to <account>] [--apply] [--json] [--days N]`, a dry run unless `--apply`.
+* **session-sync:** `accounts rc-repair <id> --stop-cli` also rewrites the identity rows (`--dry-run` shows the count).
+* **session-sync:** the settings `rcIdentity.enabled` (default `true`) and `rcIdentity.days` (default 30).
+* **session-sync:** `accounts status` and the after-switch report show how many conversations were rewritten and how many running CLIs were left.
+* **session-sync:** the identity rewrite is safe to repeat: a file that fails is retried at most 3 times with growing gaps then left, the backup is `<id>.identity.jsonl`, the temp file is unique, size-checked and excluded from sync, the file time is kept, files written in the last 15 s are treated as running, `rc-identity --apply` takes the accounts lock, and the target org is the loaded org folder (else the newest) of the account.
+
+### Tests
+
+* **session-sync:** `accounts-transcript-identity`, `accounts-rcidentity-repair`, `accounts-rcidentity-switch` and `accounts-rcidentity-cli`.
+
 ## 0.9.4 - 2026-12-10
 
 ### Added

@@ -60,7 +60,7 @@ test('the waiter step writes an early report at the switch, a final one after th
   const early = readPostSwitch(w.ctx);
   assert.equal(early.v, 1); assert.equal(early.sw, w.sw); assert.equal(early.stage, 'early');
   assert.equal(early.to, B.slice(0, 8)); assert.equal(early.from, A.slice(0, 8));
-  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'plugins', 'restore', 'sets', 'stale', 'sweep']);
+  assert.deepEqual(Object.keys(early.steps).sort(), ['artifacts', 'connectorCheck', 'localEntries', 'plugins', 'rcIdentity', 'restore', 'sets', 'stale', 'sweep']);
   assert.ok(early.steps.restore && 'known' in early.steps.restore);
   assert.equal(early.steps.sets.accounts.length, 2);
   assert.ok(early.steps.sets.accounts.every((a) => Array.isArray(a.names)), 'the connector names are in the report (the skill compares them)');
@@ -235,4 +235,16 @@ test('CLI from a copy of the plugin in a temp folder (no rpm path): the report, 
   assert.match(skill, /\$\{CLAUDE_PLUGIN_ROOT\}\/lib\/cli\.mjs" accounts after-switch/);
   assert.doesNotMatch(skill, /rpm[\\/]/);
   assert.match(skill, /^---\r?\ndescription: .*switched.*\r?\n---/s);
+});
+
+test('0.9.5 the report says how many conversations were rewritten and how many running CLIs were left', async () => {
+  const w = world({ switchedAgo: 2 * MIN });
+  const none = await buildReport(w.ctx, { now: w.now, queueDir: join(w.r.root, 'q') });
+  assert.deepEqual(none.steps.rcIdentity, { recorded: false, rewritten: 0, running: 0 });
+  assert.match(formatReport(none).join('\n'), /conversation identity.*not recorded for this switch/);
+  const { writeIdentityDone } = await import('../lib/accounts/transcript-identity.mjs');
+  assert.ok(writeIdentityDone(w.ctx, { acct: B, at: w.sw, doneAt: w.now, changed: 5, changedFiles: 3, failed: 0, running: [{ cli: 'abcdef12', rows: 2 }] }));
+  const rep = await buildReport(w.ctx, { now: w.now, queueDir: join(w.r.root, 'q') });
+  assert.deepEqual(rep.steps.rcIdentity, { recorded: true, rewritten: 3, running: 1 });
+  assert.match(formatReport(rep).join('\n'), /3 conversation\(s\) rewritten, 1 running CLI\(s\) left/);
 });

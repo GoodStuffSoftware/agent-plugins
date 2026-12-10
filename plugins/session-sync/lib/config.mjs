@@ -121,6 +121,19 @@ export function cliIdentitySettings(cfg = {}) {
 }
 
 /**
+ * Transcript identity (0.9.5, accounts/transcript-identity.mjs): after a switch, conversations modified in the last `days` days (1-365, default 30) whose
+ * CLI is not running are rewritten so their credential_org rows name the loaded account (else Remote Control links mint without history).
+ * `config rcIdentity.enabled true|false`, `config rcIdentity.days <n>`.
+ */
+export const RC_IDENTITY_DEFAULTS = Object.freeze({ enabled: true, days: 30 });
+export function rcIdentitySettings(cfg = {}) {
+  const raw = cfg?.rcIdentity && typeof cfg.rcIdentity === 'object' ? cfg.rcIdentity : {};
+  const days = Number(raw.days);
+  return { enabled: raw.enabled === undefined ? RC_IDENTITY_DEFAULTS.enabled : raw.enabled !== false,
+    days: Number.isFinite(days) && days >= 1 && days <= 365 ? Math.floor(days) : RC_IDENTITY_DEFAULTS.days };
+}
+
+/**
  * Cross-org first-prompt notice (0.5.28, accounts/crossorg.mjs): `prompt` is 'warn' (default: a one-time warning with the first prompt of a session that
  * last ran under the other account before the newest switch), 'block' (the same text blocks that prompt once; sending it again goes through) or 'off'.
  * `config crossOrg.prompt warn|block|off`.
@@ -218,6 +231,8 @@ export const DEFAULTS = Object.freeze({
   crossOrg: CROSS_ORG_DEFAULTS,
   // Keep the CLI's cached identity (`oauthAccount` of ~/.claude.json) in step with the app's account (see cliIdentitySettings; `config cliIdentity.align true|false`).
   cliIdentity: CLI_IDENTITY_DEFAULTS,
+  // Rewrite recent transcripts to name the loaded account after a switch (see rcIdentitySettings; `config rcIdentity.enabled|days`).
+  rcIdentity: RC_IDENTITY_DEFAULTS,
   // The one session-sync chat of this machine (see homeSettings; edit config.json: home.routing|pollSec|waitMaxMin).
   home: HOME_DEFAULTS,
   // The comment relay for artifacts this account cannot watch (see commentsSettings; `config comments.relay|pollMin|maxPollMin`).
@@ -235,6 +250,7 @@ export function loadConfig() {
   cfg.pluginMirror = pluginMirrorSettings(file);
   cfg.crossOrg = crossOrgSettings(file);
   cfg.cliIdentity = cliIdentitySettings(file);
+  cfg.rcIdentity = rcIdentitySettings(file);
   cfg.home = homeSettings(file);
   cfg.comments = commentsSettings(file);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
@@ -268,6 +284,7 @@ export function saveConfig(patch) {
   if (patch.home && typeof patch.home === 'object') next.home = { ...(current.home && typeof current.home === 'object' ? current.home : {}), ...patch.home };
   if (patch.comments && typeof patch.comments === 'object') next.comments = { ...(current.comments && typeof current.comments === 'object' ? current.comments : {}), ...patch.comments };
   if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
+  if (patch.rcIdentity && typeof patch.rcIdentity === 'object') next.rcIdentity = { ...(current.rcIdentity && typeof current.rcIdentity === 'object' ? current.rcIdentity : {}), ...patch.rcIdentity };
   if (patch.cliIdentity && typeof patch.cliIdentity === 'object') next.cliIdentity = { ...(current.cliIdentity && typeof current.cliIdentity === 'object' ? current.cliIdentity : {}), ...patch.cliIdentity };
   // Never persist derived fields
   delete next.remoteFrom;
@@ -328,6 +345,7 @@ export function describeConfig(cfg = loadConfig()) {
     pluginMirror: pluginMirrorSettings(cfg),
     crossOrg: crossOrgSettings(cfg),
     cliIdentity: cliIdentitySettings(cfg),
+    rcIdentity: rcIdentitySettings(cfg),
     home: homeSettings(cfg),
     comments: commentsSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
