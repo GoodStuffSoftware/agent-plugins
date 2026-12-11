@@ -193,8 +193,9 @@ export function bounceBeforeClear(file) {
 /**
  * 0.9.3: a link minted after the current sign-in with `noHistoryBackfill`, right after our own clear line (or as the first link), in a transcript
  * with no history-suppression line. claude.ai shows such a session as "Chat on <host>" and hides its earlier messages (CLI 2.1.341 after the
- * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it again does not help:
- * the next resume mints the same flag. Detect and report only. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
+ * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it blindly does not help
+ * (the next resume mints the same flag while the transcript names another sign-in). 0.9.10: it is cleared once per session when the transcript is clean
+ * (suppressedClearable); otherwise detected and reported. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
  * `fc` is a makeForeign check (its linkBounds dates the link). Returns `{at}` (ms, the earliest bound at or after the sign-in) or null.
  */
 export function suppressedMint(file, entry, cutoff, fc) {
