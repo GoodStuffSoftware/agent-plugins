@@ -13,7 +13,8 @@ import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, m
 import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
-import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords } from './rcrestore.mjs';
+import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords, eligible } from './rcrestore.mjs';
+import { writeTurnEndRequest } from './rcrepair.mjs';   // a cycle with rcrepair.mjs: each uses the other only inside functions
 import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
 
 const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
@@ -233,6 +234,7 @@ export async function identityPass(ctx, o = {}) {
   const dir = o.apply ? accPath(ctx, 'rc-restore', 'backup', stamp(now)) : null;
   const fails = o.failures instanceof Map ? o.failures : new Map();   // file -> {n, until}: a file that keeps failing is tried a few times with growing gaps, then left
   const days = o.days ?? 30;
+  let recs = null;
   const skipped = []; const settled = [];   // 0.9.7: files a CLI held (recorded as pending) and files fixed or already right (dropped from the pending list)
   for (const f of recentTranscripts(o.projects ?? defaultProjects(), o.days ?? 30, now)) {
     await new Promise((res) => setImmediate(res));
@@ -243,7 +245,21 @@ export async function identityPass(ctx, o = {}) {
     if (r.status === 'unchanged') { fails.delete(f); settled.push(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, writePath: r.writePath ?? null, file: f });
     if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; settled.push(f); }
-    else if (r.status === 'refused-live' || r.status === 'refused-recent') { out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) }); if (o.apply) skipped.push({ file: f, cli: r.cliFull, acct: t.acct, org: t.org }); }
+    else if (r.status === 'refused-live' || r.status === 'refused-recent') {
+      out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
+      if (o.apply) {
+        skipped.push({ file: f, cli: r.cliFull, acct: t.acct, org: t.org });
+        // 0.9.10: a live CLI with Remote Control on keeps minting history-suppressed links until its transcript is right: also queue the turn-end repair
+        // (stop at turn end, rewrite, clear, title rows), so the fix does not wait for the CLI to exit by itself. Only a CLI that is live, never a recent write.
+        if (r.status === 'refused-live' && o.turnEnd !== false) {
+          try {
+            if (!recs) { recs = new Map(); for (const g of accountRecords(ctx, t.acct)) if (g.rec.cliSessionId) recs.set(lc(g.rec.cliSessionId), g.rec); }
+            const rec = recs.get(r.cliFull);
+            if (rec && eligible(rec)) { writeTurnEndRequest(ctx, { cliSessionId: r.cliFull, session: rec.sessionId, force: true, now }); out.turnEndQueued = (out.turnEndQueued ?? 0) + 1; o.log?.(`rc-identity: ${r.cli}: Remote Control is on, turn-end repair queued`); }
+          } catch (e) { o.log?.(`rc-identity: ${r.cli}: turn-end repair not queued (${e?.message ?? e})`); }
+        }
+      }
+    }
     else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
     else if (r.status !== 'would-change') {
       if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
