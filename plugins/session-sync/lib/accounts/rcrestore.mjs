@@ -32,7 +32,8 @@ import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign } from './rclinks.mjs';
+import { makeForeign, suppressedClearedEntry, markSuppressedCleared } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
@@ -210,6 +211,21 @@ export function suppressedMint(file, entry, cutoff, fc) {
   scanBridgeEntries(file, (o) => { if (o.bridgeSessionId === entry.bridgeSessionId) return false; prev = o; return true; });
   if (prev && prev.bridgeSessionId) return null;   // a different link before it: a gone-bounce, not this
   return hasHistorySuppression(file) ? null : { at };
+}
+
+/**
+ * 0.9.10: may this suppressed-mint link be cleared now? Yes when the transcript names no other sign-in any more (0 foreign identity rows
+ * and no history-suppression row: a dry rewriteTranscript finds nothing to change) and the session's suppressed link was not cleared before
+ * (rclinks.mjs suppressedClearedEntry): the next resume then mints a history-allowed link titled from the transcript. A second suppressed
+ * mint of the same session is reported only. No identity target, or an unreadable file: not clearable.
+ */
+export function suppressedClearable(ctx, acct, file, cliSessionId) {
+  try {
+    if (suppressedClearedEntry(ctx, cliSessionId)) return false;
+    const t = identityTarget(ctx, acct);
+    if (!t) return false;
+    return rewriteTranscript(file, t).status === 'unchanged';
+  } catch { return false; }
 }
 
 /**
@@ -781,7 +797,12 @@ export function liveRelinkCandidates(ctx, o = {}) {
       if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
     }
     if (!why) {
-      if (b?.bridgeSessionId && b.noHistoryBackfill === true) out.guarded++;
+      if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
+        // 0.9.10: a suppressed mint whose transcript no longer names another sign-in is clearable, once (the live gate and the CLI check still apply)
+        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId)) {
+          out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why: 'suppressedMint', preSwitch: false, running: rec.isRunning === true });
+        } else out.guarded++;
+      }
       continue;
     }   // a noHistoryBackfill link that is no gone-bounce: left alone (isGoneBounce)
     // 0.5.12: was the link minted before the switch (another account, or before this sign-in began)? The switch sweep may clear such a link
@@ -901,7 +922,7 @@ export async function liveRelinkPass(ctx, o = {}) {
       if (live2.has(lc(c.cliSessionId))) { res.skippedLive++; mark(c, 'live'); continue; }
       try {
         const again = lastBridgeEntry(c.transcript);
-        if (!again || again.bridgeSessionId !== c.link || linkReason(scan.foreignCheck, again, c.transcript) === null) { res.stale++; mark(c, 'changed'); continue; }
+        if (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId) : linkReason(scan.foreignCheck, again, c.transcript) === null)) { res.stale++; mark(c, 'changed'); continue; }
         const m2 = statSync(c.transcript).mtimeMs;
         // 0.5.12: a pre-switch link inside a switch sweep is not held to the quiet window, but a transcript written since this pass first saw it (a CLI that
         // started meanwhile, a long batch) is: left for the next pass
@@ -910,6 +931,7 @@ export async function liveRelinkPass(ctx, o = {}) {
         copyFileSync(c.transcript, join(backupDir, `${c.cliSessionId}.jsonl`));
         appendClearLine(c.transcript, c.cliSessionId);
         appendTitleRows(c.transcript, c.cliSessionId, c.title);
+        if (c.why === 'suppressedMint') { try { markSuppressedCleared(ctx, c.cliSessionId, c.link, nowMs()); } catch { /* the ledger is a guard: a missing entry only allows one more clear */ } }
         written.push(c); res.cleared.push(summary(c)); mark(c, 'cleared');
       } catch (e) { res.failed++; mark(c, 'failed'); log(`rc-live: ${c.id}: relink FAILED ${e?.message ?? e}`); }
     }

@@ -372,3 +372,22 @@ export function makeForeign(ctx, acct, o = {}) {
   }
   return { foreign, classify, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
 }
+
+/* ------------------------------------------------------------------ 0.9.10: a suppressed mint is cleared at most once */
+
+/**
+ * The sessions whose `noHistoryBackfill` (suppressed-mint) link was cleared once: `led.suppressedCleared[<cliSessionId>] = {link, at (ISO)}`. Kept in
+ * the link ledger (rc-links.json) next to `links`, so it survives with it. A session is keyed, not only its link: the next mint is a different
+ * link, and a second suppressed mint of the same session is reported, never cleared again (one orphaned remote session per loop otherwise).
+ */
+export function suppressedClearedEntry(ctx, cliSessionId) {
+  const e = readLedger(ctx).suppressedCleared?.[lower(cliSessionId)];
+  return e && typeof e === 'object' ? e : null;
+}
+
+/** Record that the suppressed-mint link of a session was cleared. Atomic (tmp + rename); keeps the rest of the ledger. */
+export function markSuppressedCleared(ctx, cliSessionId, link, atMs) {
+  const led = readLedger(ctx);
+  led.suppressedCleared = { ...(led.suppressedCleared && typeof led.suppressedCleared === 'object' ? led.suppressedCleared : {}), [lower(cliSessionId)]: { link, at: new Date(atMs).toISOString() } };
+  writeJsonAtomic(ledgerFile(ctx), led);
+}

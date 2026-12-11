@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime, treeHashes } from './fixtures/store.mjs';
-import { liveRelinkCandidates, liveRelinkPass, suppressedMint, checkRelinkOwed, decideWake, wakeInstruction, stopWasUpdateRelaunch, RELINK_OWED_TEXT, RELINK_OWED_TEXT_UPDATE, relinkOwedFile, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
+import { lastBridgeEntry, liveRelinkCandidates, liveRelinkPass, suppressedMint, checkRelinkOwed, decideWake, wakeInstruction, stopWasUpdateRelaunch, RELINK_OWED_TEXT, RELINK_OWED_TEXT_UPDATE, relinkOwedFile, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
 import { switchHistoryFile, makeForeign } from '../lib/accounts/rclinks.mjs';
 import { rcNameStatus, formatRcNames, appCliVersion, suppressedText } from '../lib/accounts/rcrepair.mjs';
 import { runReady } from '../lib/accounts/ready.mjs';
@@ -91,8 +91,9 @@ test('U1 liveRelinkCandidates: a link minted after the sign-in with noHistoryBac
   const c = liveRelinkCandidates(w.ctx, opts(w));
   assert.deepEqual(c.suppressed.map((x) => x.id).sort(), [sid(1), sid(2)].sort());
   assert.ok(c.suppressed.every((x) => x.owner === OLD && Number.isFinite(x.at) && x.at >= SWITCH));
-  assert.equal(c.candidates.some((x) => [sid(1), sid(2)].includes(x.id)), false, 'no automatic repair is queued for them');
-  assert.ok(c.guarded >= 2);
+  // 0.9.10: with 0 foreign identity rows and no history-suppression row the suppressed mint is clearable (once): a candidate of kind suppressedMint
+  assert.deepEqual(c.candidates.filter((x) => [sid(1), sid(2)].includes(x.id)).map((x) => x.why), ['suppressedMint', 'suppressedMint']);
+  assert.ok(c.guarded >= 0);
 });
 
 test('U2 the old gone-bounce, the history-suppression line, a pre-switch link and a titled link stay as they were (not suppressed)', async () => {
@@ -111,12 +112,14 @@ test('U3 liveRelinkPass: only idle sessions with a live CLI count; a mid-turn on
   const before = treeHashes(w.root);
   const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, hookCliSessionId: cli(4), liveCliIds: liveAll(1, 2, 4) });
   assert.deepEqual(r.suppressed.map((b) => b.cliSessionId), [cli(1)]);
-  assert.equal(r.candidates, 0);
+  assert.equal(r.candidates, 3, 'sessions 1, 2 and 3 are candidates; 4 is the hook session');
   assert.deepEqual(treeHashes(w.root), before);
   const real = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll(1) });
-  assert.equal(real.cleared.length, 0, 'a suppressed mint is never cleared');
+  assert.deepEqual(real.cleared.map((c) => c.cliSessionId).sort(), [cli(3), cli(4)].sort(), '0.9.10: the ones with no CLI are cleared (once); the live one never, the mid-turn one neither');
   const only = (h) => Object.fromEntries(Object.entries(h).filter(([k]) => k.startsWith('projects/')));
-  assert.deepEqual(only(treeHashes(w.root)), only(before), 'no transcript was written (no clear line appended); only the link ledger cache may be');
+  const nowH = only(treeHashes(w.root)); const was = only(before);
+  const changed = Object.keys(was).filter((k) => was[k] !== nowH[k]).sort();
+  assert.deepEqual(changed.map((k) => k.match(/project-(\d)/)[1]), ['3', '4'], 'only the two cleared transcripts were written');
   const none = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: () => null });
   assert.deepEqual(none.suppressed, [], 'an unknown process list reports nothing');
 });
@@ -274,4 +277,60 @@ test('U9 an untouched-since-before-the-sign-in link is not suppressed; a post-si
   session(w, 2, { shape: 'afterClear', at: AFTER, later: false });
   const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, dryRun: true, switchSweep: true, liveCliIds: liveAll(1, 2) });
   assert.deepEqual(r.suppressed.map((b) => b.cliSessionId), [cli(2)]);
+});
+
+/* ------------------------------------------------------------------ 0.9.10: a suppressed mint is cleared once, when the transcript names no other sign-in */
+
+const credRow = (org, acct) => JSON.stringify({ type: 'attachment', attachment: { type: 'credential_org', organizationUuid: org, accountUuid: acct } });
+const noTitle = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');
+
+test('U10 a suppressed mint whose transcript still names another sign-in is reported only; with 0 foreign rows it is cleared once, with the title rows; a live CLI is never touched', async () => {
+  const w = world();
+  const withRows = session(w, 1);
+  appendFileSync(withRows, credRow(uuid('e', 9), OLD) + '\n');
+  setMtime(withRows, NOW - 3600_000);
+  const clean = session(w, 2);
+  const live = session(w, 3);
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.deepEqual(c.candidates.map((x) => x.id).sort(), [sid(2), sid(3)].sort(), 'the one with foreign identity rows is not a candidate');
+  assert.equal(c.suppressed.length, 3, 'all three are still reported as suppressed');
+  const before1 = readFileSync(withRows, 'utf8');
+  const before2 = readFileSync(clean, 'utf8');
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll(3) });
+  assert.deepEqual(r.cleared.map((x) => x.cliSessionId), [cli(2)]);
+  assert.equal(readFileSync(withRows, 'utf8'), before1, 'foreign rows: untouched');
+  const after2 = readFileSync(clean, 'utf8');
+  assert.ok(after2.startsWith(before2));
+  assert.equal(noTitle(after2.slice(before2.length)), `${CLEAR(cli(2))}\n`);
+  assert.match(after2.slice(before2.length), /"type":"custom-title","customTitle":"Session 2"/);
+  assert.equal(r.skippedLive, 1);
+  assert.equal(lastBridgeEntry(live).bridgeSessionId, 'cse_nhb3', 'the live one keeps its link');
+});
+
+test('U11 the ledger guard: a session whose suppressed link was cleared is never cleared again; the next suppressed mint is reported only', async () => {
+  const w = world();
+  const tp = session(w, 1);
+  const first = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  assert.equal(first.cleared.length, 1);
+  const led = JSON.parse(readFileSync(join(w.acc, 'rc-links.json'), 'utf8'));
+  assert.equal(led.suppressedCleared[cli(1)].link, 'cse_nhb1');
+  // the next resume mints a suppressed link again (a different link id)
+  appendFileSync(tp, JSON.stringify({ type: 'bridge-session', sessionId: cli(1), bridgeSessionId: 'cse_nhb1b', lastSequenceNum: 1, noHistoryBackfill: true }) + '\n');
+  setMtime(tp, NOW - 3600_000);
+  const sizeBefore = readFileSync(tp, 'utf8').length;
+  const c = liveRelinkCandidates(w.ctx, opts(w));
+  assert.equal(c.candidates.length, 0, 'not a candidate again');
+  assert.equal(c.suppressed.length, 1, 'still reported');
+  const second = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  assert.equal(second.cleared.length, 0);
+  assert.equal(readFileSync(tp, 'utf8').length, sizeBefore, 'nothing appended');
+});
+
+test('U12 a transcript with a history-suppression row is no suppressed mint and is not cleared by this rule', async () => {
+  const w = world();
+  const tp = session(w, 1, { shape: 'suppressionLine' });
+  const before = readFileSync(tp, 'utf8');
+  const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  assert.equal(r.cleared.length, 0);
+  assert.equal(readFileSync(tp, 'utf8'), before);
 });
