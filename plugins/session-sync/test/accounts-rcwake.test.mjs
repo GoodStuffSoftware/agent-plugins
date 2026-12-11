@@ -223,7 +223,7 @@ test('O6 rcQuitStep drops the record when it settles the relink (and when nothin
   assert.equal(r.ran, true);
   assert.equal(r.res.relinked, 1);
   assert.equal(existsSync(relinkOwedFile(w.ctx)), false, 'relinked: the record is gone');
-  assert.match(readFileSync(tp, 'utf8'), /"bridgeSessionId":"","lastSequenceNum":0\}\n$/);
+  assert.match(readFileSync(tp, 'utf8').replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, ''), /"bridgeSessionId":"","lastSequenceNum":0\}\n$/);
   // a refused step (the app is running) keeps it
   writeFileSync(tp, `${JSON.stringify({ type: 'bridge-session', sessionId: sid(1), bridgeSessionId: 'cse_prev', lastSequenceNum: 3 })}\n${JSON.stringify({ type: 'bridge-session', sessionId: sid(1), bridgeSessionId: 'cse_x', noHistoryBackfill: true })}\n`);
   writeFileSync(relinkOwedFile(w.ctx), JSON.stringify({ v: 1, count: 1, notified: true }));

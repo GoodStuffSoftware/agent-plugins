@@ -254,12 +254,12 @@ test('S12 a noHistoryBackfill link after a different link is cleared; after a cl
   const first = session(w, 3, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z' });
   const tainted = session(w, 4, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'], suppress: true });
   const r = await sweep(w);
-  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]), [[sid(1), 'noHistoryBackfill']]);
-  assert.equal(r.guarded, 3);
+  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'suppressedMint'], [sid(3), 'suppressedMint']].sort(), '0.9.10: a clean suppressed mint is cleared once');
+  assert.equal(r.guarded, 1);
   assert.equal(lastBridgeEntry(bounce).bridgeSessionId, '');
-  assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(tainted).bridgeSessionId, 'cse_nhb');
-  assert.equal(lastBridgeEntry(first).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(first).bridgeSessionId, '');
 });
 
 test('S13 isGoneBounce ignores repeats of the link itself (the CLI re-appends the pointer every turn)', () => {

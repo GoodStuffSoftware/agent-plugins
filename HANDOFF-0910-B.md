@@ -19,7 +19,7 @@ Branch fix/session-sync-0910-rc-title. Merged origin/main (no rebase).
 ## Tests
 - accounts-rcsuppressed: 16 pass (U10 foreign rows report-only + clear once + title rows + live untouched; U11 ledger guard; U12 history-suppression row).
 - accounts-rcidentity-switch: 9 pass (W9 queue only for live + RC on).
-- Stage A files after fix: see final report. Full suite and sync-plugins --check: see final report.
+- Stage A files after fix: 144 tests, all pass. Full suite (once, via the queue): 1341 tests, 1334 pass, 5 fail, all old exact-content assertions (logontask L1/L4b/L24, rcwake O6, rcsweep S12), fixed in the tests only (title-row strip; S12 now expects the clean suppressed mints cleared as suppressedMint). Those 3 files re-run: 81 pass. sync-plugins --check: in sync.
 
 ## Notes for stage C
 - Not done: 4a (rcTitleStatus, formatRcNames line), version bump (0.9.10 is used in comments), CHANGELOG, README/SKILL text (the 0.9.3 "reported, never cleared" wording in docs and in the `suppressedText` output is now partly stale), PR.
