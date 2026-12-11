@@ -609,7 +609,7 @@ export function readLaunchOutcome(logFile, sinceMs) {
 
 /* ------------------------------------------------------------------ the wake hook */
 
-export const WAKE_MESSAGE = 'Remote Control reconnect after the Claude app restart. No action needed: reply with the single word ok. Do not run any tools or resume any work.';
+export const WAKE_MESSAGE = 'Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more.';
 
 /** The one-time instruction a session's agent gets on its first real prompt after an app restart. */
 export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wakeMax, relinkOwed = false, updateRelaunch = false } = {}) {
