@@ -30,6 +30,7 @@ const T2 = Date.parse('2026-11-20T18:09:00Z');      // the current sign-in began
 const NOW = Date.parse('2026-11-20T20:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
 const CLEAR = (cli) => `{"type":"bridge-session","sessionId":"${cli}","bridgeSessionId":"","lastSequenceNum":0}`;
+const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, "");   // 0.9.10: a clear line is followed by the title rows
 const cli = (n) => uuid('d', n);
 const sid = (n) => `local_${uuid('c', n)}`;
 const keyOf = (n) => `C:\\synthetic\\project-${n}`.replace(/[^a-zA-Z0-9]/g, '-');
@@ -89,7 +90,7 @@ test('S1 after an A to B to A round trip a link minted under A BEFORE the round 
   assert.equal(lastBridgeEntry(dead).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(mid).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(fresh).bridgeSessionId, 'cse_fresh');
-  assert.ok(readFileSync(dead, 'utf8').endsWith(`${CLEAR(cli(1))}\n`));
+  assert.ok(noTitle(readFileSync(dead, "utf8")).endsWith(`${CLEAR(cli(1))}\n`));
 });
 
 test('S2 an undatable link (no timestamp near it) is stale only when the transcript mtime predates the sign-in', async () => {
@@ -253,12 +254,12 @@ test('S12 a noHistoryBackfill link after a different link is cleared; after a cl
   const first = session(w, 3, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z' });
   const tainted = session(w, 4, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'], suppress: true });
   const r = await sweep(w);
-  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]), [[sid(1), 'noHistoryBackfill']]);
-  assert.equal(r.guarded, 3);
+  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'suppressedMint'], [sid(3), 'suppressedMint']].sort(), '0.9.10: a clean suppressed mint is cleared once');
+  assert.equal(r.guarded, 1);
   assert.equal(lastBridgeEntry(bounce).bridgeSessionId, '');
-  assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(tainted).bridgeSessionId, 'cse_nhb');
-  assert.equal(lastBridgeEntry(first).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(first).bridgeSessionId, '');
 });
 
 test('S13 isGoneBounce ignores repeats of the link itself (the CLI re-appends the pointer every turn)', () => {
@@ -299,7 +300,7 @@ test('S15 the real run backs each transcript up byte for byte, appends exactly t
   const r = await sweep(w);
   assert.equal(r.cleared.length, 1);
   const after = readFileSync(tp, 'utf8');
-  assert.equal(after.slice(before.length), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(after.slice(before.length)), `${CLEAR(cli(1))}\n`);
   const dirs = backups(w);
   assert.equal(dirs.length, 1);
   assert.equal(readFileSync(join(w.acc, 'rc-restore', 'backup', dirs[0], `${cli(1)}.jsonl`), 'utf8'), before);
@@ -424,7 +425,7 @@ test('T6 the helper waits, stops that session\'s CLI, clears the link after a ba
   assert.equal(r.result.status, 'cleared');
   assert.deepEqual(waits[0], 2000, 'it waits about 2 s first');
   assert.deepEqual(p.st.stopped, [111], 'only that session\'s CLI');
-  assert.equal(readFileSync(tp, 'utf8').slice(before.length), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(readFileSync(tp, "utf8").slice(before.length)), `${CLEAR(cli(1))}\n`);
   assert.equal(backups(w).length, 1);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.ok(logs.some((l) => /cleared/.test(l)), logs.join('\n'));
@@ -513,8 +514,8 @@ test('T11 two helpers end at once and contend for the accounts lock: the one ref
   assert.equal(b.result.status, 'cleared', JSON.stringify(b.result));
   assert.ok(logs.some((l) => /the accounts lock was busy/.test(l)), logs.join('\n'));
   assert.ok(waits.includes(1000), `a lock retry waited with the first backoff: ${waits}`);
-  assert.equal(readFileSync(t1, 'utf8').slice(b1.length), `${CLEAR(cli(1))}\n`);
-  assert.equal(readFileSync(t2, 'utf8').slice(b2.length), `${CLEAR(cli(2))}\n`);
+  assert.equal(noTitle(readFileSync(t1, "utf8").slice(b1.length)), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(readFileSync(t2, "utf8").slice(b2.length)), `${CLEAR(cli(2))}\n`);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(2))), false);
 });

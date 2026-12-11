@@ -11,7 +11,7 @@ import {
   makeRoot, addFolder, putRecord, uuid, readRecord, inoOf, nlinkOf, recordName,
 } from './fixtures/store.mjs';
 import {
-  rcPlan, applyPlan, rcQuitStep, eligible, needsRelink, lastBridgeEntry, appendClearLine, writeRecordInPlace, markerAge,
+  rcPlan, applyPlan, rcQuitStep, eligible, needsRelink, lastBridgeEntry, appendClearLine, appendTitleRows, writeRecordInPlace, markerAge,
   findTranscript, readLaunchOutcome, rcSettings, rcDoneText, RC_DEFAULTS, MARKER_REFRESH_MS, MARKER_FRESH_MS, MAX_RESTORE, DAY_MS,
   pruneBackups, BACKUP_KEEP_MS,
 } from '../lib/accounts/rcrestore.mjs';
@@ -111,7 +111,8 @@ test('R4 apply: the clearing line is the CLI\'s own, appended once, after a back
   const after = readFileSync(s.tp, 'utf8');
   assert.ok(after.startsWith(before), 'only an append');
   const added = after.slice(before.length);
-  assert.equal(added, `{"type":"bridge-session","sessionId":"${uuid('d', 1)}","bridgeSessionId":"","lastSequenceNum":0}\n`);
+  const noTitle = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');   // 0.9.10: a clear line is followed by the title rows
+  assert.equal(noTitle(added), `{"type":"bridge-session","sessionId":"${uuid('d', 1)}","bridgeSessionId":"","lastSequenceNum":0}\n`);
   assert.equal(lastBridgeEntry(s.tp).bridgeSessionId, '');
   // the backup is the file as it was
   const backups = readdirSync(join(w.acc, 'rc-restore', 'backup')).map((d) => join(w.acc, 'rc-restore', 'backup', d, `${uuid('d', 1)}.jsonl`));
@@ -423,4 +424,66 @@ test('S2 rcSettings wakeMax: default 4, 1 to 50, a bad value falls back', () => 
   assert.equal(rcSettings({ rcRestore: { wakeMax: 51 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 2.5 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 'many' } }).wakeMax, 4);
+});
+
+/* ------------------------------------------------------------------ 0.9.10: the title rows that go with a clear line */
+
+test('T1 appendTitleRows adds custom-title and agent-name rows when the tail has no row for the title; earlier bytes are untouched', () => {
+  const w = world();
+  const f = join(w.root, 'title.jsonl');
+  const head = '{"type":"user"}\n{"type":"agent-name","agentName":"Old name","sessionId":"x"}\n{"type":"assistant"}\n';
+  writeFileSync(f, head);
+  const added = appendTitleRows(f, uuid('d', 1), 'Desk "title"');
+  assert.equal(added.length, 2);
+  const text = readFileSync(f, 'utf8');
+  assert.ok(text.startsWith(head), 'earlier bytes are never touched');
+  const rows = text.slice(head.length).trimEnd().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(rows, [
+    { type: 'custom-title', customTitle: 'Desk "title"', sessionId: uuid('d', 1) },
+    { type: 'agent-name', agentName: 'Desk "title"', sessionId: uuid('d', 1) },
+  ]);
+});
+
+test('T2 appendTitleRows does nothing when the tail already holds the title, or the title is empty', () => {
+  const w = world();
+  const f = join(w.root, 'title2.jsonl');
+  const body = '{"type":"user"}\n{"type":"custom-title","customTitle":"Same","sessionId":"x"}\n{"type":"assistant"}\n';
+  writeFileSync(f, body);
+  assert.deepEqual(appendTitleRows(f, uuid('d', 1), 'Same'), []);
+  assert.deepEqual(appendTitleRows(f, uuid('d', 1), ''), []);
+  assert.deepEqual(appendTitleRows(f, uuid('d', 1), undefined), []);
+  assert.equal(readFileSync(f, 'utf8'), body);
+});
+
+test('T2b appendTitleRows: a newer custom-title in the tail (a rename the app has not synced) wins over the record title and is not reset', () => {
+  const w = world();
+  const f = join(w.root, 'title2b.jsonl');
+  const body = '{"type":"custom-title","customTitle":"First","sessionId":"x"}\n{"type":"user"}\n{"type":"custom-title","customTitle":"Renamed in CLI","sessionId":"x"}\n{"type":"assistant"}\n';
+  writeFileSync(f, body);
+  assert.deepEqual(appendTitleRows(f, uuid('d', 1), 'Record title'), []);
+  assert.equal(readFileSync(f, 'utf8'), body, 'no row resets the title to the record title');
+});
+
+test('T3 appendTitleRows keeps CRLF and adds the missing final newline; a title row beyond the last 64 KB does not count', () => {
+  const w = world();
+  const f = join(w.root, 'title3.jsonl');
+  writeFileSync(f, '{"type":"user"}\r\n{"type":"assistant"}');
+  appendTitleRows(f, uuid('d', 1), 'T');
+  assert.equal(readFileSync(f, 'utf8'), `{"type":"user"}\r\n{"type":"assistant"}\r\n{"type":"custom-title","customTitle":"T","sessionId":"${uuid('d', 1)}"}\r\n{"type":"agent-name","agentName":"T","sessionId":"${uuid('d', 1)}"}\r\n`);
+  const g = join(w.root, 'title4.jsonl');
+  writeFileSync(g, '{"type":"custom-title","customTitle":"Far","sessionId":"x"}\n' + `{"type":"assistant","m":"${'x'.repeat(70000)}"}\n`);
+  assert.equal(appendTitleRows(g, uuid('d', 1), 'Far').length, 2, 'the tail window is 64 KB');
+});
+
+test('T4 applyPlan appends the title rows after the clear line, from the record title', () => {
+  const w = world();
+  const s = session(w, 1, { bridge: STALE, rec: { title: 'Desktop name' } });
+  const plan = rcPlan(w.ctx, { projects: w.projects });
+  const res = applyPlan(w.ctx, plan, { stopped: () => true });
+  assert.equal(res.relinked, 1);
+  const lines = readFileSync(s.tp, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+  const n = lines.length;
+  assert.equal(lines[n - 3].type, 'bridge-session'); assert.equal(lines[n - 3].bridgeSessionId, '');
+  assert.deepEqual([lines[n - 2].type, lines[n - 2].customTitle], ['custom-title', 'Desktop name']);
+  assert.deepEqual([lines[n - 1].type, lines[n - 1].agentName], ['agent-name', 'Desktop name']);
 });

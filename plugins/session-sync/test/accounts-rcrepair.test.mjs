@@ -16,6 +16,7 @@ const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
 const NOW = Date.parse('2026-11-18T15:00:00Z');
 const CLEAR = (cli) => `{"type":"bridge-session","sessionId":"${cli}","bridgeSessionId":"","lastSequenceNum":0}`;
+const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, "");   // 0.9.10: a clear line is followed by the title rows
 const cli = (n) => uuid('d', n);
 const sid = (n) => `local_${uuid('c', n)}`;
 const keyOf = (n) => `C:\\synthetic\\project-${n}`.replace(/[^a-zA-Z0-9]/g, '-');
@@ -82,7 +83,7 @@ test('R3 --stop-cli stops only the pids of that conversation, re-checks, backs u
   const ok = await run(w, sid(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true });
   assert.equal(ok.status, 'cleared'); assert.deepEqual(p2.st.stopped, [4242]);
   assert.deepEqual(p2.st.list.map((x) => x.pid), [4243], 'the other conversation keeps its CLI');
-  assert.equal(readFileSync(tp, 'utf8'), before + CLEAR(cli(1)) + '\n');
+  assert.equal(noTitle(readFileSync(tp, "utf8")), before + CLEAR(cli(1)) + '\n');
   assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
   const dir = join(w.acc, 'rc-restore', 'backup', backups(w)[0]);
   assert.equal(readFileSync(join(dir, `${cli(1)}.jsonl`), 'utf8'), before);
@@ -145,7 +146,7 @@ test('R9 a transcript without a trailing newline gets one before the clear line'
   const p = procs([]);
   const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids });
   assert.equal(r.status, 'cleared');
-  assert.equal(readFileSync(tp, 'utf8'), before + '\n' + CLEAR(cli(1)) + '\n');
+  assert.equal(noTitle(readFileSync(tp, "utf8")), before + '\n' + CLEAR(cli(1)) + '\n');
   assert.equal(readFileSync(join(w.acc, 'rc-restore', 'backup', backups(w)[0], `${cli(1)}.jsonl`), 'utf8'), before);
 });
 
@@ -169,4 +170,21 @@ test('R11 parseCliProcs keeps pids and ids only; an unreadable line or a missing
   const done = stopPids([11, 0, 12], { spawnSyncFn: (cmd, args, opts) => { calls.push([cmd, args, opts.windowsHide]); return { status: 0 }; } });
   assert.deepEqual(done, [11, 12]);
   assert.deepEqual(calls.map((c) => [c[1][1], c[2]]), [['11', true], ['12', true]]);
+});
+
+test('R12 0.9.10: --stop-cli order is rewrite identity rows, clear the link, add the title rows', async () => {
+  const w = world(); const tp = session(w, 1);
+  const cred = (org, acct) => JSON.stringify({ type: 'attachment', attachment: { type: 'credential_org', organizationUuid: org, accountUuid: acct } });
+  const lines = readFileSync(tp, 'utf8').split('\n');
+  lines.splice(1, 0, cred(uuid('e', 1), uuid('e', 2)));
+  writeFileSync(tp, lines.join('\n'));
+  const p = procs([proc(4242, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true });
+  assert.equal(r.status, 'cleared'); assert.equal(r.identityRows, 1);
+  const rows = readFileSync(tp, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+  assert.equal(rows.find((x) => x.attachment?.type === 'credential_org').attachment.accountUuid, ME, 'the identity row names the loaded account');
+  const n = rows.length;
+  assert.deepEqual([rows[n - 3].type, rows[n - 3].bridgeSessionId], ['bridge-session', '']);
+  assert.deepEqual([rows[n - 2].type, rows[n - 2].customTitle], ['custom-title', 'Session 1']);
+  assert.deepEqual([rows[n - 1].type, rows[n - 1].agentName], ['agent-name', 'Session 1']);
 });

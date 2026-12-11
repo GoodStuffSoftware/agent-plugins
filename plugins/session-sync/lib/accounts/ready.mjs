@@ -309,6 +309,7 @@ export async function runReady(ctx, o = {}) {
   let rc = null;
   try { rc = await deps.rcNames(ctx, { ...(o.rc ?? {}), appRunning: app.running, now }); } catch (e) { rc = { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
   if (rc?.sweepAttention ?? rc?.attention) why('rc-sweep-missing', `Remote Control names: ${rc.sweepWhy ?? rc.attentionWhy}`);
+  if (rc?.titleSuspectCount > 0) warn('rc-title-suspect', `Remote Control title not from the session: ${rc.titleSuspect.slice(0, 5).map((t) => `"${t.title || t.id}"${t.queued ? ' (fix queued)' : ''}`).join(', ')}${rc.titleSuspectCount > 5 ? `, and ${rc.titleSuspectCount - 5} more` : ''} (link minted without history)`);   // 0.9.10: a warning, never a NO-GO
   if (rc?.suppressedCount > 0) warn('rc-names-suppressed', `Remote Control names: ${rc.attentionWhy}`);   // 0.9.3: "Chat on <host>" sessions: reported, never a NO-GO
 
   // 6 (0.5.21): the connectors the loaded account has and the target lacks (from the app's refresh log, not from copied records)

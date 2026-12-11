@@ -20,13 +20,13 @@ import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS } from './rcrestore.mjs';
-import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
+import { accountRecords, bySession, eligible, hasHistorySuppression, findTranscript, lastBridgeEntry, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS, isGoneBounce, suppressedMint, suppressedClearable } from './rcrestore.mjs';
+import { makeForeign, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
 import { identityTarget, rewriteTranscript, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
-import { pendingCount, dropPending } from './identity-pending.mjs';
+import { pendingCount, dropPending, readPending } from './identity-pending.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -150,6 +150,7 @@ export async function rcRepair(ctx, o = {}) {
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
       appendClearLine(transcript, cli);
+      appendTitleRows(transcript, cli, rec.title);   // 0.9.10: order is rewrite, clear, title rows; the next mint reads the title from the tail
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
       result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, writePath: identity?.writePath ?? null,
@@ -363,7 +364,7 @@ export function appCliVersion(ctx, o = {}) {
  *                 the repair for the end of that session's turn is on file (rc-turn-end/<cli id>.json)
  *   staleLeft     sessions with a stale or foreign link and no live CLI: they would come back with a random name on the next resume (the sweep clears them)
  *   suppressed    (0.9.3) sessions whose live CLI minted a link with history hidden right after the sign-in: claude.ai names them "Chat on <host>".
- *                 Reported only: clearing the link does not help (the next resume mints the same flag). suppressedCount, suppressedOwner (the newest
+ *                 Reported by every status (0.9.10: the live relink clears such a link once per session when the transcript no longer names another sign-in and its CLI is gone or idle; a live CLI's link is still only reported). suppressedCount, suppressedOwner (the newest
  *                 link's owner, 8 chars), cliVersion (the app's CLI), host
  *   spawnPending  sessions started from claude.ai under another account, waiting for the spawn fix
  *   sweep         the switch sweep of the current sign-in: ran (first pass finished), when, and the second pass
@@ -373,7 +374,7 @@ export function appCliVersion(ctx, o = {}) {
 export async function rcNameStatus(ctx, o = {}) {
   const now = o.now ?? ctx.now();
   const out = { checked: false, acct: null, switchAt: null, randomNamed: [], randomNamedCount: 0, queuedCount: 0, staleLeft: 0, liveUnknown: false,
-    spawnPending: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, identity: { ran: false, rewritten: 0, running: 0 }, identityPending: 0, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
+    spawnPending: 0, titleSuspect: [], titleSuspectCount: 0, titleUnfixableCount: 0, suppressed: [], suppressedCount: 0, suppressedOwner: null, cliVersion: null, host: null, sweepAttention: false, identity: { ran: false, rewritten: 0, running: 0 }, identityPending: 0, sweep: { ran: false, startedAt: null, firstDoneAt: null, secondDoneAt: null }, attention: false, attentionWhy: null };
   try {
     const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
     out.acct = acct ? String(acct).slice(0, 8) : null;
@@ -387,6 +388,8 @@ export async function rcNameStatus(ctx, o = {}) {
     out.sweep = { ran, startedAt: mine && done.startedAt ? new Date(done.startedAt).toISOString() : null,
       firstDoneAt: mine && done.firstDoneAt ? new Date(done.firstDoneAt).toISOString() : null, secondDoneAt: mine && done.secondDoneAt ? new Date(done.secondDoneAt).toISOString() : null };
     try { const id = readIdentityDone(ctx); if (sw !== null && identityRanFor(id, acct, sw)) out.identity = { ran: true, rewritten: id.changedFiles, running: id.running.length }; } catch { /* a status line never fails the report */ }
+    let titleStat = null;
+    try { titleStat = rcTitleStatus(ctx, { acct, now, projects: o.projects }); out.titleSuspect = titleStat.suspects; out.titleSuspectCount = titleStat.suspects.length; out.titleUnfixableCount = titleStat.unfixable.length; } catch { /* a status line never fails the report */ }
     try { out.spawnPending = spawnStatus(ctx, { acct }).pending.length; } catch { /* a status line never fails the report */ }
     const res = await liveRelinkPass(ctx, { dryRun: true, all: true, acct, now, projects: o.projects, rcLog: o.rcLog, cimTimeoutMs: o.cimTimeoutMs ?? 10000,
       ...('liveCliIds' in o ? { liveCliIds: o.liveCliIds } : {}) });
@@ -402,6 +405,12 @@ export async function rcNameStatus(ctx, o = {}) {
         out.suppressedOwner = newest?.owner ? String(newest.owner).slice(0, 8) : null;
         out.cliVersion = appCliVersion(ctx, { dir: o.cliDir });
         out.host = o.host ?? hostname();
+      }
+      // 0.9.10 review M1: a session already counted above (random name, "Chat on <host>") is not warned a second time as a title suspect
+      if (titleStat && titleStat.suspects.length) {
+        const seen = new Set([...out.randomNamed, ...out.suppressed].map((b) => b.cliSessionId));
+        out.titleSuspect = titleStat.suspects.filter((t) => !seen.has(t.cliSessionId));
+        out.titleSuspectCount = out.titleSuspect.length;
       }
       out.liveUnknown = res.unknown > 0;
       out.staleLeft = res.unknown > 0 ? res.candidates : Math.max(0, res.candidates - res.skippedLive);
@@ -420,12 +429,74 @@ export async function rcNameStatus(ctx, o = {}) {
   return out;
 }
 
+const TITLE_DAYS = 30;
+
+/**
+ * 0.9.10, read only: the Remote Control sessions whose phone title is probably not the desktop title. A link minted with `noHistoryBackfill: true` has
+ * no history to take a title from, so the phone derives one from a message. Flagged: an eligible record (Remote Control on) whose transcript's LAST bridge
+ * entry is such a link (a cleared link, an empty entry, is already repaired: the next resume mints a history-allowed one).
+ * causes (why the link was minted without history, and why the repair is or is not under way):
+ *   foreignRows         the transcript still names another sign-in (identity rows); the identity pass or the turn-end repair rewrites them, then clears the link
+ *   historySuppression  the transcript carries a history-suppression row; the rewrite removes it
+ *   pending             the conversation waits in rc-identity-pending.json for its CLI to close
+ * queued: the repair is on file (pending entry, or rc-turn-end/<cli id>.json). With no cause and nothing queued the link is a lone suppressed mint: the live
+ * relink clears it once per session (suppressedClearable), when its CLI is idle.
+ * o: { acct, now, projects, days }. Returns { checked, suspects: [{id, cliSessionId (8), title, link (8), causes, queued, running}], unfixable: [{id, cliSessionId (8), title, why}] }. Never throws.
+ * A suspect is only a session a repair pass can still clear; a lone suppressed mint already cleared once, or one the guard leaves alone, goes to `unfixable` (a count, no warning).
+ */
+export function rcTitleStatus(ctx, o = {}) {
+  const out = { checked: false, suspects: [], unfixable: [] };
+  try {
+    const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
+    if (!acct || !ctx.store) return out;
+    const now = o.now ?? ctx.now();
+    const projects = o.projects ?? defaultProjects();
+    const target = identityTarget(ctx, acct);
+    const fc = makeForeign(ctx, acct, { rcLog: o.rcLog });
+    let pending = [];
+    try { pending = readPending(ctx).map((e) => e.cli); } catch { /* none */ }
+    for (const r of bySession(accountRecords(ctx, acct, { sinceMs: now - (o.days ?? TITLE_DAYS) * 24 * 3600 * 1000 }))) {
+      const rec = r.rec;
+      if (!eligible(rec)) continue;
+      const tp = findTranscript(projects, rec);
+      if (!tp) continue;
+      const last = lastBridgeEntry(tp);
+      if (!last?.bridgeSessionId || last.noHistoryBackfill !== true) continue;
+      const cli = String(rec.cliSessionId).toLowerCase();
+      const causes = [];
+      if (target) {
+        const w = rewriteTranscript(tp, target);
+        if (w.status === 'would-change') { if (w.rows > 0) causes.push('foreignRows'); if (w.hs > 0) causes.push('historySuppression'); }
+      }
+      if (!causes.includes('historySuppression') && hasHistorySuppression(tp)) causes.push('historySuppression');
+      const isPending = pending.includes(cli);
+      if (isPending) causes.push('pending');
+      if (!causes.length && !isGoneBounce(tp, last)) {
+        // M1: a lone suppressed mint is cleared by the live relink once per session (suppressedClearable); one already cleared once, or a link the
+        // repair guards (not dated after the sign-in), stays as it is. Counted apart, never promised a fix.
+        const why = suppressedClearedEntry(ctx, cli) ? 'cleared-once' : (!suppressedMint(tp, last, fc?.signInStart, fc) || !suppressedClearable(ctx, acct, tp, cli)) ? 'guarded' : null;
+        if (why) { out.unfixable.push({ id: shortId(rec.sessionId), cliSessionId: cli.slice(0, 8), title: String(rec.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80), why }); continue; }
+      }
+      const queued = isPending || existsSync(turnEndFile(ctx, cli));
+      out.suspects.push({ id: shortId(rec.sessionId), cliSessionId: cli.slice(0, 8), title: String(rec.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80), link: String(last.bridgeSessionId).slice(0, 8), causes, queued, running: rec.isRunning === true });
+    }
+    out.checked = true;
+  } catch { /* a status line never fails the report */ }
+  return out;
+}
+
 /** The one sentence about suppressed mints (ids and versions only). */
 export function suppressedText(rc, acct = rc.acct) {
   const owner = rc.suppressedOwner;
   const loaded = String(acct ?? rc.acct ?? '').slice(0, 8);
   const ownerPart = owner ? (loaded && owner.toLowerCase() !== loaded.toLowerCase() ? `link owner ${owner}, loaded account ${loaded}` : `link owner ${owner}`) : 'link owner unknown';
   return `${rc.suppressedCount} session(s) connected as "Chat on ${rc.host ?? '<host>'}" with history hidden; ${ownerPart}; app CLI ${rc.cliVersion ?? 'unknown'}`;
+}
+
+/** 0.9.10: one line per session whose phone title is not the desktop title (rcTitleStatus). Titles and 8-character ids only. */
+export function titleSuspectLine(t) {
+  const why = t.causes?.length ? `; cause: ${t.causes.join(', ')}` : '';
+  return `Remote Control title not from the session: "${t.title || t.id}" (link minted without history; ${t.queued ? 'fix queued' : 'fix on the next repair pass'}${why}).`;
 }
 
 /** Plain lines for the report: ids and counts only. */
@@ -437,6 +508,9 @@ export function formatRcNames(rc) {
   const out = [`Remote Control names: ${rc.randomNamedCount} session(s) with a random name now (repair queued for ${rc.queuedCount}${rc.randomNamedCount ? `: ${rc.randomNamed.map((b) => `${b.id}${b.queued ? '' : ' not queued'}`).join(', ')}` : ''}); ${rc.staleLeft} stale link(s) left${rc.liveUnknown ? ' (process list unknown)' : ''}; spawn fix pending ${rc.spawnPending}; ${sweep}${pend}.`];
   if (rc.identity?.ran) out.push(`  conversation identity: ${rc.identity.rewritten} conversation(s) rewritten, ${rc.identity.running} running CLI(s) left.`);
   if (rc.suppressedCount > 0) out.push(`  ${suppressedText(rc)}.`);
+  for (const t of (rc.titleSuspect ?? []).slice(0, 5)) out.push(`  ${titleSuspectLine(t)}`);
+  if ((rc.titleUnfixableCount ?? 0) > 0) out.push(`  ${rc.titleUnfixableCount} session(s) with a link minted without history that no automatic repair pass will clear (cleared once already, or left alone by the guard); accounts rc-repair <id> --stop-cli clears one on request.`);
+  if ((rc.titleSuspectCount ?? 0) > 5) out.push(`  ... and ${rc.titleSuspectCount - 5} more session(s) with a title not from the session.`);
   if (rc.sweepAttention ?? rc.attention) out.push(`  needs attention: ${rc.sweepWhy ?? rc.attentionWhy}. Run: accounts rc-sweep (the accounts skill, \`Random Remote Control name on a running session\`).`);
   return out;
 }

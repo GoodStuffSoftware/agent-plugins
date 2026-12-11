@@ -32,7 +32,8 @@ import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign } from './rclinks.mjs';
+import { makeForeign, suppressedClearedEntry, markSuppressedCleared } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
@@ -192,8 +193,9 @@ export function bounceBeforeClear(file) {
 /**
  * 0.9.3: a link minted after the current sign-in with `noHistoryBackfill`, right after our own clear line (or as the first link), in a transcript
  * with no history-suppression line. claude.ai shows such a session as "Chat on <host>" and hides its earlier messages (CLI 2.1.341 after the
- * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it again does not help:
- * the next resume mints the same flag. Detect and report only. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
+ * 2026-12-10 switch). It is not a gone-bounce (no different link before it), so linkReason leaves it alone, and clearing it blindly does not help
+ * (the next resume mints the same flag while the transcript names another sign-in). 0.9.10: it is cleared once per session when the transcript is clean
+ * (suppressedClearable); otherwise detected and reported. `cutoff` is the start of the sign-in (null: no switch known, never suppressed);
  * `fc` is a makeForeign check (its linkBounds dates the link). Returns `{at}` (ms, the earliest bound at or after the sign-in) or null.
  */
 export function suppressedMint(file, entry, cutoff, fc) {
@@ -210,6 +212,21 @@ export function suppressedMint(file, entry, cutoff, fc) {
   scanBridgeEntries(file, (o) => { if (o.bridgeSessionId === entry.bridgeSessionId) return false; prev = o; return true; });
   if (prev && prev.bridgeSessionId) return null;   // a different link before it: a gone-bounce, not this
   return hasHistorySuppression(file) ? null : { at };
+}
+
+/**
+ * 0.9.10: may this suppressed-mint link be cleared now? Yes when the transcript names no other sign-in any more (0 foreign identity rows
+ * and no history-suppression row: a dry rewriteTranscript finds nothing to change) and the session's suppressed link was not cleared before
+ * (rclinks.mjs suppressedClearedEntry): the next resume then mints a history-allowed link titled from the transcript. A second suppressed
+ * mint of the same session is reported only. No identity target, or an unreadable file: not clearable.
+ */
+export function suppressedClearable(ctx, acct, file, cliSessionId) {
+  try {
+    if (suppressedClearedEntry(ctx, cliSessionId)) return false;
+    const t = identityTarget(ctx, acct);
+    if (!t) return false;
+    return rewriteTranscript(file, t).status === 'unchanged';
+  } catch { return false; }
 }
 
 /**
@@ -342,6 +359,40 @@ export function appendClearLine(file, cliSessionId) {
 }
 
 /**
+ * 0.9.10: make sure the transcript's tail names the session. The CLI reads the title of a new Remote Control link from the tail of the transcript
+ * (`custom-title`, `agent-name`), so a link cleared here must not depend on how far back the last title row sits. When the last 64 KB holds no
+ * `custom-title` row at all, append a `custom-title` row and the matching `agent-name` row (the shapes the CLI writes), in the file's
+ * newline style. Earlier bytes are never touched. Returns the lines appended ([] when the title is empty or a custom-title row is already in the tail).
+ */
+export function appendTitleRows(file, cliSessionId, title) {
+  const t = typeof title === 'string' ? title.trim() : '';
+  if (!t) return [];
+  const fd = openSync(file, 'r');
+  let tail = '';
+  let size = 0;
+  try {
+    size = fstatSync(fd).size;
+    const len = Math.min(size, 65536); const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    tail = buf.toString('utf8');
+  } finally { closeSync(fd); }
+  // L5: the newest custom-title in the tail is the session's current title (a rename in the CLI the app has not synced yet): it wins over the record title,
+  // and a tail that already holds one is left alone. Only a tail with no custom-title row falls back to the record title.
+  for (const l of tail.split('\n')) {
+    if (!l.includes('"custom-title"')) continue;
+    try { const o = JSON.parse(l); if (o?.type === 'custom-title' && typeof o.customTitle === 'string' && o.customTitle.trim()) return []; } catch { /* a partial line at the cut */ }
+  }
+  const nl = tail.includes('\r\n') ? '\r\n' : '\n';
+  const endsNl = size === 0 || tail.endsWith('\n');
+  const lines = [
+    JSON.stringify({ type: 'custom-title', customTitle: t, sessionId: cliSessionId }),
+    JSON.stringify({ type: 'agent-name', agentName: t, sessionId: cliSessionId }),
+  ];
+  appendFileSync(file, (endsNl ? '' : nl) + lines.join(nl) + nl);
+  return lines;
+}
+
+/**
  * Edit a record file in place (open r+, write, truncate): the inode stays, so the hard links the account link made survive.
  * The format (indent, newline, BOM) is kept. Not atomic, so the callers only use it while the app is stopped, after a backup.
  * `after(file)` runs once the write is done (or failed part way): the mtime and size changed, and the caller brings the identity recorded for
@@ -386,6 +437,7 @@ export function applyPlan(ctx, plan, o = {}) {
       ensureBackupDir();
       copyFileSync(a.transcript, join(backupDir, `${a.cliSessionId}.jsonl`));
       appendClearLine(a.transcript, a.cliSessionId);
+      appendTitleRows(a.transcript, a.cliSessionId, a.title);
       res.relinked++;
       log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link}; backup ${backupDir}`);
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
@@ -748,7 +800,12 @@ export function liveRelinkCandidates(ctx, o = {}) {
       if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
     }
     if (!why) {
-      if (b?.bridgeSessionId && b.noHistoryBackfill === true) out.guarded++;
+      if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
+        // 0.9.10: a suppressed mint whose transcript no longer names another sign-in is clearable, once (the live gate and the CLI check still apply)
+        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId)) {
+          out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why: 'suppressedMint', preSwitch: false, running: rec.isRunning === true });
+        } else out.guarded++;
+      }
       continue;
     }   // a noHistoryBackfill link that is no gone-bounce: left alone (isGoneBounce)
     // 0.5.12: was the link minted before the switch (another account, or before this sign-in began)? The switch sweep may clear such a link
@@ -868,7 +925,7 @@ export async function liveRelinkPass(ctx, o = {}) {
       if (live2.has(lc(c.cliSessionId))) { res.skippedLive++; mark(c, 'live'); continue; }
       try {
         const again = lastBridgeEntry(c.transcript);
-        if (!again || again.bridgeSessionId !== c.link || linkReason(scan.foreignCheck, again, c.transcript) === null) { res.stale++; mark(c, 'changed'); continue; }
+        if (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId) : linkReason(scan.foreignCheck, again, c.transcript) === null)) { res.stale++; mark(c, 'changed'); continue; }
         const m2 = statSync(c.transcript).mtimeMs;
         // 0.5.12: a pre-switch link inside a switch sweep is not held to the quiet window, but a transcript written since this pass first saw it (a CLI that
         // started meanwhile, a long batch) is: left for the next pass
@@ -876,6 +933,8 @@ export async function liveRelinkPass(ctx, o = {}) {
         mkdirSync(backupDir, { recursive: true });
         copyFileSync(c.transcript, join(backupDir, `${c.cliSessionId}.jsonl`));
         appendClearLine(c.transcript, c.cliSessionId);
+        appendTitleRows(c.transcript, c.cliSessionId, c.title);
+        if (c.why === 'suppressedMint') { try { markSuppressedCleared(ctx, c.cliSessionId, c.link, nowMs()); } catch { /* the ledger is a guard: a missing entry only allows one more clear */ } }
         written.push(c); res.cleared.push(summary(c)); mark(c, 'cleared');
       } catch (e) { res.failed++; mark(c, 'failed'); log(`rc-live: ${c.id}: relink FAILED ${e?.message ?? e}`); }
     }

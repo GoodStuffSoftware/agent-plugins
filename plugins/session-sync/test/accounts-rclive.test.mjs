@@ -23,6 +23,7 @@ const SWITCH = Date.parse('2026-11-16T18:21:47Z');
 const NOW = Date.parse('2026-11-18T15:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
 const CLEAR = (cli) => `{"type":"bridge-session","sessionId":"${cli}","bridgeSessionId":"","lastSequenceNum":0}`;
+const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, "");   // 0.9.10: a clear line is followed by the title rows
 
 function world({ history = true } = {}) {
   const r = makeRoot('live');
@@ -177,7 +178,7 @@ test('L8 an idle session with a noHistoryBackfill link and no CLI: the clear lin
   assert.equal(r.cleared[0].why, 'noHistoryBackfill');
   const after = readFileSync(tp, 'utf8');
   assert.ok(after.startsWith(before));
-  assert.equal(after.slice(before.length), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(after.slice(before.length)), `${CLEAR(cli(1))}\n`);
   assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
   const dirs = readdirSync(join(w.acc, 'rc-restore', 'backup'));
   assert.equal(dirs.length, 1);
@@ -256,7 +257,7 @@ test('L14 the race: a CLI that appears between the checks is logged as raced; th
   assert.equal(r.raced, 1);
   assert.equal(r.cleared.length, 1);
   assert.match(logs[0], /raced 1/);
-  assert.equal(readFileSync(tp, 'utf8'), `${before}${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(readFileSync(tp, "utf8")), `${before}${CLEAR(cli(1))}\n`);
   // a CLI that shows up between the first list and the write is skipped, nothing is written
   const w2 = world();
   const tp2 = session(w2, 1, { link: 'cse_nhb', nhb: true });
@@ -274,8 +275,8 @@ test('L15 a transcript with no final newline gets one first; CRLF files keep CRL
   const b = session(w, 2, { link: 'cse_nhb2', nhb: true, eol: '\r\n' });
   const beforeA = readFileSync(a, 'utf8'); const beforeB = readFileSync(b, 'utf8');
   await pass(w);
-  assert.equal(readFileSync(a, 'utf8'), `${beforeA}\n${CLEAR(cli(1))}\n`);
-  assert.equal(readFileSync(b, 'utf8'), `${beforeB}${CLEAR(cli(2))}\r\n`);
+  assert.equal(noTitle(readFileSync(a, "utf8")), `${beforeA}\n${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(readFileSync(b, "utf8")), `${beforeB}${CLEAR(cli(2))}\r\n`);
 });
 
 test('L16 off: liveRelink off or rcRestore off is a no-op (a dry run still runs); archived, cloud and scheduled-free records are left out', async () => {

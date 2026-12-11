@@ -55,7 +55,8 @@ const STOPPED = { running: false, fullAllowed: true, s1: false, s2: false };
 const RUNNING = { running: true, fullAllowed: false, s1: true, s2: true };
 const UNKNOWN = { running: false, fullAllowed: false, s1: false, s2: null };
 const noSleep = () => Promise.resolve();
-const lastLine = (tp) => JSON.parse(readFileSync(tp, 'utf8').trim().split('\n').pop());
+const noTitleRows = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');   // 0.9.10: a clear line is followed by the title rows
+const lastLine = (tp) => JSON.parse(noTitleRows(readFileSync(tp, 'utf8')).trim().split('\n').pop());
 
 test('L1 stopped app, relink owed: the stale link is cleared after a backup, one log line, the owed record is dropped', async () => {
   const w = world();
@@ -483,7 +484,7 @@ test('L24 CLI end to end: an owed relink is cleared with the app stopped and lef
   const stopped = w.run(['accounts', 'rc-restore', '--if-app-stopped']);
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.match(stopped.stdout, /1 relinked/);
-  assert.equal(JSON.parse(readFileSync(tp, 'utf8').trim().split('\n').pop()).bridgeSessionId, '', 'the CLI clearing line was appended');
+  assert.equal(JSON.parse(noTitleRows(readFileSync(tp, 'utf8')).trim().split('\n').pop()).bridgeSessionId, '', 'the CLI clearing line was appended');
   assert.match(readFileSync(join(w.stateDir, 'sync.log'), 'utf8'), /logon relink: 1 relinked/);
   const again = w.run(['accounts', 'rc-restore', '--if-app-stopped']);
   assert.deepEqual([again.status, again.stdout], [0, ''], 'idempotent: nothing is owed now');

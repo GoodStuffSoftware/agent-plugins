@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.10 - 2026-12-10
+
+### Fixed
+
+* **session-sync:** after an account switch a Remote Control link minted with `noHistoryBackfill: true` gave the phone a message-derived title instead of the desktop title. Every clear of a link now also appends the record's title rows to the transcript, the pending identity pass clears such a link after its rewrite, the live relink clears a suppressed link once per session when the transcript no longer names another sign-in (the 0.9.3 "reported, never cleared" rule is lifted for that case), and the switch-time identity pass queues a forced turn-end repair for a live session with Remote Control on. `accounts status`, `accounts ready` and the after-switch report print `Remote Control title not from the session: "<title>" (link minted without history; fix queued)` with its cause; `accounts ready` shows the warning `rc-title-suspect` (not a NO-GO) and `--json` adds `rc.titleSuspect`. The phone may keep one old, wrongly titled entry to archive on claude.ai.
+* **session-sync:** the title warning only names sessions a repair pass can still clear. A session whose suppressed link already used its one clear, or whose link the guard leaves alone, is counted on its own line (no promise of a fix), and a session already reported as random-named or "Chat on <host>" is not warned twice. A Remote Control CLI that is idle after a switch and whose transcript still names the old sign-in has its CLI stopped once for the repair (one at a time, never mid-turn); the request is written only when none exists. The rows written after a link clear keep a newer title from the transcript, and the pending list re-checks the process list just before each write.
+
 ## 0.9.9 - 2026-12-10
 
 ### Fixed

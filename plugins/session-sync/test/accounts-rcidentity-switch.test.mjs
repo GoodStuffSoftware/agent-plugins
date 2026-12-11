@@ -6,6 +6,7 @@ import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, unlinkSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { turnEndFile } from '../lib/accounts/rcrepair.mjs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
@@ -37,7 +38,7 @@ function world() {
   r.ctx.platform = 'win32'; r.ctx.rcLog = null; r.ctx.setNow(NOW);
   mkdirSync(r.acc, { recursive: true });
   writeFileSync(switchHistoryFile(r.ctx), JSON.stringify([{ at: iso(SWITCH - 30 * DAY), acct: OLD }, { at: iso(SWITCH), acct: ME }]));
-  return { ...r, projects };
+  return { ...r, projects, folder };
 }
 const cliOf = (n) => uuid('d', n);
 function transcript(w, n, ageMs = 3600_000) {
@@ -153,4 +154,34 @@ test('W8 0.9.6 the switch-time pass forwards the write seams: a refused rename f
   assert.equal(lines.length, 3); assert.ok(!readFileSync(a, 'utf8').includes('history-suppression'));
   assert.equal(JSON.parse(lines[1]).attachment.organizationUuid, ORG);
   assert.equal(readIdentityDone(w.ctx).changedFiles, 1);
+});
+
+test('W9 (0.9.10) a live CLI whose session has Remote Control on also gets a turn-end request (forced); one with it off, or no record, or a stopped one, does not', async () => {
+  const w = world();
+  putRecord(w.folder.path, 2, { title: 'two', remoteControlUserEnabled: true });
+  putRecord(w.folder.path, 3, { title: 'three', remoteControlUserEnabled: false });
+  transcript(w, 2); transcript(w, 3); transcript(w, 4); const t5 = transcript(w, 5);
+  putRecord(w.folder.path, 5, { title: 'five', remoteControlUserEnabled: true });
+  await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running(cliOf(2), cliOf(3), cliOf(4)) });
+  assert.ok(existsSync(turnEndFile(w.ctx, cliOf(2))), 'live, RC on: queued');
+  const req = JSON.parse(readFileSync(turnEndFile(w.ctx, cliOf(2)), 'utf8'));
+  assert.equal(req.cliSessionId, cliOf(2));
+  assert.equal(req.session, 'local_' + uuid('c', 2));
+  assert.equal(req.force, true);
+  assert.equal(existsSync(turnEndFile(w.ctx, cliOf(3))), false, 'RC off: not queued');
+  assert.equal(existsSync(turnEndFile(w.ctx, cliOf(4))), false, 'no record: not queued');
+  assert.equal(existsSync(turnEndFile(w.ctx, cliOf(5))), false, 'no live CLI (rewritten instead): not queued');
+  assert.equal(names(t5).organizationUuid, ORG);
+});
+
+test('W10 (review M2) a second identity pass leaves an existing turn-end request untouched (not reset, not made forced)', async () => {
+  const w = world();
+  putRecord(w.folder.path, 2, { title: 'two', remoteControlUserEnabled: true });
+  transcript(w, 2);
+  const f = turnEndFile(w.ctx, cliOf(2));
+  mkdirSync(join(f, '..'), { recursive: true });
+  const mine = { v: 1, cliSessionId: cliOf(2), session: 'local_' + uuid('c', 2), force: false, at: NOW - 5000, launches: 2, launchedAt: NOW - 4000, waiterTries: 3 };
+  writeFileSync(f, JSON.stringify(mine));
+  await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running(cliOf(2)) });
+  assert.deepEqual(JSON.parse(readFileSync(f, 'utf8')), mine);
 });
