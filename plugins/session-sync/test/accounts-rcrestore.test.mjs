@@ -431,7 +431,7 @@ test('S2 rcSettings wakeMax: default 4, 1 to 50, a bad value falls back', () => 
 test('T1 appendTitleRows adds custom-title and agent-name rows when the tail has no row for the title; earlier bytes are untouched', () => {
   const w = world();
   const f = join(w.root, 'title.jsonl');
-  const head = '{"type":"user"}\n{"type":"custom-title","customTitle":"Old name","sessionId":"x"}\n{"type":"assistant"}\n';
+  const head = '{"type":"user"}\n{"type":"agent-name","agentName":"Old name","sessionId":"x"}\n{"type":"assistant"}\n';
   writeFileSync(f, head);
   const added = appendTitleRows(f, uuid('d', 1), 'Desk "title"');
   assert.equal(added.length, 2);
@@ -453,6 +453,15 @@ test('T2 appendTitleRows does nothing when the tail already holds the title, or 
   assert.deepEqual(appendTitleRows(f, uuid('d', 1), ''), []);
   assert.deepEqual(appendTitleRows(f, uuid('d', 1), undefined), []);
   assert.equal(readFileSync(f, 'utf8'), body);
+});
+
+test('T2b appendTitleRows: a newer custom-title in the tail (a rename the app has not synced) wins over the record title and is not reset', () => {
+  const w = world();
+  const f = join(w.root, 'title2b.jsonl');
+  const body = '{"type":"custom-title","customTitle":"First","sessionId":"x"}\n{"type":"user"}\n{"type":"custom-title","customTitle":"Renamed in CLI","sessionId":"x"}\n{"type":"assistant"}\n';
+  writeFileSync(f, body);
+  assert.deepEqual(appendTitleRows(f, uuid('d', 1), 'Record title'), []);
+  assert.equal(readFileSync(f, 'utf8'), body, 'no row resets the title to the record title');
 });
 
 test('T3 appendTitleRows keeps CRLF and adds the missing final newline; a title row beyond the last 64 KB does not count', () => {

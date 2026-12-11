@@ -195,6 +195,32 @@ test('P3g 0.9.10: a live CLI is never touched: the link is not cleared and the e
   assert.equal(readPending(w.ctx).length, 1);
 });
 
+test('P3h (review L2) servePending lists the processes again just before each write: a CLI that came back in between is not written to', async () => {
+  const w = world(); const b = transcript(w, 1); const c = transcript(w, 2);
+  withLink(b, 1, { bridgeSessionId: 'cse_01suppressedlink', noHistoryBackfill: true });
+  withLink(c, 2, { bridgeSessionId: 'cse_02suppressedlink', noHistoryBackfill: true });
+  const beforeB = readFileSync(b, 'utf8');
+  writePending(w.ctx, [entry(w, b), entry(w, c)]);
+  let calls = 0;
+  const listProcs = async () => { calls++; return calls >= 2 ? [{ pid: 9, ids: [cliOf(1)] }] : []; };   // the first listing is empty; the CLI of file 1 is back at the second
+  const r = await servePending(w.ctx, { acct: ME, listProcs });
+  assert.equal(readFileSync(b, 'utf8'), beforeB, 'no rewrite, no clear line');
+  assert.equal(r.still, 1); assert.equal(r.fixed, 1);
+  assert.equal(readPending(w.ctx).length, 1, 'the entry of the returned CLI stays listed');
+  assert.ok(calls >= 3, 'one list before the loop, one before each write');
+});
+
+test('P3i (review L2) an unreadable list just before a write leaves the file and its entry alone', async () => {
+  const w = world(); const b = transcript(w, 1);
+  const before = readFileSync(b, 'utf8');
+  writePending(w.ctx, [entry(w, b)]);
+  let calls = 0;
+  const r = await servePending(w.ctx, { acct: ME, listProcs: async () => (++calls === 1 ? [] : null) });
+  assert.equal(readFileSync(b, 'utf8'), before);
+  assert.equal(readPending(w.ctx).length, 1);
+  assert.equal(r.unknown, true);
+});
+
 test('P4 a still-live CLI is never touched and stays listed; a recent write is skipped before any process list is read', async () => {
   const w = world(); const b = transcript(w, 2); const c = transcript(w, 3, 2000);
   writePending(w.ctx, [entry(w, b), entry(w, c)]);
@@ -212,7 +238,7 @@ test('P4 a still-live CLI is never touched and stays listed; a recent write is s
   // the quiet window passes: now it is fixed
   w.ctx.setNow(NOW + 60_000);
   const r3 = await servePending(w.ctx, { acct: ME, listProcs: lp2 });
-  assert.equal(lp2.calls, 1); assert.equal(r3.fixed, 1); assert.equal(names(c).accountUuid, ME);
+  assert.equal(lp2.calls, 2, 'one list for the batch, one just before the write'); assert.equal(r3.fixed, 1); assert.equal(names(c).accountUuid, ME);
 });
 
 test('P4b an unreadable process list writes nothing and keeps every entry', async () => {

@@ -9,12 +9,12 @@
  * Buffer.indexOf on the key strings; only a row that changes is re-serialized (utf8 JSON, a trailing \r kept); every other byte is copied as is.
  * Writes: backup -> temp file -> recheck mtime and size -> rename. Refuses while a live CLI holds the conversation. Ids are printed as 8-char prefixes only.
  */
-import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync, utimesSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords, eligible } from './rcrestore.mjs';
-import { writeTurnEndRequest } from './rcrepair.mjs';   // a cycle with rcrepair.mjs: each uses the other only inside functions
+import { writeTurnEndRequest, turnEndFile } from './rcrepair.mjs';   // a cycle with rcrepair.mjs: each uses the other only inside functions
 import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
 
 const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
@@ -251,11 +251,11 @@ export async function identityPass(ctx, o = {}) {
         skipped.push({ file: f, cli: r.cliFull, acct: t.acct, org: t.org });
         // 0.9.10: a live CLI with Remote Control on keeps minting history-suppressed links until its transcript is right: also queue the turn-end repair
         // (stop at turn end, rewrite, clear, title rows), so the fix does not wait for the CLI to exit by itself. Only a CLI that is live, never a recent write.
-        if (r.status === 'refused-live' && o.turnEnd !== false) {
+        if (r.status === 'refused-live' && o.turnEnd !== false && (r.rows + (r.hs ?? 0)) > 0) {   // only while the file still needs the rewrite
           try {
             if (!recs) { recs = new Map(); for (const g of accountRecords(ctx, t.acct)) if (g.rec.cliSessionId) recs.set(lc(g.rec.cliSessionId), g.rec); }
             const rec = recs.get(r.cliFull);
-            if (rec && eligible(rec)) { writeTurnEndRequest(ctx, { cliSessionId: r.cliFull, session: rec.sessionId, force: true, now }); out.turnEndQueued = (out.turnEndQueued ?? 0) + 1; o.log?.(`rc-identity: ${r.cli}: Remote Control is on, turn-end repair queued`); }
+            if (rec && eligible(rec) && !existsSync(turnEndFile(ctx, r.cliFull))) { writeTurnEndRequest(ctx, { cliSessionId: r.cliFull, session: rec.sessionId, force: true, now }); out.turnEndQueued = (out.turnEndQueued ?? 0) + 1; o.log?.(`rc-identity: ${r.cli}: Remote Control is on, turn-end repair queued`); }
           } catch (e) { o.log?.(`rc-identity: ${r.cli}: turn-end repair not queued (${e?.message ?? e})`); }
         }
       }
@@ -352,6 +352,11 @@ export async function servePending(ctx, o = {}) {
     for (const e of cand) {
       await new Promise((res) => setImmediate(res));
       if (live.has(e.cli)) { out.still++; keep.push(e); continue; }   // still running: left alone, stays listed
+      let procsNow = null;   // L2: list again just before the write; the loop yields, so a CLI may have been resumed since the first listing
+      try { procsNow = o.listProcs ? await o.listProcs() : null; } catch { procsNow = null; }
+      if (procsNow === null) { out.unknown = true; out.still++; keep.push(e); continue; }
+      for (const p of procsNow) for (const id of p.ids) live.add(lc(id));
+      if (live.has(e.cli)) { out.still++; keep.push(e); continue; }
       const r = rewriteTranscript(e.file, t, { apply: true, live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
       if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
       if (r.status === 'changed') { out.fixed++; drop(e, `fixed after its CLI closed (${r.rows} row(s)${r.hs ? `, ${r.hs} history-suppression row(s) removed` : ''}, ${r.writePath ?? 'rename'})`); continue; }

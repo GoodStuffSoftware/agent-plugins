@@ -173,3 +173,15 @@ test('W9 (0.9.10) a live CLI whose session has Remote Control on also gets a tur
   assert.equal(existsSync(turnEndFile(w.ctx, cliOf(5))), false, 'no live CLI (rewritten instead): not queued');
   assert.equal(names(t5).organizationUuid, ORG);
 });
+
+test('W10 (review M2) a second identity pass leaves an existing turn-end request untouched (not reset, not made forced)', async () => {
+  const w = world();
+  putRecord(w.folder.path, 2, { title: 'two', remoteControlUserEnabled: true });
+  transcript(w, 2);
+  const f = turnEndFile(w.ctx, cliOf(2));
+  mkdirSync(join(f, '..'), { recursive: true });
+  const mine = { v: 1, cliSessionId: cliOf(2), session: 'local_' + uuid('c', 2), force: false, at: NOW - 5000, launches: 2, launchedAt: NOW - 4000, waiterTries: 3 };
+  writeFileSync(f, JSON.stringify(mine));
+  await watch(w, { rcIdentity: { enabled: true, days: 30 }, listProcs: running(cliOf(2)) });
+  assert.deepEqual(JSON.parse(readFileSync(f, 'utf8')), mine);
+});

@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, rmSync, statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
-import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
+import { switchHistoryFile, markSuppressedCleared } from '../lib/accounts/rclinks.mjs';
 import { rcTitleStatus, rcNameStatus, formatRcNames, titleSuspectLine, writeTurnEndRequest } from '../lib/accounts/rcrepair.mjs';
 import { writePending } from '../lib/accounts/identity-pending.mjs';
 import { runReady } from '../lib/accounts/ready.mjs';
@@ -147,3 +147,52 @@ test('T6 accounts ready: a title suspect is the warning rc-title-suspect, never 
   assert.match(warn.text ?? warn.message ?? '', /"Desktop title 1"/);
 });
 
+test('T7 (review M1) a suppressed mint whose session already used its one ledger clear is not a suspect: counted apart, never promised a fix', () => {
+  const w = world();
+  session(w, 1);
+  session(w, 2);
+  markSuppressedCleared(w.ctx, cli(2), 'cse_earlier', NOW - 86400_000);
+  const t = rcTitleStatus(w.ctx, opts(w));
+  assert.deepEqual(t.suspects.map((s) => s.title), ['Desktop title 1']);
+  assert.deepEqual(t.unfixable.map((u) => [u.title, u.why]), [['Desktop title 2', 'cleared-once']]);
+});
+
+test('T8 (review M1) a guarded link (not dated after the sign-in) is not a suspect either', () => {
+  const w = world();
+  const tp = session(w, 1);
+  writeFileSync(tp, [JSON.stringify({ type: 'user', timestamp: iso(SWITCH - 86400_000), message: 'hello' }), bridge(1, 'cse_nhb1', { noHistoryBackfill: true })].join('\n') + '\n');
+  setMtime(tp, SWITCH - 3600_000);
+  const t = rcTitleStatus(w.ctx, opts(w));
+  assert.equal(t.suspects.length, 0);
+  assert.deepEqual(t.unfixable.map((u) => u.why), ['guarded']);
+});
+
+test('T9 (review M1) a session with a cause (foreign rows) stays a suspect even when its ledger clear was used: the rewrite pass still fixes it', () => {
+  const w = world();
+  session(w, 1, { extra: [credRow(uuid('e', 9), OLD)] });
+  markSuppressedCleared(w.ctx, cli(1), 'cse_earlier', NOW - 86400_000);
+  const t = rcTitleStatus(w.ctx, opts(w));
+  assert.equal(t.suspects.length, 1);
+  assert.equal(t.unfixable.length, 0);
+});
+
+test('T10 (review M1) rcNameStatus: an unfixable session adds a count and an honest line, no suspect; "fix on the next repair pass" never appears for it', async () => {
+  const w = world();
+  session(w, 1);
+  markSuppressedCleared(w.ctx, cli(1), 'cse_earlier', NOW - 86400_000);
+  const rc = await rcNameStatus(w.ctx, { ...opts(w), liveCliIds: () => new Set(), rcLog: null, sweepExpected: false });
+  assert.equal(rc.titleSuspectCount, 0);
+  assert.equal(rc.titleUnfixableCount, 1);
+  const lines = formatRcNames(rc);
+  assert.ok(lines.some((l) => /no automatic repair pass will clear/.test(l)));
+  assert.equal(lines.some((l) => /fix on the next repair pass/.test(l)), false);
+  assert.ok(lines.every(noDashes));
+});
+
+test('T11 (review M1) a session already counted under "Chat on <host>" (suppressed) is not warned a second time as a title suspect', async () => {
+  const w = world();
+  session(w, 1);
+  const rc = await rcNameStatus(w.ctx, { ...opts(w), liveCliIds: () => new Set([cli(1)]), rcLog: null, sweepExpected: false });
+  assert.equal(rc.suppressedCount, 1, 'counted as suppressed');
+  assert.equal(rc.titleSuspectCount, 0, 'not repeated as a title suspect');
+});

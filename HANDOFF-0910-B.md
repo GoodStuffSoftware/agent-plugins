@@ -25,3 +25,12 @@ Branch fix/session-sync-0910-rc-title. Merged origin/main (no rebase).
 - Not done: 4a (rcTitleStatus, formatRcNames line), version bump (0.9.10 is used in comments), CHANGELOG, README/SKILL text (the 0.9.3 "reported, never cleared" wording in docs and in the `suppressedText` output is now partly stale), PR.
 - Working copies are CRLF (autocrlf); edit with LF-normalising scripts or the Edit tool.
 - Consider a ledger reset or expiry if one-clear-per-session is too strict.
+
+## Review round (REVIEW-0910: M1, M2, L1-L5)
+- M1 fixed: rcTitleStatus flags a session only when a pass can clear it. A lone suppressed mint with a used ledger clear, or one the guard leaves (not dated after the sign-in, or not clearable), goes to `unfixable` (`titleUnfixableCount`, one honest line, no warning). rcNameStatus drops suspects already in randomNamed or suppressed.
+- M2 fixed: identityPass writes the turn-end request only when none exists (same guard as queueTurnEnd) and only while the file still needs the rewrite (rows or history-suppression rows > 0).
+- L1 serve timing: a freshly queued request has launchedAt 0, so dueTurnEndRequests lists it at once and the waiter serves it on its next look, as soon as the session is idle (rcRepair refuses mid-turn, plus the LIVE_QUIET_MS mtime gate). Left as is, acceptable: it is queued only for a live Remote Control CLI whose transcript still names the old sign-in, so the CLI would keep minting history-suppressed links; serving stays one at a time (waiter w.turnEnding), one CLI per request, never mid-turn, which is the standing approval. The CHANGELOG now says so.
+- L2 fixed: servePending lists processes again right before each write; a live CLI or an unreadable list skips it.
+- L5 fixed: appendTitleRows leaves a tail that already holds any custom-title alone (the newest one wins); the record title is used only when the tail has none.
+- L3 left: a per-sign-in ledger key changes the loop guard (one clear per session) and needs its own design and migration; the current key stays the safe side.
+- L4 left: liveRelinkPass does not expose how many candidates are suppressed mints, so fixing the "stale links left" count needs a result field and wording change across ready and status; label only, no NO-GO depends on it.

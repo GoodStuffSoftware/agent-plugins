@@ -361,8 +361,8 @@ export function appendClearLine(file, cliSessionId) {
 /**
  * 0.9.10: make sure the transcript's tail names the session. The CLI reads the title of a new Remote Control link from the tail of the transcript
  * (`custom-title`, `agent-name`), so a link cleared here must not depend on how far back the last title row sits. When the last 64 KB holds no
- * `custom-title` row equal to `title`, append a `custom-title` row and the matching `agent-name` row (the shapes the CLI writes), in the file's
- * newline style. Earlier bytes are never touched. Returns the lines appended ([] when the title is empty or already in the tail).
+ * `custom-title` row at all, append a `custom-title` row and the matching `agent-name` row (the shapes the CLI writes), in the file's
+ * newline style. Earlier bytes are never touched. Returns the lines appended ([] when the title is empty or a custom-title row is already in the tail).
  */
 export function appendTitleRows(file, cliSessionId, title) {
   const t = typeof title === 'string' ? title.trim() : '';
@@ -376,9 +376,11 @@ export function appendTitleRows(file, cliSessionId, title) {
     readSync(fd, buf, 0, len, size - len);
     tail = buf.toString('utf8');
   } finally { closeSync(fd); }
+  // L5: the newest custom-title in the tail is the session's current title (a rename in the CLI the app has not synced yet): it wins over the record title,
+  // and a tail that already holds one is left alone. Only a tail with no custom-title row falls back to the record title.
   for (const l of tail.split('\n')) {
     if (!l.includes('"custom-title"')) continue;
-    try { const o = JSON.parse(l); if (o?.type === 'custom-title' && o.customTitle === t) return []; } catch { /* a partial line at the cut */ }
+    try { const o = JSON.parse(l); if (o?.type === 'custom-title' && typeof o.customTitle === 'string' && o.customTitle.trim()) return []; } catch { /* a partial line at the cut */ }
   }
   const nl = tail.includes('\r\n') ? '\r\n' : '\n';
   const endsNl = size === 0 || tail.endsWith('\n');
