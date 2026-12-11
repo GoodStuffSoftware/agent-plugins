@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.9 - 2026-12-10
+
+### Fixed
+
+* **session-sync:** the restart wake no longer tells a session not to resume work. The old message ended "Do not run any tools or resume any work", so sessions whose turn or background agents the restart stopped replied "ok" and stayed parked. The message now reads "Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more." A woken session resumes interrupted work, so the turn can cost more than one word. The relink-check message used by rc-repair is unchanged.
+
 ## 0.9.8 - 2026-12-10
 
 ### Fixed

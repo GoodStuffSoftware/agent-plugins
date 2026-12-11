@@ -283,7 +283,7 @@ test('K11 the instruction: both one-line messages, the exact wake message, the w
   assert.match(t, /remoteControlActive false/);
   assert.match(t, /refused/);
   assert.match(t, /not a scheduled task/);
-  assert.equal(WAKE_MESSAGE, 'Remote Control reconnect after the Claude app restart. No action needed: reply with the single word ok. Do not run any tools or resume any work.');
+  assert.equal(WAKE_MESSAGE, 'Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more.');
   assert.equal(new RegExp(`${String.fromCharCode(0x2014)}|${String.fromCharCode(0x2013)}`).test(t + WAKE_MESSAGE), false);
 });
 
