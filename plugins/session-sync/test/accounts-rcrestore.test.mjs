@@ -111,7 +111,8 @@ test('R4 apply: the clearing line is the CLI\'s own, appended once, after a back
   const after = readFileSync(s.tp, 'utf8');
   assert.ok(after.startsWith(before), 'only an append');
   const added = after.slice(before.length);
-  assert.equal(added, `{"type":"bridge-session","sessionId":"${uuid('d', 1)}","bridgeSessionId":"","lastSequenceNum":0}\n`);
+  const noTitle = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');   // 0.9.10: a clear line is followed by the title rows
+  assert.equal(noTitle(added), `{"type":"bridge-session","sessionId":"${uuid('d', 1)}","bridgeSessionId":"","lastSequenceNum":0}\n`);
   assert.equal(lastBridgeEntry(s.tp).bridgeSessionId, '');
   // the backup is the file as it was
   const backups = readdirSync(join(w.acc, 'rc-restore', 'backup')).map((d) => join(w.acc, 'rc-restore', 'backup', d, `${uuid('d', 1)}.jsonl`));
