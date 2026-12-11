@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS } from './rcrestore.mjs';
+import { accountRecords, bySession, findTranscript, lastBridgeEntry, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS } from './rcrestore.mjs';
 import { makeForeign, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
@@ -150,6 +150,7 @@ export async function rcRepair(ctx, o = {}) {
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
       appendClearLine(transcript, cli);
+      appendTitleRows(transcript, cli, rec.title);   // 0.9.10: order is rewrite, clear, title rows; the next mint reads the title from the tail
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
       result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, writePath: identity?.writePath ?? null,

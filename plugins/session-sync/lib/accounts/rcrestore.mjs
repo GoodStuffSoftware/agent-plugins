@@ -342,6 +342,38 @@ export function appendClearLine(file, cliSessionId) {
 }
 
 /**
+ * 0.9.10: make sure the transcript's tail names the session. The CLI reads the title of a new Remote Control link from the tail of the transcript
+ * (`custom-title`, `agent-name`), so a link cleared here must not depend on how far back the last title row sits. When the last 64 KB holds no
+ * `custom-title` row equal to `title`, append a `custom-title` row and the matching `agent-name` row (the shapes the CLI writes), in the file's
+ * newline style. Earlier bytes are never touched. Returns the lines appended ([] when the title is empty or already in the tail).
+ */
+export function appendTitleRows(file, cliSessionId, title) {
+  const t = typeof title === 'string' ? title.trim() : '';
+  if (!t) return [];
+  const fd = openSync(file, 'r');
+  let tail = '';
+  let size = 0;
+  try {
+    size = fstatSync(fd).size;
+    const len = Math.min(size, 65536); const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    tail = buf.toString('utf8');
+  } finally { closeSync(fd); }
+  for (const l of tail.split('\n')) {
+    if (!l.includes('"custom-title"')) continue;
+    try { const o = JSON.parse(l); if (o?.type === 'custom-title' && o.customTitle === t) return []; } catch { /* a partial line at the cut */ }
+  }
+  const nl = tail.includes('\r\n') ? '\r\n' : '\n';
+  const endsNl = size === 0 || tail.endsWith('\n');
+  const lines = [
+    JSON.stringify({ type: 'custom-title', customTitle: t, sessionId: cliSessionId }),
+    JSON.stringify({ type: 'agent-name', agentName: t, sessionId: cliSessionId }),
+  ];
+  appendFileSync(file, (endsNl ? '' : nl) + lines.join(nl) + nl);
+  return lines;
+}
+
+/**
  * Edit a record file in place (open r+, write, truncate): the inode stays, so the hard links the account link made survive.
  * The format (indent, newline, BOM) is kept. Not atomic, so the callers only use it while the app is stopped, after a backup.
  * `after(file)` runs once the write is done (or failed part way): the mtime and size changed, and the caller brings the identity recorded for
@@ -386,6 +418,7 @@ export function applyPlan(ctx, plan, o = {}) {
       ensureBackupDir();
       copyFileSync(a.transcript, join(backupDir, `${a.cliSessionId}.jsonl`));
       appendClearLine(a.transcript, a.cliSessionId);
+      appendTitleRows(a.transcript, a.cliSessionId, a.title);
       res.relinked++;
       log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link}; backup ${backupDir}`);
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
@@ -876,6 +909,7 @@ export async function liveRelinkPass(ctx, o = {}) {
         mkdirSync(backupDir, { recursive: true });
         copyFileSync(c.transcript, join(backupDir, `${c.cliSessionId}.jsonl`));
         appendClearLine(c.transcript, c.cliSessionId);
+        appendTitleRows(c.transcript, c.cliSessionId, c.title);
         written.push(c); res.cleared.push(summary(c)); mark(c, 'cleared');
       } catch (e) { res.failed++; mark(c, 'failed'); log(`rc-live: ${c.id}: relink FAILED ${e?.message ?? e}`); }
     }

@@ -6,7 +6,7 @@
 import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test.mjs)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, unlinkSync, rmSync, readFileSync, existsSync, readdirSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, unlinkSync, rmSync, readFileSync, existsSync, readdirSync, utimesSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A, B, OA, OB } from './fixtures/cliworld.mjs';
@@ -124,6 +124,75 @@ test('P3b history-suppression rows go too, same as the pass', async () => {
   writePending(w.ctx, [entry(w, b)]);
   const r = await servePending(w.ctx, { acct: ME, listProcs: running() });
   assert.equal(r.fixed, 1); assert.ok(!readFileSync(b, 'utf8').includes('history-suppression'));
+});
+
+const link = (n, o) => JSON.stringify({ type: 'bridge-session', sessionId: cliOf(n), lastSequenceNum: 4, ...o });
+const withLink = (tp, n, o) => { appendFileSync(tp, link(n, o) + '\n'); setMtime(tp, NOW - 3600_000); };
+const rowsOf = (tp) => readFileSync(tp, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+
+test('P3c 0.9.10: after a rewrite, a noHistoryBackfill last link is cleared (backup first) and the title rows are added; logged with 8-char ids', async () => {
+  const w = world(); const b = transcript(w, 1);
+  withLink(b, 1, { bridgeSessionId: 'cse_01suppressedlink', noHistoryBackfill: true });
+  writePending(w.ctx, [entry(w, b)]);
+  const logs = [];
+  const r = await servePending(w.ctx, { acct: ME, listProcs: running(), log: (l) => logs.push(l) });
+  assert.equal(r.fixed, 1); assert.equal(r.cleared, 1);
+  assert.equal(names(b).accountUuid, ME);
+  const rows = rowsOf(b); const n = rows.length;
+  assert.deepEqual([rows[n - 3].type, rows[n - 3].bridgeSessionId], ['bridge-session', '']);
+  assert.deepEqual([rows[n - 2].type, rows[n - 2].customTitle], ['custom-title', 'one']);
+  assert.deepEqual([rows[n - 1].type, rows[n - 1].agentName], ['agent-name', 'one']);
+  const dir = join(w.acc, 'rc-restore', 'backup', backups(w)[0]);
+  assert.ok(existsSync(join(dir, `${cliOf(1)}.jsonl`)), 'a backup of the link clear');
+  assert.ok(readFileSync(join(dir, `${cliOf(1)}.jsonl`), 'utf8').includes('cse_01suppressedlink'));
+  assert.ok(logs.includes(`rc-identity pending: ${cliOf(1).slice(0, 8)}: cleared suppressed link cse_01su`));
+});
+
+test('P3d 0.9.10: an unchanged transcript (identity rows already right) still has its noHistoryBackfill link cleared; the entry is dropped', async () => {
+  const w = world(); const b = transcript(w, 1, 3600_000, ORG, ME);
+  withLink(b, 1, { bridgeSessionId: 'cse_01suppressedlink', noHistoryBackfill: true });
+  writePending(w.ctx, [entry(w, b)]);
+  const logs = [];
+  const r = await servePending(w.ctx, { acct: ME, listProcs: running(), log: (l) => logs.push(l) });
+  assert.equal(r.dropped, 1); assert.equal(r.cleared, 1);
+  assert.equal(readPending(w.ctx).length, 0);
+  const rows = rowsOf(b);
+  assert.equal(rows.at(-3).bridgeSessionId, ''); assert.equal(rows.at(-2).customTitle, 'one');
+  assert.ok(logs.some((l) => /cleared suppressed link/.test(l)));
+});
+
+test('P3e 0.9.10: a history-allowed last link, a cleared link and a missing record title are left or handled quietly', async () => {
+  const w = world(); const b = transcript(w, 1);
+  withLink(b, 1, { bridgeSessionId: 'cse_01good' });
+  writePending(w.ctx, [entry(w, b)]);
+  const r = await servePending(w.ctx, { acct: ME, listProcs: running() });
+  assert.equal(r.fixed, 1); assert.equal(r.cleared ?? 0, 0);
+  const rows = rowsOf(b);
+  assert.equal(rows.at(-1).bridgeSessionId, 'cse_01good', 'the healthy link stays the last row');
+  assert.ok(!readFileSync(b, 'utf8').includes('custom-title'));
+});
+
+test('P3f 0.9.10: a link whose record has no title is cleared without title rows', async () => {
+  const w = world(); const b = transcript(w, 3);
+  putRecord(addFolder(w.store, ME, uuid('f', 9)).path, 3, { title: '' });
+  withLink(b, 3, { bridgeSessionId: 'cse_01suppressedlink', noHistoryBackfill: true });
+  writePending(w.ctx, [entry(w, b)]);
+  const r = await servePending(w.ctx, { acct: ME, listProcs: running() });
+  assert.equal(r.cleared, 1);
+  const rows = rowsOf(b);
+  assert.equal(rows.at(-1).bridgeSessionId, '');
+  assert.ok(!readFileSync(b, 'utf8').includes('custom-title'));
+});
+
+test('P3g 0.9.10: a live CLI is never touched: the link is not cleared and the entry stays listed', async () => {
+  const w = world(); const b = transcript(w, 1);
+  withLink(b, 1, { bridgeSessionId: 'cse_01suppressedlink', noHistoryBackfill: true });
+  const before = readFileSync(b, 'utf8');
+  writePending(w.ctx, [entry(w, b)]);
+  const r = await servePending(w.ctx, { acct: ME, listProcs: running(cliOf(1)) });
+  assert.equal(r.still, 1); assert.equal(r.cleared ?? 0, 0);
+  assert.equal(readFileSync(b, 'utf8'), before);
+  assert.equal(readPending(w.ctx).length, 1);
 });
 
 test('P4 a still-live CLI is never touched and stays listed; a recent write is skipped before any process list is read', async () => {

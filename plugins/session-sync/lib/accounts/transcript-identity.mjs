@@ -13,7 +13,7 @@ import { readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, m
 import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
-import { stamp, pruneBackups, defaultProjects, DAY_MS } from './rcrestore.mjs';
+import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords } from './rcrestore.mjs';
 import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
 
 const NEEDLES = [Buffer.from('"credential_org"'), Buffer.from('"preCompactOrganizations"'), Buffer.from('"history-suppression"')];
@@ -298,6 +298,23 @@ export async function servePending(ctx, o = {}) {
   const t = identityTarget(ctx, o.acct);
   const quiet = o.quietMs ?? QUIET_MS;
   const cand = [];
+  // 0.9.10: a link the CLI minted with noHistoryBackfill took its title from a message, not from the transcript. The identity rows are right now, so
+  // clear that link (backup first) and put the title rows in the tail: the next resume mints a link with history and the desktop title. Never throws.
+  let titles = null;
+  const clearSuppressedLink = (e) => {
+    try {
+      const b = lastBridgeEntry(e.file);
+      if (!b?.bridgeSessionId || b.noHistoryBackfill !== true) return;
+      const bdir = accPath(ctx, 'rc-restore', 'backup', stamp(now));
+      mkdirSync(bdir, { recursive: true });
+      copyFileSync(e.file, join(bdir, `${e.cli}.jsonl`));
+      appendClearLine(e.file, e.cli);
+      if (!titles) { titles = new Map(); for (const g of accountRecords(ctx, o.acct)) if (g.rec.cliSessionId) titles.set(lc(g.rec.cliSessionId), g.rec.title ?? ''); }
+      appendTitleRows(e.file, e.cli, titles.get(e.cli));
+      out.cleared = (out.cleared ?? 0) + 1;
+      log?.(`rc-identity pending: ${p8(e.cli)}: cleared suppressed link ${p8(b.bridgeSessionId)}`);
+    } catch (err) { log?.(`rc-identity pending: ${p8(e.cli)}: suppressed link not cleared (${err?.message ?? err})`); }
+  };
   for (const e of list) {
     if (pendingExpired(e, now)) { out.expired++; drop(e, `expired after ${e.days} day(s), dropped`); continue; }
     if (!t) { keep.push(e); continue; }   // the loaded account is unknown here: nothing can be judged, nothing is dropped
@@ -320,6 +337,7 @@ export async function servePending(ctx, o = {}) {
       await new Promise((res) => setImmediate(res));
       if (live.has(e.cli)) { out.still++; keep.push(e); continue; }   // still running: left alone, stays listed
       const r = rewriteTranscript(e.file, t, { apply: true, live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+      if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
       if (r.status === 'changed') { out.fixed++; drop(e, `fixed after its CLI closed (${r.rows} row(s)${r.hs ? `, ${r.hs} history-suppression row(s) removed` : ''}, ${r.writePath ?? 'rename'})`); continue; }
       if (r.status === 'unchanged') { out.dropped++; drop(e, 'nothing to change, dropped'); continue; }
       if (r.status === 'refused-live' || r.status === 'refused-recent' || r.status === 'aborted') { out.still++; keep.push(e); continue; }   // a CLI or a writer came back: try later
