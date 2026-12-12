@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { isReconnectPrompt, judgeTail, reconnectDecision, blockOutput, RECONNECT_MESSAGES, WAKE_MESSAGE_CURRENT, WAKE_MESSAGE_OLD } from '../lib/accounts/rcquiet.mjs';
+import { isReconnectPrompt, judgeTail, previousAppStartMs, reconnectDecision, blockOutput, RECONNECT_MESSAGES, WAKE_MESSAGE_CURRENT, WAKE_MESSAGE_OLD } from '../lib/accounts/rcquiet.mjs';
 import { WAKE_MESSAGE } from '../lib/accounts/rcrestore.mjs';
 import { rcSettings } from '../lib/config.mjs';
 
@@ -61,11 +61,12 @@ const noise = [line({ type: 'attachment', attachment: { type: 'hook_success' } }
 const file = (lines) => { const d = tmp(); const f = join(d, 's.jsonl'); writeFileSync(f, lines.join('\n') + '\n'); return f; };
 const THIS = user(WAKE_MESSAGE);   // the reconnect message itself is already in the transcript when the hook runs
 const judge = (lines, o) => judgeTail(file(lines), o);
+const pick = ({ decidable, cutOff, why }) => ({ decidable, cutOff, why });
 
 test('R3 nothing to resume: finished turns, a finished background task, the user stopping the chat himself', () => {
-  assert.deepEqual(judge([user('hi'), asstDone(), ...noise, THIS]), { decidable: true, cutOff: false, why: 'idle' });
+  assert.deepEqual(pick(judge([user('hi'), asstDone(), ...noise, THIS])), { decidable: true, cutOff: false, why: 'idle' });
   assert.equal(judge([user('hi'), asstTool(true), toolResult(), asstDone(), notice('completed'), asstDone(), THIS]).cutOff, false);
-  assert.deepEqual(judge([user('hi'), asstTool(), user('[Request interrupted by user for tool use]'), THIS]), { decidable: true, cutOff: false, why: 'user-stopped' });
+  assert.deepEqual(pick(judge([user('hi'), asstTool(), user('[Request interrupted by user for tool use]'), THIS])), { decidable: true, cutOff: false, why: 'user-stopped' });
 });
 
 test('R4 work the restart cut off: a running turn, a tool call with no result, a background task with no completion, a queued prompt', () => {
@@ -151,4 +152,64 @@ test('R9 the setting off: the same idle chat is not blocked', { skip: process.pl
   const r = run(CLI, ['rc-wake', '--from-hook'], { session_id: '5f0e3c1a-9d2b-4c7e-8a11-0123456789ab', prompt: WAKE_MESSAGE, transcript_path: idle }, home);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, '');
+});
+
+// ---- the bound: a transcript is read backwards; its size alone never makes a chat not decidable
+const at = (iso, l) => { const o = JSON.parse(l); o.timestamp = iso; return JSON.stringify(o); };
+const DAY0 = '2026-12-09T10:00:00.000Z';   // before the previous app run began
+const RUN = '2026-12-09T15:48:36.520Z';    // the previous app run began (previous rc-wake claim)
+const SINCE = Date.parse(RUN);
+const DAY1 = '2026-12-10T10:00:00.000Z';
+const pad = (n) => Array.from({ length: n }, () => line({ type: 'attachment', timestamp: DAY0, attachment: { pad: 'x'.repeat(900) } }));
+
+test('R10 work from before the app run that just ended died with it: not pending, so it does not make a chat busy', () => {
+  const f = file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), at(DAY0, toolResult()), at(DAY0, asstDone()), at(DAY1, user('later')), at(DAY1, asstDone()), THIS]);
+  assert.deepEqual(pick(judgeTail(f, { sinceMs: SINCE })), { decidable: true, cutOff: false, why: 'idle' });
+  assert.equal(judgeTail(f).cutOff, true, 'without the bound the old open task counts');
+  // started inside the run that ended: still pending
+  const g = file([at(DAY0, user('hi')), at(DAY1, asstTool(true)), at(DAY1, toolResult()), at(DAY1, asstDone()), THIS]);
+  assert.deepEqual(pick(judgeTail(g, { sinceMs: SINCE })), { decidable: true, cutOff: true, why: 'background-open' });
+  // a turn that was running when the app stopped is read from the last record, whatever its age
+  const h = file([at(DAY0, user('go')), THIS]);
+  assert.equal(judgeTail(h, { sinceMs: SINCE }).cutOff, true);
+});
+
+test('R11 a big transcript is decidable: only the part since the bound is read, in blocks from the end', () => {
+  const big = file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), ...pad(9000), at(DAY1, user('later')), at(DAY1, asstDone()), THIS]);   // about 9 MB
+  const j = judgeTail(big, { sinceMs: SINCE });
+  assert.deepEqual(pick(j), { decidable: true, cutOff: false, why: 'idle' });
+  assert.ok(j.bytes < 3 * 1024 * 1024, `read ${j.bytes} bytes`);   // two blocks, not the file
+  // padding inside the window is read through, not given up on
+  const inside = file([at(DAY1, user('hi')), at(DAY1, asstTool(true)), ...pad(5000).map((l) => at(DAY1, l)), at(DAY1, asstDone()), THIS]);
+  assert.equal(judgeTail(inside, { sinceMs: SINCE }).why, 'background-open');
+  // no bound known: the whole file, still in blocks
+  assert.equal(judgeTail(big).why, 'background-open');
+});
+
+test('R12 hard limits give up instead of guessing: read time, and bytes before the bound', () => {
+  const big = file([at(DAY0, user('hi')), ...pad(3000), at(DAY1, asstDone()), THIS]);
+  assert.equal(judgeTail(big, { sinceMs: SINCE, readMs: -1 }).why, 'time-limit');
+  assert.equal(judgeTail(big, { maxBytes: 1000 }).why, 'window-short');
+  const inside = file([at(DAY1, user('hi')), ...pad(3000).map((l) => at(DAY1, l)), at(DAY1, asstDone()), THIS]);
+  assert.equal(judgeTail(inside, { sinceMs: SINCE, maxBytes: 100000 }).decidable, false);
+});
+
+test('R13 endOffset judges the file as it stood at a byte (the replay)', () => {
+  const lines = [at(DAY1, user('hi')), at(DAY1, asstDone()), at(DAY1, user('more')), at(DAY1, asstTool())];
+  const f = file(lines);
+  const cut = Buffer.byteLength(lines.slice(0, 2).join('\n') + '\n');
+  assert.equal(judgeTail(f, { endOffset: cut }).cutOff, false);
+  assert.equal(judgeTail(f).cutOff, true);
+});
+
+test('R14 the previous app start: the newest rc-wake claim older than the running app, else 0', () => {
+  const d = tmp();
+  for (const n of [1796334217497, 1796513833358, 1796831316520]) writeFileSync(join(d, `rc-wake-${n}`), '');
+  writeFileSync(join(d, 'rc-wake-notes'), '');
+  assert.equal(previousAppStartMs(d, 1796831316520), 1796513833358);
+  assert.equal(previousAppStartMs(d, 1796880629652), 1796831316520);
+  assert.equal(previousAppStartMs(d, 1796334217497), 0);
+  assert.equal(previousAppStartMs(d, 0), 0);
+  assert.equal(previousAppStartMs(join(d, 'nope'), 1796831316520), 0);
+  assert.equal(reconnectDecision({ prompt: WAKE_MESSAGE, transcript: file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), at(DAY1, asstDone()), THIS]), sinceMs: SINCE }).block, true);
 });

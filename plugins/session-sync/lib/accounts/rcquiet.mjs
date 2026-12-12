@@ -13,7 +13,7 @@
  * the message goes through. Any error, an unreadable transcript, a missing session id: the message goes through. Never throws.
  */
 
-import { openSync, readSync, closeSync, fstatSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, readdirSync } from 'node:fs';
 
 export const WAKE_MESSAGE_CURRENT = 'Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more.';
 /** 0.5.4 to 0.9.8. */
@@ -55,68 +55,130 @@ export function isReconnectPrompt(prompt) {
   } catch { return false; }
 }
 
-export const TAIL_BYTES = 16 * 1024 * 1024;
-const BLOCK = 1024 * 1024;
+/** Read this much per step, backwards. */
+const BLOCK = 2 * 1024 * 1024;
+/** The time the read may take; the hook as a whole stays well under a second on a 500 MB transcript. Beyond it the chat is not decidable. */
+export const READ_MS = 450;
 
-/** The tail of a file as latin1 lines, oldest first. {lines, complete (the window reaches the start of the file)} or null. */
-function tailLines(file, maxBytes) {
-  let fd;
-  try { fd = openSync(file, 'r'); } catch { return null; }
-  try {
-    const size = fstatSync(fd).size;
-    const start = Math.max(0, size - maxBytes);
-    const buf = Buffer.alloc(size - start);
-    let got = 0;
-    while (got < buf.length) { const n = readSync(fd, buf, got, buf.length - got, start + got); if (n <= 0) break; got += n; }
-    let text = buf.subarray(0, got).toString('latin1');
-    if (start > 0) { const i = text.indexOf('\n'); text = i >= 0 ? text.slice(i + 1) : ''; }   // the first line is cut
-    return { lines: text.split('\n'), complete: start === 0 };
-  } catch { return null; } finally { try { closeSync(fd); } catch { /* ignore */ } }
+const TS_RE = /"timestamp":"(\d{4}-\d\d-\d\dT[\d:.]{8,12}Z)"/;
+/** The record's own timestamp (ms), or 0. Text inside a message has its quotes escaped, so the plain pattern is the record's. */
+function stampOf(line) {
+  const m = TS_RE.exec(line.length > 200000 ? line.slice(0, 100000) + line.slice(-100000) : line);
+  return m ? Date.parse(m[1]) || 0 : 0;
 }
-void BLOCK;
 
 /**
- * What the transcript says about work in flight, from its tail. No message text is read: record types, flags, tool names and the stop reason.
- * @returns {{decidable:boolean, cutOff:boolean, why:string}}
+ * One line to the small fact the verdict needs, or null. Only record types, flags, tool names and the stop reason are looked at, never text.
+ * main: 'user-prompt' | 'user-result' | 'interrupted' | 'assistant-done' | 'assistant-open'
  */
-export function judgeTail(file, { maxBytes = TAIL_BYTES } = {}) {
-  const t = tailLines(file, maxBytes);
-  if (!t) return { decidable: false, cutOff: false, why: 'unreadable' };
-  let lastMain = null;     // 'user-prompt' | 'user-result' | 'interrupted' | 'assistant-done' | 'assistant-open'
-  let bgStarted = 0; let bgDone = 0;
-  let pending = 0;         // queue-operation enqueue without a dequeue
-  for (const line of t.lines) {
-    if (!line) continue;
-    if (line.includes('"type":"queue-operation"')) {
-      if (line.includes(RECONNECT_SIGNATURE)) continue;   // the reconnect message itself
-      if (line.includes('"operation":"enqueue"')) pending++;
-      else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) pending = Math.max(0, pending - 1);
-      if (line.includes('<task-notification>') && /<status>(completed|failed|killed|stopped)/.test(line)) bgDone++;
-      continue;
-    }
-    const user = line.includes('"type":"user"');
-    const asst = !user && line.includes('"type":"assistant"');
-    if (!user && !asst) continue;
-    if (line.includes('"isSidechain":true')) continue;
-    if (user) {
-      if (line.includes(RECONNECT_SIGNATURE)) continue;   // this prompt: already in the transcript when the hook runs
-      if (line.includes('<task-notification>')) { if (/<status>(completed|failed|killed|stopped)/.test(line)) bgDone++; lastMain = 'user-result'; continue; }
-      if (line.includes('[Request interrupted by user')) { lastMain = 'interrupted'; continue; }
-      lastMain = line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
-      continue;
-    }
-    if (line.includes('"model":"<synthetic>"')) continue;
-    const toolUse = line.includes('"type":"tool_use"');
-    if (toolUse && line.includes('"run_in_background":true')) bgStarted++;
-    lastMain = (line.includes('"stop_reason":"end_turn"') && !toolUse) ? 'assistant-done' : 'assistant-open';
+function factOf(line) {
+  if (line.includes('"type":"queue-operation"')) {
+    if (line.includes(RECONNECT_SIGNATURE)) return null;   // the reconnect message itself
+    const f = { ts: stampOf(line), pend: 0, done: 0 };
+    if (line.includes('"operation":"enqueue"')) f.pend = 1;
+    else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) f.pend = -1;
+    if (line.includes('<task-notification>') && /<status>(completed|failed|killed|stopped)/.test(line)) f.done = 1;
+    return f;
   }
-  if (lastMain === null) return { decidable: false, cutOff: false, why: 'no-main-record' };
-  if (!t.complete && bgDone > 0 && bgStarted < bgDone) return { decidable: false, cutOff: false, why: 'background-before-window' };
-  if (!t.complete) return { decidable: false, cutOff: false, why: 'window-short' };   // a task could have started before the part read
-  if (bgStarted > bgDone) return { decidable: true, cutOff: true, why: 'background-open' };
-  if (pending > 0) return { decidable: true, cutOff: true, why: 'queued-prompt' };
-  if (lastMain === 'assistant-done' || lastMain === 'interrupted') return { decidable: true, cutOff: false, why: lastMain === 'interrupted' ? 'user-stopped' : 'idle' };
-  return { decidable: true, cutOff: true, why: `turn-running:${lastMain}` };
+  const user = line.includes('"type":"user"');
+  const asst = !user && line.includes('"type":"assistant"');
+  if (!user && !asst) return null;
+  if (line.includes('"isSidechain":true')) return null;
+  const f = { ts: stampOf(line), main: null, start: 0, done: 0 };
+  if (user) {
+    if (line.includes(RECONNECT_SIGNATURE)) return null;   // this prompt: already in the transcript when the hook runs
+    if (line.includes('<task-notification>')) { if (/<status>(completed|failed|killed|stopped)/.test(line)) f.done = 1; f.main = 'user-result'; return f; }
+    f.main = line.includes('[Request interrupted by user') ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
+    return f;
+  }
+  if (line.includes('"model":"<synthetic>"')) return null;
+  const toolUse = line.includes('"type":"tool_use"');
+  if (toolUse && line.includes('"run_in_background":true')) f.start = 1;
+  f.main = (line.includes('"stop_reason":"end_turn"') && !toolUse) ? 'assistant-done' : 'assistant-open';
+  return f;
+}
+
+/**
+ * What the transcript says about work in flight. The file is read BACKWARDS in blocks, so its size does not matter, until what is needed is known:
+ * - the last record of the chat itself (a turn running, finished, or stopped by the user);
+ * - every background task and queued prompt from sinceMs on. A background agent or task dies with the CLI process it ran in, so one started before
+ *   the app run that just ended (sinceMs: its start, the previous rc-wake claim) cannot be pending; what lies before sinceMs is not counted.
+ * Without sinceMs the whole file is the window. Not decidable: unreadable, no chat record, the read took longer than readMs, or it went past
+ * maxBytes before reaching sinceMs or the start of the file.
+ * o: { sinceMs (0 or absent: whole file), maxBytes, readMs, endOffset (judge the file as it stood at this byte: replay, tests), now (tests) }
+ * @returns {{decidable:boolean, cutOff:boolean, why:string, bytes?:number}}
+ */
+export function judgeTail(file, o = {}) {
+  const sinceMs = Number.isFinite(o.sinceMs) && o.sinceMs > 0 ? o.sinceMs : 0;
+  const maxBytes = o.maxBytes ?? Infinity;
+  const t0 = Date.now(); const limit = o.readMs ?? READ_MS;
+  let fd;
+  try { fd = openSync(file, 'r'); } catch { return { decidable: false, cutOff: false, why: 'unreadable' }; }
+  try {
+    const size = fstatSync(fd).size;
+    let pos = Math.min(size, Number.isFinite(o.endOffset) ? o.endOffset : size);
+    const end = pos;
+    let carry = ''; let main = null; let reached = false; let start = pos;
+    const facts = [];   // newest first, from sinceMs on
+    outer: while (true) {
+      if (pos === 0) { start = 0; reached = true; break; }
+      if (Date.now() - t0 > limit) return { decidable: false, cutOff: false, why: 'time-limit', bytes: end - pos };
+      if (end - pos >= maxBytes) return { decidable: false, cutOff: false, why: 'window-short', bytes: end - pos };
+      const from = Math.max(0, pos - Math.min(BLOCK, maxBytes - (end - pos)));
+      const buf = Buffer.alloc(pos - from);
+      let got = 0;
+      while (got < buf.length) { const n = readSync(fd, buf, got, buf.length - got, from + got); if (n <= 0) break; got += n; }
+      if (got < buf.length) return { decidable: false, cutOff: false, why: 'unreadable' };
+      let text = buf.toString('latin1') + carry;
+      pos = from;
+      let lines;
+      if (from > 0) { const i = text.indexOf('\n'); if (i < 0) { carry = text; continue; } carry = text.slice(0, i); lines = text.slice(i + 1).split('\n'); }
+      else { carry = ''; lines = text.split('\n'); }
+      for (let k = lines.length - 1; k >= 0; k--) {
+        if (!lines[k]) continue;
+        const f = factOf(lines[k]);
+        if (!f) continue;
+        if (f.main && !main) main = f;
+        if (sinceMs && f.ts && f.ts < sinceMs) { reached = true; if (main) break outer; continue; }
+        facts.push(f);
+      }
+      if (sinceMs && !reached) {   // any record shows the age of this block, not only the ones the verdict uses (attachments, snapshots)
+        for (let k = 0, seen = 0; k < lines.length && seen < 20; k++) { if (!lines[k]) continue; seen++; const ts = stampOf(lines[k]); if (ts) { if (ts < sinceMs) reached = true; break; } }
+        if (reached && main) break;
+      }
+      if (pos === 0) { start = 0; reached = true; break; }
+    }
+    if (!main) return { decidable: false, cutOff: false, why: 'no-main-record' };
+    if (!reached) return { decidable: false, cutOff: false, why: 'window-short' };
+    let bgStarted = 0; let bgDone = 0; let pending = 0;
+    for (let i = facts.length - 1; i >= 0; i--) {   // oldest first
+      const f = facts[i];
+      if (f.pend) pending = Math.max(0, pending + f.pend);
+      bgStarted += f.start ?? 0; bgDone += f.done ?? 0;
+    }
+    const bytes = end - pos;
+    if (bgStarted > bgDone) return { decidable: true, cutOff: true, why: 'background-open', bytes };
+    if (pending > 0) return { decidable: true, cutOff: true, why: 'queued-prompt', bytes };
+    if (main.main === 'assistant-done' || main.main === 'interrupted') return { decidable: true, cutOff: false, why: main.main === 'interrupted' ? 'user-stopped' : 'idle', bytes };
+    return { decidable: true, cutOff: true, why: `turn-running:${main.main}`, bytes };
+  } catch { return { decidable: false, cutOff: false, why: 'error' }; } finally { try { closeSync(fd); } catch { /* ignore */ } }
+}
+
+/**
+ * Start (ms) of the app run that just ended: the newest rc-wake claim older than the running app's start (the claim file is named by the start of its
+ * app run, rcrestore.decideWake). Work from before it died when that run ended, so it is not pending now. 0 when there is none (the first run seen,
+ * the folder unreadable, the running app's start unknown): then the whole transcript is the window.
+ */
+export function previousAppStartMs(accDir, currentStartMs) {
+  try {
+    if (!accDir || !Number.isFinite(currentStartMs) || currentStartMs <= 0) return 0;
+    let best = 0;
+    for (const n of readdirSync(accDir)) {
+      const m = /^rc-wake-(\d+)$/.exec(n);
+      if (m) { const v = Number(m[1]); if (v < currentStartMs && v > best) best = v; }
+    }
+    return best;
+  } catch { return 0; }
 }
 
 export const BLOCK_REASON = 'Remote Control is reconnected. This chat had no unfinished work, so it was not sent to the model.';
@@ -131,7 +193,7 @@ export function reconnectDecision(o = {}) {
     if (o.enabled === false) return { block: false, why: 'setting-off' };
     if (!isReconnectPrompt(o.prompt)) return { block: false, why: 'not-reconnect' };
     if (typeof o.transcript !== 'string' || !o.transcript) return { block: false, why: 'no-transcript' };
-    const j = (o.judge ?? judgeTail)(o.transcript);
+    const j = (o.judge ?? judgeTail)(o.transcript, { sinceMs: o.sinceMs });
     if (!j.decidable) return { block: false, why: `undecidable:${j.why}` };
     if (j.cutOff) return { block: false, why: `cut-off:${j.why}` };
     return { block: true, why: j.why };

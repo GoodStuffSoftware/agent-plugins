@@ -34,12 +34,12 @@ import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
 import { makeCtx, loadState, withAccountsLock, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './accounts/folders.mjs';
-import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
+import { appState, lockfilePresent, lockStartedAtMs, signedInNow } from './accounts/appstate.mjs';
 import { identityPass, identityTarget } from './accounts/transcript-identity.mjs';
 import { liveCliProcs } from './accounts/proc.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
-import { isReconnectPrompt, reconnectDecision, blockOutput } from './accounts/rcquiet.mjs';
+import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
 import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone } from './accounts/rclinks.mjs';
@@ -1972,7 +1972,8 @@ if (cmd === 'rc-wake') {
     let woke = false;
     // 0.10.0: a Remote Control reconnect message neither claims the restart nor starts the look; it is blocked when the chat has nothing to resume
     if (isReconnectPrompt(prompt)) {
-      const q = reconnectDecision({ prompt, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '', enabled: settings.enabled && settings.quietReconnect !== false });
+      const qc = makeCtx();
+      const q = reconnectDecision({ prompt, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '', enabled: settings.enabled && settings.quietReconnect !== false, sinceMs: previousAppStartMs(qc.acc, lockStartedAtMs(qc)) });
       const who = String(input.session_id ?? '').slice(0, 8);
       if (q.block) { log(`rc-quiet: reconnect message blocked in session ${who}`); writeStdout(`${JSON.stringify(blockOutput())}\n`); }
       else log(`rc-quiet: reconnect message let through (${q.why}) in session ${who}`);
