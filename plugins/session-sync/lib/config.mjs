@@ -22,7 +22,7 @@ export const STATE_DIR = join(homedir(), '.claude', 'session-sync');
 export const CONFIG_FILE = join(STATE_DIR, 'config.json');
 
 /** Remote Control restore (accounts/rcrestore.mjs). Defined here, with the other settings; rcrestore.mjs re-exports it. */
-export const RC_DEFAULTS = Object.freeze({ enabled: true, days: 3, wake: true, wakeMax: 4, logonTask: true, liveRelink: 'idle-only', liveMax: 10, liveEveryMs: 600000, spawnFix: 'auto' });
+export const RC_DEFAULTS = Object.freeze({ enabled: true, days: 3, wake: true, quietReconnect: true, wakeMax: 4, logonTask: true, liveRelink: 'idle-only', liveMax: 10, liveEveryMs: 600000, spawnFix: 'auto' });
 
 export const LIVE_RELINK_MODES = Object.freeze(['off', 'idle-only']);
 export const SPAWN_FIX_MODES = Object.freeze(['auto', 'off']);
@@ -38,6 +38,7 @@ export function rcSettings(cfg = {}) {
     enabled: raw.enabled === undefined ? RC_DEFAULTS.enabled : raw.enabled !== false,
     days: Number.isFinite(days) && days >= 1 && days <= 90 ? days : RC_DEFAULTS.days,
     wake: raw.wake === undefined ? RC_DEFAULTS.wake : raw.wake !== false,
+    quietReconnect: raw.quietReconnect === undefined ? RC_DEFAULTS.quietReconnect : raw.quietReconnect !== false,
     wakeMax: Number.isInteger(wakeMax) && wakeMax >= 1 && wakeMax <= 50 ? wakeMax : RC_DEFAULTS.wakeMax,
     logonTask: raw.logonTask === undefined ? RC_DEFAULTS.logonTask : raw.logonTask !== false,
     liveRelink: LIVE_RELINK_MODES.includes(raw.liveRelink) ? raw.liveRelink : RC_DEFAULTS.liveRelink,
@@ -215,6 +216,7 @@ export const DEFAULTS = Object.freeze({
   //   enabled: relink stale links and mark sessions so the app reconnects them at its next start (free, no model turn)
   //   days:    only sessions active within this many days are looked at (1-90)
   //   wake:    after the restart, the first prompt of one session wakes the rest with one short turn each (costs a turn per session)
+  //   quietReconnect: a reconnect message to a chat with no unfinished work is blocked by the hook, so it costs no model turn (false: every woken chat takes a turn, as before 0.10.0)
   //   logonTask: a hidden "At log on" task runs the relink after a Windows restart, when the quit step could not (false: no task)
   //   liveRelink: 'idle-only' (default) clears a stale link of a session whose CLI is not running while the app runs; 'off' never does
   //   liveMax / liveEveryMs: the most links one live pass clears (default 10), and how often the watcher looks (default 600000 ms)
