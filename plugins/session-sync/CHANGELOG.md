@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0 - 2026-12-12
+
+### Changed
+
+* **session-sync:** Remote Control comes back after an app restart without a model turn in the chats that have nothing to resume. One chat still sends the reconnect message to the other recent chats (there is no route that starts another chat's Remote Control without a message to it), so that one chat spends a model turn per restart. Each receiving chat is started by the app, Remote Control comes up before the first model request, and a hook of this plugin blocks the message, so nothing is sent to the model and the idle chat costs nothing. The chat may show as unread afterwards. A chat whose work the restart cut off still gets the message as a real turn and resumes it: a turn that was running, a background agent or task with no completion recorded, a "stopped" or failed task notice or a queued prompt that was never handled, or a timer that died with the app (a `ScheduleWakeup`, or a session-only `CronCreate` job that was not deleted and had not fired). When the hook cannot tell, the message goes through. Only a message whose whole body is the reconnect text is blocked; a message that quotes it is not. The reconnect message from 0.9.9 and earlier senders is recognised too.
+* **session-sync:** the instruction the sending chat receives is shorter and cheaper: it lists the sessions once, sends all the messages together in one step, and does not wait, list again or read anything back.
+
+### Added
+
+* **session-sync:** the setting `rcRestore.quietReconnect` (default `true`). `false` restores the old behaviour, where every woken chat takes a model turn.
+
+### Fixed
+
+* **session-sync:** a reconnect message no longer uses up the cross-org first-prompt notice, the restart claim or the other first-prompt notices of the chat it reached.
+* **session-sync:** the README no longer says that every woken session costs one model turn.
+
 ## 0.9.10 - 2026-12-10
 
 ### Fixed
