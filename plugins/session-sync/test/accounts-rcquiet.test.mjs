@@ -56,7 +56,7 @@ const user = (text) => line({ type: 'user', isSidechain: false, message: { role:
 const toolResult = () => line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'r' }] } });
 const asstDone = () => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } });
 const asstTool = (bg = false) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't1', name: bg ? 'Bash' : 'Read', input: bg ? { command: 'x', run_in_background: true } : {} }] } });
-const notice = (status) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: `<task-notification><status>${status}</status></task-notification>` } });
+const notice = (status) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: `<task-notification><tool-use-id>t1</tool-use-id><status>${status}</status></task-notification>` } });
 const noise = [line({ type: 'attachment', attachment: { type: 'hook_success' } }), line({ type: 'system', subtype: 'stop_hook_summary' }), line({ type: 'last-prompt' })];
 const file = (lines) => { const d = tmp(); const f = join(d, 's.jsonl'); writeFileSync(f, lines.join('\n') + '\n'); return f; };
 const THIS = user(WAKE_MESSAGE);   // the reconnect message itself is already in the transcript when the hook runs

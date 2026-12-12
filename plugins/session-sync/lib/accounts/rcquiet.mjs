@@ -67,6 +67,22 @@ function stampOf(line) {
   return m ? Date.parse(m[1]) || 0 : 0;
 }
 
+const TERMINAL = /<status>(completed|failed|killed|stopped)/;
+/** The task a notification closes: its tool-use id (the call that started it), else its task id. A completion is written twice (queue line and user line), so ids, not counts. */
+function closedId(line) {
+  if (!line.includes('<task-notification>') || !TERMINAL.test(line)) return '';
+  return /<tool-use-id>([^<]{1,80})</.exec(line)?.[1] ?? /<task-id>([^<]{1,80})</.exec(line)?.[1] ?? '?';
+}
+/** The tool calls of this line that start a background task: ids of the tool_use blocks with run_in_background. */
+function startedIds(line) {
+  const out = [];
+  for (const seg of line.split('"type":"tool_use"').slice(1)) {
+    const head = seg.length > 20000 ? seg.slice(0, 20000) : seg;
+    if (head.includes('"run_in_background":true')) out.push(/"id":"([^"]{1,80})"/.exec(head)?.[1] ?? '?');
+  }
+  return out;
+}
+
 /**
  * One line to the small fact the verdict needs, or null. Only record types, flags, tool names and the stop reason are looked at, never text.
  * main: 'user-prompt' | 'user-result' | 'interrupted' | 'assistant-done' | 'assistant-open'
@@ -74,26 +90,25 @@ function stampOf(line) {
 function factOf(line) {
   if (line.includes('"type":"queue-operation"')) {
     if (line.includes(RECONNECT_SIGNATURE)) return null;   // the reconnect message itself
-    const f = { ts: stampOf(line), pend: 0, done: 0 };
+    const f = { ts: stampOf(line), pend: 0, doneId: closedId(line) };
     if (line.includes('"operation":"enqueue"')) f.pend = 1;
     else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) f.pend = -1;
-    if (line.includes('<task-notification>') && /<status>(completed|failed|killed|stopped)/.test(line)) f.done = 1;
     return f;
   }
   const user = line.includes('"type":"user"');
   const asst = !user && line.includes('"type":"assistant"');
   if (!user && !asst) return null;
   if (line.includes('"isSidechain":true')) return null;
-  const f = { ts: stampOf(line), main: null, start: 0, done: 0 };
+  const f = { ts: stampOf(line), main: null, startIds: [], doneId: '' };
   if (user) {
     if (line.includes(RECONNECT_SIGNATURE)) return null;   // this prompt: already in the transcript when the hook runs
-    if (line.includes('<task-notification>')) { if (/<status>(completed|failed|killed|stopped)/.test(line)) f.done = 1; f.main = 'user-result'; return f; }
+    if (line.includes('<task-notification>')) { f.doneId = closedId(line); f.main = 'user-result'; return f; }
     f.main = line.includes('[Request interrupted by user') ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
     return f;
   }
   if (line.includes('"model":"<synthetic>"')) return null;
   const toolUse = line.includes('"type":"tool_use"');
-  if (toolUse && line.includes('"run_in_background":true')) f.start = 1;
+  if (toolUse && line.includes('"run_in_background":true')) f.startIds = startedIds(line);
   f.main = (line.includes('"stop_reason":"end_turn"') && !toolUse) ? 'assistant-done' : 'assistant-open';
   return f;
 }
@@ -150,14 +165,15 @@ export function judgeTail(file, o = {}) {
     }
     if (!main) return { decidable: false, cutOff: false, why: 'no-main-record' };
     if (!reached) return { decidable: false, cutOff: false, why: 'window-short' };
-    let bgStarted = 0; let bgDone = 0; let pending = 0;
+    const open = new Set(); let pending = 0;
     for (let i = facts.length - 1; i >= 0; i--) {   // oldest first
       const f = facts[i];
       if (f.pend) pending = Math.max(0, pending + f.pend);
-      bgStarted += f.start ?? 0; bgDone += f.done ?? 0;
+      for (const id of f.startIds ?? []) open.add(id);
+      if (f.doneId) open.delete(f.doneId);
     }
     const bytes = end - pos;
-    if (bgStarted > bgDone) return { decidable: true, cutOff: true, why: 'background-open', bytes };
+    if (open.size > 0) return { decidable: true, cutOff: true, why: 'background-open', bytes };
     if (pending > 0) return { decidable: true, cutOff: true, why: 'queued-prompt', bytes };
     if (main.main === 'assistant-done' || main.main === 'interrupted') return { decidable: true, cutOff: false, why: main.main === 'interrupted' ? 'user-stopped' : 'idle', bytes };
     return { decidable: true, cutOff: true, why: `turn-running:${main.main}`, bytes };
