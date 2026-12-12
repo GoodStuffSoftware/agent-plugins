@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
-import { accPath, readJson, writeJsonAtomic, renameRetry } from '../accounts/state.mjs';
+import { accPath, readJson, writeJsonAtomic, renameRetry, sleepSync, lockBusy } from '../accounts/state.mjs';
 import { pidAlive } from '../lock.mjs';
 
 export const SID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -63,13 +63,19 @@ export const waitLockFile = (ctx) => accPath(ctx, 'home-wait.lock');
 /**
  * An exclusive-create lock so two waiters started at once cannot both pass the guard. Returns {ok:true} for the one that made it, else {ok:false, pid}.
  * A lock is stale (and replaced) when its holder pid is gone or its mtime is older than windowMs (the holder touches it each poll).
+ * On Windows the create answers EPERM, EACCES or EBUSY while another process's delete of its lock is pending: tried again (25 ms, up to 12 times)
+ * before the waiter goes ahead without a lock, as it does at once for any other code (an unwritable folder).
  */
 export function acquireWaitLock(ctx, windowMs, now = ctx.now()) {
   const file = waitLockFile(ctx);
   try { mkdirSync(ctx.acc, { recursive: true }); } catch { /* the create below fails soft */ }
+  let busyTries = 0;
   for (let attempt = 0; attempt < 2; attempt++) {
     try { const fd = openSync(file, 'wx'); try { writeFileSync(fd, String(process.pid)); } finally { closeSync(fd); } return { ok: true }; } catch (e) {
-      if (e?.code !== 'EEXIST') return { ok: true };            // an unwritable dir must not stop the waiter; the heartbeat guard remains
+      if (e?.code !== 'EEXIST') {
+        if (lockBusy(e) && busyTries++ < 12) { sleepSync(25); attempt--; continue; }
+        return { ok: true };            // an unwritable dir must not stop the waiter; the heartbeat guard remains
+      }
     }
     let pid = 0; let stale = false;
     try {

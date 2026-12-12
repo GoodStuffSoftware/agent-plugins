@@ -54,6 +54,37 @@ export function sleepSync(ms) {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* ignore */ }
 }
 
+/**
+ * What an exclusive create of a lock file (or a read or delete of it) answers while the lock is merely busy: EEXIST, and on Windows EPERM, EACCES or EBUSY
+ * while the owner's delete of the file is still pending (a delete-pending file cannot be opened or created over). Every other code (no folder, read-only
+ * disk, no space) means this folder cannot hold a lock.
+ */
+export const lockBusy = (e) => e?.code === 'EEXIST' || e?.code === 'EPERM' || e?.code === 'EACCES' || e?.code === 'EBUSY';
+
+/** Release a lock file this process created (its JSON holds our pid): delete it, trying again while Windows answers busy. Never throws; a file that is gone or another's is left. */
+export function releaseLockFile(file, pid = process.pid) {
+  for (let i = 0; i < 6; i++) {
+    try {
+      if (JSON.parse(readFileSync(file, 'utf8')).pid !== pid) return;
+      unlinkSync(file);
+      return;
+    } catch (e) {
+      if (!lockBusy(e) || e.code === 'EEXIST') return;
+      sleepSync(20);
+    }
+  }
+}
+
+/** readJson that tries again (25 ms, up to 4 reads) while Windows answers EPERM, EBUSY or EACCES, so a file being replaced is not read as an empty one. */
+export function readJsonSettled(file, fallback = null, tries = 4) {
+  for (let i = 0; ; i++) {
+    try { return JSON.parse(readFileSync(file, 'utf8')); } catch (e) {
+      if (i + 1 >= tries || !(e?.code === 'EPERM' || e?.code === 'EBUSY' || e?.code === 'EACCES')) return fallback;
+      sleepSync(25);
+    }
+  }
+}
+
 export function renameRetry(from, to, tries = 4, delayMs = 100) {
   for (let i = 0; ; i++) {
     try { renameSync(from, to); return; } catch (e) {
