@@ -1973,7 +1973,8 @@ if (cmd === 'rc-wake') {
     // 0.10.0: a Remote Control reconnect message neither claims the restart nor starts the look; it is blocked when the chat has nothing to resume
     if (isReconnectPrompt(prompt)) {
       const qc = makeCtx();
-      const q = reconnectDecision({ prompt, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '', enabled: settings.enabled && settings.quietReconnect !== false, sinceMs: previousAppStartMs(qc.acc, lockStartedAtMs(qc)) });
+      const appStart = lockStartedAtMs(qc);
+      const q = reconnectDecision({ prompt, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '', enabled: settings.enabled && settings.quietReconnect !== false, sinceMs: previousAppStartMs(qc.acc, appStart), restartMs: appStart });
       const who = String(input.session_id ?? '').slice(0, 8);
       if (q.block) { log(`rc-quiet: reconnect message blocked in session ${who}`); writeStdout(`${JSON.stringify(blockOutput())}\n`); }
       else log(`rc-quiet: reconnect message let through (${q.why}) in session ${who}`);

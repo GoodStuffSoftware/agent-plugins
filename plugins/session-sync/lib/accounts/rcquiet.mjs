@@ -8,6 +8,8 @@
  * Every session-sync UserPromptSubmit hook calls isReconnectPrompt() first and leaves its own state alone for such a prompt (crossorg marker,
  * rc-wake claim, home relay, artifact notices). The hooks of one prompt run in parallel as separate processes, so the recogniser is pure and strict.
  *
+ * Timers (CronCreate, ScheduleWakeup) live in the CLI process and die with it; one that was still ahead at the restart counts as unfinished work.
+ *
  * Judging "cut off" reads a bounded tail of the transcript (never the whole file; some are over 500 MB) and takes only record types, flags and
  * tool names out of a line, never message text. A background task that could have started before the part read makes the chat "not decidable":
  * the message goes through. Any error, an unreadable transcript, a missing session id: the message goes through. Never throws.
@@ -83,6 +85,25 @@ function startedIds(line) {
   return out;
 }
 
+/** A recurring cron job expires by itself after this long (the CLI's own limit). */
+const RECURRING_LIFE_MS = 7 * 86400000;
+/** Timer facts of one assistant line: ScheduleWakeup calls (due time) and CronDelete calls (job id). Structure only; the prompt text is never read. */
+function timerCallsOf(line) {
+  const wakes = []; const dels = [];
+  if (line.includes('"name":"ScheduleWakeup"')) {
+    for (const seg of line.split('"name":"ScheduleWakeup"').slice(1)) {
+      const d = /"delaySeconds":(\d{1,9})/.exec(seg.length > 20000 ? seg.slice(0, 20000) : seg);
+      if (d) wakes.push(Number(d[1]) * 1000);
+    }
+  }
+  if (line.includes('"name":"CronDelete"')) {
+    for (const seg of line.split('"name":"CronDelete"').slice(1)) { const m = /^,"input":\{"id":"([^"]{1,80})"/.exec(seg); if (m) dels.push(m[1]); }
+  }
+  return { wakes, dels };
+}
+/** The result of a CronCreate call: the job id, whether it repeats, whether it is written to disk (survives the app), when it fires next (ms). */
+const CRON_RESULT = /"toolUseResult":\{"id":"([^"]{1,80})","humanSchedule":"[^"]{0,200}","recurring":(true|false),"durable":(true|false),"nextFireAt":(\d{10,16})/;
+
 /**
  * One line to the small fact the verdict needs, or null. Only record types, flags, tool names and the stop reason are looked at, never text.
  * main: 'user-prompt' | 'user-result' | 'interrupted' | 'assistant-done' | 'assistant-open'
@@ -104,11 +125,16 @@ function factOf(line) {
     if (line.includes(RECONNECT_SIGNATURE)) return null;   // this prompt: already in the transcript when the hook runs
     if (line.includes('<task-notification>')) { f.doneId = closedId(line); f.main = 'user-result'; return f; }
     f.main = line.includes('[Request interrupted by user') ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
+    if (f.main === 'user-result' && line.includes('"nextFireAt"')) {
+      const m = CRON_RESULT.exec(line.length > 200000 ? line.slice(0, 100000) : line);
+      if (m) f.cron = { id: m[1], recurring: m[2] === 'true', durable: m[3] === 'true', next: Number(m[4]) };
+    }
     return f;
   }
   if (line.includes('"model":"<synthetic>"')) return null;
   const toolUse = line.includes('"type":"tool_use"');
   if (toolUse && line.includes('"run_in_background":true')) f.startIds = startedIds(line);
+  if (toolUse && (line.includes('"name":"ScheduleWakeup"') || line.includes('"name":"CronDelete"'))) { const t = timerCallsOf(line); f.wakeDelays = t.wakes; f.cronDels = t.dels; }
   f.main = (line.includes('"stop_reason":"end_turn"') && !toolUse) ? 'assistant-done' : 'assistant-open';
   return f;
 }
@@ -120,7 +146,9 @@ function factOf(line) {
  *   the app run that just ended (sinceMs: its start, the previous rc-wake claim) cannot be pending; what lies before sinceMs is not counted.
  * Without sinceMs the whole file is the window. Not decidable: unreadable, no chat record, the read took longer than readMs, or it went past
  * maxBytes before reaching sinceMs or the start of the file.
- * o: { sinceMs (0 or absent: whole file), maxBytes, readMs, endOffset (judge the file as it stood at this byte: replay, tests), now (tests) }
+ * A timer (ScheduleWakeup whose due time, or a session-only CronCreate job whose next fire or 7 day life, lies after restartMs and that no CronDelete
+ * removed, matched by the job id of the tool result) lives in the CLI and died with the app: the chat has something to resume.
+ * o: { sinceMs (0 or absent: whole file), restartMs (the running app's start; 0 or absent: now), maxBytes, readMs, endOffset (judge the file as it stood at this byte: replay, tests), now (tests) }
  * @returns {{decidable:boolean, cutOff:boolean, why:string, bytes?:number}}
  */
 export function judgeTail(file, o = {}) {
@@ -166,15 +194,26 @@ export function judgeTail(file, o = {}) {
     if (!main) return { decidable: false, cutOff: false, why: 'no-main-record' };
     if (!reached) return { decidable: false, cutOff: false, why: 'window-short' };
     const open = new Set(); let pending = 0;
+    const restart = Number.isFinite(o.restartMs) && o.restartMs > 0 ? o.restartMs : (o.now ?? Date.now());
+    let wakeDue = false; const crons = new Map();
     for (let i = facts.length - 1; i >= 0; i--) {   // oldest first
       const f = facts[i];
       if (f.pend) pending = Math.max(0, pending + f.pend);
       for (const id of f.startIds ?? []) open.add(id);
       if (f.doneId) open.delete(f.doneId);
+      for (const ms of f.wakeDelays ?? []) if (f.ts && f.ts + ms > restart) wakeDue = true;
+      if (f.cron) crons.set(f.cron.id, { ...f.cron, ts: f.ts });
+      for (const id of f.cronDels ?? []) crons.delete(id);
+    }
+    let timer = wakeDue;
+    for (const c of crons.values()) {
+      if (c.durable) continue;   // written to disk: the CLI brings it back, nothing is lost
+      if (c.recurring ? (c.ts && c.ts + RECURRING_LIFE_MS > restart) : c.next > restart) timer = true;
     }
     const bytes = end - pos;
     if (open.size > 0) return { decidable: true, cutOff: true, why: 'background-open', bytes };
     if (pending > 0) return { decidable: true, cutOff: true, why: 'queued-prompt', bytes };
+    if (timer) return { decidable: true, cutOff: true, why: 'timer-open', bytes };
     if (main.main === 'assistant-done' || main.main === 'interrupted') return { decidable: true, cutOff: false, why: main.main === 'interrupted' ? 'user-stopped' : 'idle', bytes };
     return { decidable: true, cutOff: true, why: `turn-running:${main.main}`, bytes };
   } catch { return { decidable: false, cutOff: false, why: 'error' }; } finally { try { closeSync(fd); } catch { /* ignore */ } }
@@ -201,7 +240,7 @@ export const BLOCK_REASON = 'Remote Control is reconnected. This chat had no unf
 
 /**
  * The hook decision for one prompt.
- * o: { prompt, transcript, enabled (rcRestore.quiet), judge (tests) }
+ * o: { prompt, transcript, enabled (rcRestore.quietReconnect), sinceMs (start of the previous app run), restartMs (start of the running app), judge (tests) }
  * @returns {{block:boolean, why:string}} block only when the prompt is a reconnect message, the chat is decidable and nothing was cut off.
  */
 export function reconnectDecision(o = {}) {
@@ -209,7 +248,7 @@ export function reconnectDecision(o = {}) {
     if (o.enabled === false) return { block: false, why: 'setting-off' };
     if (!isReconnectPrompt(o.prompt)) return { block: false, why: 'not-reconnect' };
     if (typeof o.transcript !== 'string' || !o.transcript) return { block: false, why: 'no-transcript' };
-    const j = (o.judge ?? judgeTail)(o.transcript, { sinceMs: o.sinceMs });
+    const j = (o.judge ?? judgeTail)(o.transcript, { sinceMs: o.sinceMs, restartMs: o.restartMs });
     if (!j.decidable) return { block: false, why: `undecidable:${j.why}` };
     if (j.cutOff) return { block: false, why: `cut-off:${j.why}` };
     return { block: true, why: j.why };

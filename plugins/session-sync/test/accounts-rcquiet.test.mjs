@@ -213,3 +213,60 @@ test('R14 the previous app start: the newest rc-wake claim older than the runnin
   assert.equal(previousAppStartMs(join(d, 'nope'), 1796831316520), 0);
   assert.equal(reconnectDecision({ prompt: WAKE_MESSAGE, transcript: file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), at(DAY1, asstDone()), THIS]), sinceMs: SINCE }).block, true);
 });
+
+// ---- 0.10.0 final: stopped notices, completions written twice, timers ----
+const notifyUser = (status, id = 't1') => line({ type: 'user', isSidechain: false, message: { role: 'user', content: `<task-notification><tool-use-id>${id}</tool-use-id><status>${status}</status></task-notification>` } });
+const notifyQueue = (status, id = 't1') => line({ type: 'queue-operation', operation: 'enqueue', content: `<task-notification><tool-use-id>${id}</tool-use-id><status>${status}</status></task-notification>` });
+const deq = () => line({ type: 'queue-operation', operation: 'dequeue' });
+const asstBg = (id) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'x', run_in_background: true } }] } });
+
+test('R15 a background task is closed by the id of its tool call; a completion written twice closes one task only', () => {
+  // a completion is recorded as a queue line and as a user line: it must not close a second, still open task
+  const two = judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, asstBg('b')), at(DAY1, notifyQueue('completed', 'a')), at(DAY1, deq()), at(DAY1, notifyUser('completed', 'a')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE });
+  assert.deepEqual(pick(two), { decidable: true, cutOff: true, why: 'background-open' });
+  const both = judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, asstBg('b')), at(DAY1, notifyQueue('completed', 'a')), at(DAY1, deq()), at(DAY1, notifyUser('completed', 'a')), at(DAY1, notifyQueue('failed', 'b')), at(DAY1, deq()), at(DAY1, notifyUser('failed', 'b')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE });
+  assert.equal(both.cutOff, false);
+  // a notification for a task from before the window does not invent an open one
+  assert.equal(judge([at(DAY1, notifyUser('completed', 'zz')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE }).cutOff, false);
+});
+
+test('R16 a "stopped" notice after the last finished turn is work the restart cut off (the harness writes it for a task killed by the stop)', () => {
+  // the notice is recorded after the last assistant turn and the model has not handled it
+  const j = judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, asstDone()), at(DAY1, notifyQueue('stopped', 'a')), at(DAY1, deq()), at(DAY1, notifyUser('stopped', 'a')), THIS], { sinceMs: SINCE });
+  assert.deepEqual([j.decidable, j.cutOff], [true, true]);
+  assert.match(j.why, /^turn-running/);
+  // the same notice that the model already answered is history
+  assert.equal(judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, asstDone()), at(DAY1, notifyUser('stopped', 'a')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE }).cutOff, false);
+  // the notice sits only in the queue and was never taken: queued prompt
+  assert.equal(judge([at(DAY1, user('go')), at(DAY1, asstDone()), at(DAY1, notifyQueue('stopped', 'a')), THIS], { sinceMs: SINCE }).why, 'queued-prompt');
+});
+
+const RESTART = Date.parse('2026-12-12T20:32:00.000Z');
+const T0 = '2026-12-12T09:00:00.000Z';
+const asstWakeup = (delay) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'w1', name: 'ScheduleWakeup', input: { delaySeconds: delay, prompt: 'p', reason: 'r' } }] } });
+const asstCron = (id) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id, name: 'CronCreate', input: { cron: '1 2 3 4 *', prompt: 'p', recurring: false } }] } });
+const cronResult = (tu, id, { recurring = false, durable = false, next } = {}) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tu, content: `Scheduled ${id}` }] }, toolUseResult: { id, humanSchedule: '1 2 3 4 *', recurring, durable, nextFireAt: next } });
+const asstCronDelete = (id) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'd1', name: 'CronDelete', input: { id } }] } });
+const idleAfter = (...mid) => [at(T0, user('hi')), ...mid.map((l) => at(T0, l)), at(T0, asstDone()), THIS];
+const jt = (lines) => judgeTail(file(lines), { restartMs: RESTART });
+
+test('R17 a ScheduleWakeup still ahead at the restart died with the app; one already due did not', () => {
+  assert.deepEqual(pick(jt(idleAfter(asstWakeup(45000)))), { decidable: true, cutOff: true, why: 'timer-open' });   // 09:00 + 12 h 30 = 21:30, after 20:32
+  assert.equal(jt(idleAfter(asstWakeup(3300))).cutOff, false);   // due 09:55, long before the restart
+  assert.equal(jt(idleAfter(line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'w', name: 'ScheduleWakeup', input: { reason: 'stop' } }] } }))).cutOff, false);
+});
+
+test('R18 a session-only cron job not deleted and not yet fired died with the app; a durable, deleted or fired one did not', () => {
+  const ahead = RESTART + 3600000; const past = RESTART - 3600000;
+  assert.deepEqual(pick(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { next: ahead })))), { decidable: true, cutOff: true, why: 'timer-open' });
+  assert.equal(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { next: past }))).cutOff, false, 'a one-shot that fired');
+  assert.equal(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { next: ahead, durable: true }))).cutOff, false, 'durable: not lost');
+  assert.equal(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { next: ahead }), asstCronDelete('job1'))).cutOff, false, 'deleted, matched by the job id');
+  assert.equal(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { next: ahead }), asstCronDelete('other'))).cutOff, true, 'another job deleted');
+  // recurring: open while inside its 7 day life, whatever its next fire
+  assert.equal(jt(idleAfter(asstCron('c1'), cronResult('c1', 'job1', { recurring: true, next: past }))).cutOff, true);
+  const old = '2026-12-01T09:00:00.000Z';
+  assert.equal(jt([at(old, user('hi')), at(old, asstCron('c1')), at(old, cronResult('c1', 'job1', { recurring: true, next: past })), at(old, asstDone()), THIS]).cutOff, false, 'expired by itself');
+  // before the previous app start: died with that run
+  assert.equal(judgeTail(file([at(DAY0, user('hi')), at(DAY0, asstCron('c1')), at(DAY0, cronResult('c1', 'job1', { next: RESTART + 1 })), at(DAY1, user('later')), at(DAY1, asstDone()), THIS]), { sinceMs: SINCE, restartMs: RESTART }).cutOff, false);
+});
