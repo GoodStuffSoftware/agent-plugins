@@ -373,3 +373,26 @@ test('R26 the Monitor tool is background work: open until its stop or end notice
   assert.equal(j(asstStop(), asstDone()).why, 'background-open', 'a TaskStop call without its notice is not an end');
   assert.equal(j(notifyUser('stopped', 'other'), asstDone()).why, 'background-open', 'another task');
 });
+
+test('R27 the hook when the read limit is hit (a slow disk): exit 0, empty stdout, the message goes through, inside the hook timeout', { skip: process.platform !== 'win32' }, async () => {
+  const { pathToFileURL } = await import('node:url');
+  const { READ_MS } = await import('../lib/accounts/rcquiet.mjs');
+  const home = tmp();
+  const pad = line({ type: 'attachment', attachment: { pad: 'x'.repeat(60000) } });
+  const big = file([...Array.from({ length: 80 }, () => pad), user('hi'), asstDone(), THIS]);   // about 4.8 MB: at least three 2 MB blocks, the whole file is the window
+  const pre = join(tmp(), 'slow-read.mjs');
+  // the first big read takes longer than the limit, as on a cold disk with many readers
+  writeFileSync(pre, `import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst real = fs.readSync; let slowed = 0;\nfs.readSync = function (fd, buf, ...r) { if (slowed < 1 && buf.length > 1048576) { slowed++; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${READ_MS + 300}); } return real.call(this, fd, buf, ...r); };\nsyncBuiltinESMExports();\n`);
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(pre).href, CLI, 'rc-wake', '--from-hook'], {
+    input: JSON.stringify({ session_id: '5f0e3c1a-9d2b-4c7e-8a11-0123456789ab', prompt: WAKE_MESSAGE, transcript_path: big }), encoding: 'utf8', windowsHide: true, timeout: 30000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local') },
+  });
+  const ms = Date.now() - t0;
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '', 'no block: the message goes through');
+  assert.ok(ms >= READ_MS && ms < 20000, `${ms} ms`);
+  const logDir = join(home, '.claude', 'session-sync');
+  const logs = readdirSync(logDir).filter((n) => n.endsWith('.log')).map((n) => readFileSync(join(logDir, n), 'utf8')).join('\n');
+  assert.match(logs, /reconnect message let through \(undecidable:time-limit\)/);
+});
