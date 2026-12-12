@@ -110,8 +110,9 @@ const CRON_RESULT = /"toolUseResult":\{"id":"([^"]{1,80})","humanSchedule":"[^"]
  */
 function factOf(line) {
   if (line.includes('"type":"queue-operation"')) {
-    if (line.includes(RECONNECT_SIGNATURE)) return null;   // the reconnect message itself
     const f = { ts: stampOf(line), pend: 0, doneId: closedId(line) };
+    // a reconnect message's own enqueue is a queue item like any other (its dequeue balances it), but the newest one also marks the moment the hook is judging
+    if (line.includes(RECONNECT_SIGNATURE)) { if (!line.includes('"operation":"enqueue"')) return null; f.wake = true; f.doneId = ''; }
     if (line.includes('"operation":"enqueue"')) f.pend = 1;
     else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) f.pend = -1;
     return f;
@@ -161,7 +162,7 @@ export function judgeTail(file, o = {}) {
     const size = fstatSync(fd).size;
     let pos = Math.min(size, Number.isFinite(o.endOffset) ? o.endOffset : size);
     const end = pos;
-    let carry = ''; let main = null; let reached = false; let start = pos;
+    let carry = ''; let main = null; let reached = false; let start = pos; let wakeSeen = false;
     const facts = [];   // newest first, from sinceMs on
     outer: while (true) {
       if (pos === 0) { start = 0; reached = true; break; }
@@ -182,6 +183,10 @@ export function judgeTail(file, o = {}) {
         const f = factOf(lines[k]);
         if (!f) continue;
         if (f.main && !main) main = f;
+        if (f.wake && !wakeSeen) {   // the message being judged: queue operations at and after its enqueue (its own dequeue, a prompt taken together with it) are not pending work
+          wakeSeen = true; f.pend = 0;
+          for (const g of facts) g.pend = 0;
+        }
         if (sinceMs && f.ts && f.ts < sinceMs) { reached = true; if (main) break outer; continue; }
         facts.push(f);
       }

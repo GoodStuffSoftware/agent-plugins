@@ -270,3 +270,16 @@ test('R18 a session-only cron job not deleted and not yet fired died with the ap
   // before the previous app start: died with that run
   assert.equal(judgeTail(file([at(DAY0, user('hi')), at(DAY0, asstCron('c1')), at(DAY0, cronResult('c1', 'job1', { next: RESTART + 1 })), at(DAY1, user('later')), at(DAY1, asstDone()), THIS]), { sinceMs: SINCE, restartMs: RESTART }).cutOff, false);
 });
+
+const wakeEnq = () => line({ type: 'queue-operation', operation: 'enqueue', content: WAKE_MESSAGE });
+
+test('R19 the reconnect message\'s own queue operations are not pending work, but a prompt queued before it that was never taken is', () => {
+  // the message's enqueue, its dequeue, and a dequeue that comes after the user line (not written yet) leave an idle chat idle
+  assert.equal(judge([at(DAY1, user('hi')), at(DAY1, asstDone()), at(DAY1, wakeEnq()), at(DAY1, deq()), THIS], { sinceMs: SINCE }).why, 'idle');
+  assert.equal(judge([at(DAY1, user('hi')), at(DAY1, asstDone()), at(DAY1, wakeEnq()), THIS], { sinceMs: SINCE }).why, 'idle');
+  // a failed-task notice queued after the last turn and never taken: the wake's dequeue must not be read as taking it
+  const q = judge([at(DAY1, user('hi')), at(DAY1, asstDone()), at(DAY1, notifyQueue('failed', 'a')), at(DAY1, wakeEnq()), at(DAY1, deq()), THIS], { sinceMs: SINCE });
+  assert.deepEqual([q.decidable, q.cutOff, q.why], [true, true, 'queued-prompt']);
+  // an older reconnect message (a previous restart) that was queued and taken is balanced
+  assert.equal(judge([at(DAY1, user('hi')), at(DAY1, wakeEnq()), at(DAY1, deq()), at(DAY1, asstDone()), at(DAY1, wakeEnq()), at(DAY1, deq()), THIS], { sinceMs: SINCE }).why, 'idle');
+});
