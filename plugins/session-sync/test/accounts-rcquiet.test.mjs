@@ -3,7 +3,7 @@
  * the other UserPromptSubmit hooks leaving their state alone. Fixtures only: temporary folders, no real transcript.
  */
 import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test.mjs)
-import { test, afterEach } from 'node:test';
+import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readdirSync, rmSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,8 @@ import { spawnSync } from 'node:child_process';
 import { isReconnectPrompt, judgeTail, previousAppStartMs, reconnectDecision, blockOutput, RECONNECT_MESSAGES, WAKE_MESSAGE_CURRENT, WAKE_MESSAGE_OLD } from '../lib/accounts/rcquiet.mjs';
 import { WAKE_MESSAGE } from '../lib/accounts/rcrestore.mjs';
 import { rcSettings } from '../lib/config.mjs';
+import { cworld, cleanupWorlds, A } from './fixtures/cliworld.mjs';
+import { uuid } from './fixtures/store.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, '..', 'lib', 'cli.mjs');
@@ -20,6 +22,7 @@ const AH = join(HERE, '..', 'lib', 'artifact-hook.mjs');
 const HH = join(HERE, '..', 'lib', 'home-hook.mjs');
 const tmps = [];
 afterEach(() => { for (const d of tmps.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
+after(cleanupWorlds);
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'rcquiet-')); tmps.push(d); return d; };
 
 const wrap = (body, { from = 'local_68426338-67ef-4571-81df-1c4ea5edee67', name = 'Session-sync', artifact = false, lead = false, trailer = false } = {}) =>
@@ -52,7 +55,8 @@ test('R2 a quote, a discussion, text around the message or in the element, or a 
 });
 
 const line = (o) => JSON.stringify(o);
-const user = (text) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: text }, timestamp: '2026-12-12T20:00:00.000Z' });
+const UUID = '0b6f6c0e-2c3d-4b8e-9a51-7d1e5a9f3c21';
+const user = (text) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: text }, uuid: UUID, timestamp: '2026-12-12T20:00:00.000Z' });
 const toolResult = () => line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'r' }] } });
 const asstDone = () => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } });
 const asstTool = (bg = false) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't1', name: bg ? 'Bash' : 'Read', input: bg ? { command: 'x', run_in_background: true } : {} }] } });
@@ -103,6 +107,7 @@ test('R6 the decision: blocks only a reconnect message to a decidable idle chat;
   const out = blockOutput();
   assert.equal(out.decision, 'block');
   assert.equal(out.hookSpecificOutput.suppressOriginalPrompt, true);
+  assert.equal(out.reason, 'The reconnect message was not sent to the model: this chat had no unfinished work. Remote Control is reconnected.');
   assert.doesNotMatch(out.reason, /again|resend/i);
   assert.equal(new RegExp(`${String.fromCharCode(0x2014)}|${String.fromCharCode(0x2013)}`).test(out.reason), false);
 });
@@ -144,6 +149,38 @@ test('R8 the rc-wake command: blocks an idle chat, passes a busy one, leaves the
   assert.equal(existsSync(state) ? readdirSync(state).filter((n) => /^(crossorg-|rc-wake-)/.test(n)).length : 0, 0, 'no crossorg marker, no rc-wake claim');
 });
 
+// R8b: a world where the hooks WOULD write state for an ordinary prompt (a control run proves it), so that removing the early exit of either hook fails here.
+const OTHER = 'bbbbbbbb-2222-4222-8222-222222222222';
+const SW = Date.parse('2026-12-06T18:47:19Z');
+const SID_X = uuid('d', 2);   // an ordinary interactive session of the fixture store
+test('R8b the early exits: for a reconnect message the crossorg hook and the home hook leave no marker, stamp or output, where an ordinary prompt gets them', { skip: process.platform !== 'win32' }, () => {
+  const w = cworld({ accounts: 1, config: { accountLink: 'off', home: { routing: true } } });
+  w.setApp({ running: false, signedIn: A });
+  const NO_ENV = { CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', CLAUDE_PLUGIN_OPTION_ACCOUNTLINK: 'off' };
+  const iso = (ms) => new Date(ms).toISOString();
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(join(w.acc, 'switch-history.json'), JSON.stringify([{ at: iso(SW - 86400000), acct: OTHER }, { at: iso(SW), acct: A }]));
+  const transcript = join(w.home, 'transcript.jsonl');
+  writeFileSync(transcript, [
+    JSON.stringify({ isSidechain: false, type: 'assistant', uuid: UUID, message: { model: 'claude-x', role: 'assistant', content: [{ type: 'text', text: 'x' }], usage: { input_tokens: 2, cache_creation_input_tokens: 150000, cache_read_input_tokens: 0, output_tokens: 7 } }, timestamp: iso(SW - 3600000) }),
+    JSON.stringify({ isSidechain: false, type: 'user', uuid: UUID, message: { role: 'user', content: 'x' }, timestamp: iso(SW + 60000) }),
+  ].join('\n') + '\n');
+  const markers = () => readdirSync(w.acc).filter((n) => /^crossorg-/.test(n));
+  const stamps = () => readdirSync(w.acc).filter((n) => n.startsWith('home-hook-'));
+  const hook = (entry, args, prompt) => { const r = w.run(args, NO_ENV, { input: JSON.stringify({ session_id: SID_X, transcript_path: transcript, prompt, hook_event_name: 'UserPromptSubmit' }), entry }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  const reconnect = wrap(WAKE_MESSAGE, { artifact: true, lead: true, trailer: true });
+  // the home chat is another session, so this one is in "other" mode and the home hook stamps its evaluation
+  assert.equal(w.run(['home', 'set', '--session', uuid('d', 1)], NO_ENV).status, 0);
+  // the reconnect message first: nothing is written, nothing is printed
+  assert.equal(hook(AH, ['crossorg'], reconnect), '');
+  assert.equal(hook(HH, [], reconnect), '');
+  assert.deepEqual([markers().length, stamps().length], [0, 0], 'no crossorg marker, no home-hook stamp');
+  // the control: the same world, an ordinary prompt, both hooks write
+  assert.match(hook(AH, ['crossorg'], 'next thing'), /account switch/);
+  hook(HH, [], 'next thing');
+  assert.deepEqual([markers().length, stamps().length], [1, 1], 'the fixture is live: an ordinary prompt gets a marker and a stamp');
+});
+
 test('R9 the setting off: the same idle chat is not blocked', { skip: process.platform !== 'win32' }, () => {
   const home = tmp();
   mkdirSync(join(home, '.claude', 'session-sync'), { recursive: true });
@@ -155,12 +192,17 @@ test('R9 the setting off: the same idle chat is not blocked', { skip: process.pl
 });
 
 // ---- the bound: a transcript is read backwards; its size alone never makes a chat not decidable
-const at = (iso, l) => { const o = JSON.parse(l); o.timestamp = iso; return JSON.stringify(o); };
+// the real key order: a queue line has its timestamp right after the operation; a chat record has it right after its uuid, after the message
+const at = (iso, l) => {
+  const o = JSON.parse(l); delete o.timestamp;
+  if (o.type === 'queue-operation') { const { type, operation, ...rest } = o; return JSON.stringify({ type, operation, timestamp: iso, ...rest }); }
+  o.uuid = UUID; o.timestamp = iso; return JSON.stringify(o);
+};
 const DAY0 = '2026-12-09T10:00:00.000Z';   // before the previous app run began
 const RUN = '2026-12-09T15:48:36.520Z';    // the previous app run began (previous rc-wake claim)
 const SINCE = Date.parse(RUN);
 const DAY1 = '2026-12-10T10:00:00.000Z';
-const pad = (n) => Array.from({ length: n }, () => line({ type: 'attachment', timestamp: DAY0, attachment: { pad: 'x'.repeat(900) } }));
+const pad = (n) => Array.from({ length: n }, () => line({ type: 'attachment', uuid: UUID, timestamp: DAY0, attachment: { pad: 'x'.repeat(900) } }));
 
 test('R10 work from before the app run that just ended died with it: not pending, so it does not make a chat busy', () => {
   const f = file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), at(DAY0, toolResult()), at(DAY0, asstDone()), at(DAY1, user('later')), at(DAY1, asstDone()), THIS]);
@@ -395,4 +437,53 @@ test('R27 the hook when the read limit is hit (a slow disk): exit 0, empty stdou
   const logDir = join(home, '.claude', 'session-sync');
   const logs = readdirSync(logDir).filter((n) => n.endsWith('.log')).map((n) => readFileSync(join(logDir, n), 'utf8')).join('\n');
   assert.match(logs, /reconnect message let through \(undecidable:time-limit\)/);
+});
+
+// ---- 0.10.0 second review: a record's own timestamp, every CronCreate call, the notice text ----
+/** An assistant line in the real key order (message first, then uuid and timestamp) whose tool input carries a "timestamp" key of its own. */
+const asstNestedTs = (nested) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'm9', name: 'mcp__x__report', input: { timestamp: nested, note: 'n' } }] } });
+
+test('R28 a record\'s own timestamp is read, never a "timestamp" key inside a tool input; an unreadable one leans toward cut-off work', () => {
+  // old time inside a later tool input must not make the record look older than the bound (the open task before it would be dropped: wrongly idle)
+  const old = judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, toolResult()), at(DAY1, asstDone()), at(DAY1, user('more')), at(DAY1, asstNestedTs('2020-01-01T00:00:00.000Z')), at(DAY1, toolResult()), at(DAY1, asstDone()), THIS], { sinceMs: SINCE });
+  assert.deepEqual([old.decidable, old.cutOff, old.why], [true, true, 'background-open']);
+  // a future time inside a tool input must not move "the last record" ahead of a pending ScheduleWakeup (it would look fired: wrongly idle)
+  const fut = jt([at(T0, user('loop')), at(T0, asstWakeup(45000)), at(LAST, user('x')), at(LAST, asstNestedTs('2030-01-01T00:00:00.000Z')), at(LAST, toolResult()), at(LAST, asstDone()), THIS]);
+  assert.deepEqual([fut.decidable, fut.cutOff, fut.why], [true, true, 'timer-open']);
+  // the same chats without the nested key: the same verdicts
+  assert.equal(judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, toolResult()), at(DAY1, asstDone()), at(DAY1, user('more')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE }).why, 'background-open');
+  // an anchored pattern or a parsed record with its own time still lets a genuinely old task fall out of the window
+  assert.equal(judge([at(DAY0, user('go')), at(DAY0, asstBg('a')), at(DAY0, asstDone()), at(DAY1, user('later')), at(DAY1, asstDone()), THIS], { sinceMs: SINCE }).cutOff, false);
+  // a record whose time cannot be read (no uuid in front of it) stays in the window instead of being taken for old
+  const noUuid = line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'x', run_in_background: true } }] }, timestamp: DAY0 });
+  assert.equal(judge([at(DAY1, user('go')), noUuid, at(DAY1, asstDone()), THIS], { sinceMs: SINCE }).why, 'background-open');
+  // a parsed record (a queued notice) is read by its own top-level key too
+  const q = line({ type: 'queue-operation', operation: 'enqueue', content: QUOTED_NOTICE });
+  assert.equal(judge([at(DAY1, user('go')), at(DAY1, asstBg('a')), at(DAY1, asstDone()), at(DAY1, q), THIS], { sinceMs: SINCE }).cutOff, true);
+});
+
+const textResult = (tu, text, isError) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tu, content: text, ...(isError ? { is_error: true } : {}) }] } });
+const ONE_SHOT = (id) => `Scheduled one-shot task ${id} (38 16 12 12 *). Next run: Dec 12 4:38pm. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`;
+
+test('R29 every CronCreate call counts: a result in another key order, a text-only result, or no result at all is a timer; a failed call or a deleted job is not', () => {
+  const ahead = Date.parse(LAST) + 3600000;
+  // the structured result with its keys in another order (the reviewer's C2)
+  const reordered = line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'Scheduled' }] }, toolUseResult: { id: 'job1', recurring: false, humanSchedule: 's', durable: false, nextFireAt: ahead } });
+  assert.equal(jt(idleAfter(asstCron('c1'), reordered)).why, 'timer-open');
+  const reorderedPast = reordered.replace(String(ahead), String(Date.parse(LAST) - 3600000));
+  assert.equal(jt(idleAfter(asstCron('c1'), reorderedPast)).cutOff, false, 'a one-shot that fired');
+  // a result with only text (no toolUseResult; 1 of 6 real CronCreate results): next fire unknown, so it may be ahead
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', ONE_SHOT('job1')))).why, 'timer-open');
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', ONE_SHOT('job1')), asstCronDelete('job1'))).cutOff, false, 'deleted, the id read from the text');
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', ONE_SHOT('job1')), asstCronDelete('other'))).cutOff, true);
+  // no result at all (the app quit before it was written)
+  assert.equal(jt(idleAfter(asstCron('c1'))).why, 'timer-open');
+  // a call that failed scheduled nothing
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', 'Error: invalid cron expression', true))).cutOff, false);
+  // a recurring job with a text-only result: open inside its 7 days
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', 'Scheduled recurring task job2 (*/5 * * * *). Session-only (not written to disk).'))).why, 'timer-open');
+  // several calls: one deleted, one never answered
+  assert.equal(jt(idleAfter(asstCron('c1'), textResult('c1', ONE_SHOT('job1')), asstCronDelete('job1'), asstCron('c2'))).why, 'timer-open');
+  // another tool's result that happens to start with the same words does not make a timer
+  assert.equal(jt(idleAfter(textResult('zz', ONE_SHOT('job9')))).cutOff, false);
 });

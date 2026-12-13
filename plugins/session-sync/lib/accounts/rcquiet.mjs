@@ -8,7 +8,8 @@
  * Every session-sync UserPromptSubmit hook calls isReconnectPrompt() first and leaves its own state alone for such a prompt (crossorg marker,
  * rc-wake claim, home relay, artifact notices). The hooks of one prompt run in parallel as separate processes, so the recogniser is pure and strict.
  *
- * Timers (CronCreate, ScheduleWakeup) live in the CLI process and die with it; one that was still ahead at the restart counts as unfinished work.
+ * Timers (CronCreate, ScheduleWakeup) live in the CLI process and die with it; one that was still ahead of the newest record before the reconnect message
+ * (the moment the app quit; not the restart) counts as unfinished work. Every CronCreate call counts, also one whose result cannot be read; a failed call does not.
  *
  * Judging "cut off" reads a bounded tail of the transcript (never the whole file; some are over 500 MB) and takes only record types, flags and
  * tool names out of a line, never message text. A background task that could have started before the part read makes the chat "not decidable":
@@ -73,12 +74,23 @@ const BLOCK = 2 * 1024 * 1024;
  */
 export const READ_MS = 4000;
 
-const TS_RE = /"timestamp":"(\d{4}-\d\d-\d\dT[\d:.]{8,12}Z)"/;
-/** The record's own timestamp (ms), or 0. Text inside a message has its quotes escaped, so the plain pattern is the record's. */
-function stampOf(line) {
-  const m = TS_RE.exec(line.length > 200000 ? line.slice(0, 100000) + line.slice(-100000) : line);
+const ISO = '(\\d{4}-\\d\\d-\\d\\dT[\\d:.]{8,12}Z)';
+/** A record's own timestamp, by key order: a queue line starts with it; a chat record has it right after its uuid (checked on 31000 real user and assistant lines). */
+const TS_QUEUE = new RegExp(`^\\{"type":"queue-operation","operation":"[a-z-]{1,20}","timestamp":"${ISO}"`);
+const TS_AFTER_UUID = new RegExp(`"uuid":"[0-9a-fA-F-]{36}","timestamp":"${ISO}"`);
+const TS_BEFORE_UUID = new RegExp(`"timestamp":"${ISO}","uuid":"[0-9a-fA-F-]{36}"`);   // system records
+/**
+ * The record's own top-level timestamp (ms), or 0 when it cannot be read; 0 is the value that leans toward cut-off work (the record stays in the window,
+ * a timer counts as not yet fired). Never the first "timestamp" in the line: a tool input can carry a key of that name before the record's own.
+ * any: also the system records' key order (only for judging the age of a block, never for a verdict fact).
+ */
+function stampOf(line, any = false) {
+  const l = line.length > 200000 ? line.slice(0, 100000) + line.slice(-100000) : line;
+  const m = TS_QUEUE.exec(l) ?? TS_AFTER_UUID.exec(l) ?? (any ? TS_BEFORE_UUID.exec(l) : null);
   return m ? Date.parse(m[1]) || 0 : 0;
 }
+/** The timestamp of a parsed record (ms), or 0. */
+const parsedStamp = (rec) => (rec && typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) || 0 : 0);
 
 const TERMINAL = /<status>(completed|failed|killed|stopped)/;
 const NOTICE = '<task-notification>';
@@ -143,8 +155,39 @@ function timerCallsOf(line) {
   }
   return { wakes, dels };
 }
-/** The result of a CronCreate call: the job id, whether it repeats, whether it is written to disk (survives the app), when it fires next (ms). */
-const CRON_RESULT = /"toolUseResult":\{"id":"([^"]{1,80})","humanSchedule":"[^"]{0,200}","recurring":(true|false),"durable":(true|false),"nextFireAt":(\d{10,16})/;
+/** The tool-use ids of the CronCreate calls of this assistant line. Every one is kept: a call whose result cannot be read still counts as a timer. */
+function cronCallIds(line) {
+  const out = [];
+  for (const seg of line.split('"type":"tool_use"').slice(1)) {
+    const head = seg.slice(0, 400);
+    if (head.includes('"name":"CronCreate"')) out.push(/"id":"([^"]{1,80})"/.exec(head)?.[1] ?? '?');
+  }
+  return out;
+}
+/** The text a CronCreate result says when the record has no structured toolUseResult: "Scheduled one-shot task <id> (<cron>). ... Session-only (...)". */
+const CRON_TEXT = /^Scheduled (one-shot |recurring )?(?:task|job) ([^\s(]{1,80})/;
+/**
+ * The CronCreate result facts of a short user line, per tool_use_id of its tool_result blocks (the PARSED record decides): { callId, error, structured, id,
+ * recurring, durable, next }. The structured result (toolUseResult: id, recurring, durable, nextFireAt in any key order) is preferred; else the result text.
+ * Only a line that can hold one is parsed (a prefilter), and never a long line: a CronCreate result is short.
+ */
+function cronResultsOf(rec) {
+  const out = [];
+  const blocks = Array.isArray(rec?.message?.content) ? rec.message.content : [];
+  const t = rec?.toolUseResult && typeof rec.toolUseResult === 'object' ? rec.toolUseResult : null;
+  const structured = !!t && typeof t.id === 'string' && typeof t.nextFireAt === 'number';
+  for (const b of blocks) {
+    if (!b || b.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
+    const r = { callId: b.tool_use_id, error: b.is_error === true, structured: false };
+    if (structured && blocks.length === 1) Object.assign(r, { structured: true, id: t.id, recurring: t.recurring === true, durable: t.durable === true, next: t.nextFireAt });
+    else {
+      const m = CRON_TEXT.exec(leadText(b.content));
+      if (m) { r.id = m[2]; r.recurring = m[1] ? m[1].trim() === 'recurring' : undefined; }
+    }
+    out.push(r);
+  }
+  return out;
+}
 
 /**
  * One line to the small fact the verdict needs, or null. Only record types, flags, tool names and the stop reason are looked at, never text.
@@ -152,10 +195,11 @@ const CRON_RESULT = /"toolUseResult":\{"id":"([^"]{1,80})","humanSchedule":"[^"]
  */
 function factOf(line) {
   if (line.includes('"type":"queue-operation"')) {
-    const f = { ts: stampOf(line), pend: 0, doneId: '' };
+    const f = { ts: stampOf(line), pend: 0, doneId: '' };   // (a queue line is parsed only when a pre-filter below hits)
     const enq = line.includes('"operation":"enqueue"');
     if (line.includes(NOTICE) || line.includes(RECONNECT_SIGNATURE)) {   // pre-filter; the parsed content decides
-      const text = parseLine(line).content;
+      const q = parseLine(line); const text = q.content;
+      if (parsedStamp(q)) f.ts = parsedStamp(q);
       // a reconnect message's own enqueue is a queue item like any other (its dequeue balances it), but the newest one also marks the moment the hook is judging
       if (enq && typeof text === 'string' && isReconnectPrompt(text)) f.wake = true;
       else f.doneId = closedId(text);
@@ -173,17 +217,20 @@ function factOf(line) {
     let rec = null; const R = () => rec ?? (rec = parseLine(line));
     // this prompt is already in the transcript when the hook runs; a user line that only quotes the text is a prompt like any other
     if (line.includes(RECONNECT_SIGNATURE) && isReconnectPrompt(wholeText(R().message?.content))) return null;
-    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { f.doneId = closedId(leadText(R().message.content)); f.main = 'user-result'; return f; }
+    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { f.doneId = closedId(leadText(R().message.content)); f.main = 'user-result'; if (parsedStamp(rec)) f.ts = parsedStamp(rec); return f; }
     f.main = line.includes(INTERRUPT) && startsInterrupted(R().message?.content) ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
-    if (f.main === 'user-result' && line.includes('"nextFireAt"')) {
-      const m = CRON_RESULT.exec(line.length > 200000 ? line.slice(0, 100000) : line);
-      if (m) f.cron = { id: m[1], recurring: m[2] === 'true', durable: m[3] === 'true', next: Number(m[4]) };
+    // a CronCreate result is short; a line that cannot hold one is not parsed for it
+    if (f.main === 'user-result' && line.length <= 20000 && (line.includes('"nextFireAt"') || line.includes('"Scheduled ') || line.includes('"is_error":true'))) {
+      const rs = cronResultsOf(R());
+      if (rs.length) f.cronResults = rs;
     }
+    if (parsedStamp(rec)) f.ts = parsedStamp(rec);   // the parsed record's own timestamp wins over the key-order pattern
     return f;
   }
   if (line.includes('"model":"<synthetic>"')) return null;
   const toolUse = line.includes('"type":"tool_use"');
   if (toolUse && (line.includes('"run_in_background":true') || line.includes('"name":"Monitor"'))) f.startIds = startedIds(line);
+  if (toolUse && line.includes('"name":"CronCreate"')) f.cronCalls = cronCallIds(line);
   if (toolUse && (line.includes('"name":"ScheduleWakeup"') || line.includes('"name":"CronDelete"'))) { const t = timerCallsOf(line); f.wakeDelays = t.wakes; f.cronDels = t.dels; }
   f.main = (line.includes('"stop_reason":"end_turn"') && !toolUse) ? 'assistant-done' : 'assistant-open';
   return f;
@@ -240,7 +287,7 @@ export function judgeTail(file, o = {}) {
         facts.push(f);
       }
       if (sinceMs && !reached) {   // any record shows the age of this block, not only the ones the verdict uses (attachments, snapshots)
-        for (let k = 0, seen = 0; k < lines.length && seen < 20; k++) { if (!lines[k]) continue; seen++; const ts = stampOf(lines[k]); if (ts) { if (ts < sinceMs) reached = true; break; } }
+        for (let k = 0, seen = 0; k < lines.length && seen < 20; k++) { if (!lines[k]) continue; seen++; const ts = stampOf(lines[k], true); if (ts) { if (ts < sinceMs) reached = true; break; } }
         if (reached && main) break;
       }
       if (pos === 0) { start = 0; reached = true; break; }
@@ -250,7 +297,7 @@ export function judgeTail(file, o = {}) {
     const open = new Set(); let pending = 0;
     // A timer lives in the CLI process, so what died is what had not fired when the process did. The process ended with its newest record, which is the last
     // one before the reconnect message (not the restart: a timer due between the quit and the restart never fired). No timestamp known: assume it did not fire.
-    let last = 0; let beforeWake = true; const dues = []; const crons = new Map();
+    let last = 0; let beforeWake = true; const dues = []; const crons = new Map();   // crons: CronCreate tool-use id -> what is known of that job
     for (let i = facts.length - 1; i >= 0; i--) {   // oldest first
       const f = facts[i];
       if (f === wakeFact) beforeWake = false;
@@ -259,13 +306,20 @@ export function judgeTail(file, o = {}) {
       for (const id of f.startIds ?? []) open.add(id);
       if (f.doneId) open.delete(f.doneId);
       for (const ms of f.wakeDelays ?? []) dues.push(f.ts ? f.ts + ms : Infinity);
-      if (f.cron) crons.set(f.cron.id, { ...f.cron, ts: f.ts });
-      for (const id of f.cronDels ?? []) crons.delete(id);
+      for (const cid of f.cronCalls ?? []) crons.set(cid, { ts: f.ts, read: false });
+      for (const r of f.cronResults ?? []) {   // a result of a CronCreate call seen in the window, or a structured one (its call may lie just before the window)
+        let c = crons.get(r.callId);
+        if (!c && r.structured) { c = { ts: f.ts }; crons.set(r.callId, c); }
+        if (c) Object.assign(c, { read: true, error: r.error, id: r.id, recurring: r.recurring, durable: r.durable, next: r.next, ts: c.ts || f.ts });
+      }
+      for (const id of f.cronDels ?? []) for (const [k, c] of crons) if (c.id === id) crons.delete(k);
     }
     let timer = dues.some((d) => d > last);
     for (const c of crons.values()) {
+      if (c.error) continue;     // the call failed: nothing was scheduled
       if (c.durable) continue;   // written to disk: the CLI brings it back, nothing is lost
-      if (c.recurring ? (!c.ts || c.ts + RECURRING_LIFE_MS > last) : c.next > last) timer = true;
+      // no readable result, or a one-shot whose next fire is not in the result: it may still be ahead, so it counts
+      if (c.recurring ? (!c.ts || c.ts + RECURRING_LIFE_MS > last) : !Number.isFinite(c.next) || c.next > last) timer = true;
     }
     const bytes = end - pos;
     if (open.size > 0) return { decidable: true, cutOff: true, why: 'background-open', bytes };
@@ -293,7 +347,7 @@ export function previousAppStartMs(accDir, currentStartMs) {
   } catch { return 0; }
 }
 
-export const BLOCK_REASON = 'Remote Control is reconnected. This chat had no unfinished work, so it was not sent to the model.';
+export const BLOCK_REASON = 'The reconnect message was not sent to the model: this chat had no unfinished work. Remote Control is reconnected.';
 
 /**
  * The hook decision for one prompt.
