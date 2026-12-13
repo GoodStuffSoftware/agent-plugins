@@ -4,6 +4,9 @@
  * After an app restart one session sends every idle session the reconnect message (rcrestore.mjs WAKE_MESSAGE). The Remote Control link comes up
  * before the first model request, so a UserPromptSubmit hook that blocks the prompt is enough to reconnect the chat: no model call happens.
  * A chat whose work the restart cut off (a running turn, background agents or tasks with no completion recorded) still gets the message, so it resumes.
+ * Background work is recognised by what the transcript says it started: a call with run_in_background true, a Monitor call, and any tool RESULT that
+ * says it launched something (toolUseResult isAsync true, status "async_launched", a backgroundTaskId or a resumedAgentId: an Agent that runs in the
+ * background by default, a SendMessage that resumes a finished agent, a Bash or PowerShell moved to the background later, a Workflow).
  *
  * Every session-sync UserPromptSubmit hook calls isReconnectPrompt() first and leaves its own state alone for such a prompt (crossorg marker,
  * rc-wake claim, home relay, artifact notices). The hooks of one prompt run in parallel as separate processes, so the recogniser is pure and strict.
@@ -120,10 +123,17 @@ function startsInterrupted(content) {
   if (!Array.isArray(content)) return false;
   return content.some((b) => b && b.type !== 'tool_result' && typeof b.text === 'string' && b.text.startsWith(INTERRUPT));
 }
-/** The task a notification closes: its tool-use id (the call that started it), else its task id. A completion is written twice (queue line and user line), so ids, not counts. text: a record's own text, which must START with the notice. */
-function closedId(text) {
-  if (typeof text !== 'string' || !text.trimStart().startsWith(NOTICE) || !TERMINAL.test(text)) return '';
-  return /<tool-use-id>([^<]{1,80})</.exec(text)?.[1] ?? /<task-id>([^<]{1,80})</.exec(text)?.[1] ?? '?';
+/**
+ * The launch a terminal notification closes: { id } its tool-use id (the call that started it; for a resumed agent the SendMessage call), else { task }
+ * its task id (about a third of real notices carry no tool-use id), else { id: '?' } (closes a launch whose id could not be read). A completion is written
+ * twice (queue line and user line), so ids, not counts. text: a record's own text, which must START with the notice. null: not a terminal notice.
+ */
+function closedOf(text) {
+  if (typeof text !== 'string' || !text.trimStart().startsWith(NOTICE) || !TERMINAL.test(text)) return null;
+  const id = /<tool-use-id>([^<]{1,80})</.exec(text)?.[1];
+  if (id) return { id };
+  const task = /<task-id>([^<]{1,80})</.exec(text)?.[1];
+  return task ? { task } : { id: '?' };
 }
 /**
  * The tool calls of this line that start a background task: ids of the tool_use blocks with run_in_background (any length of command or prompt), and of
@@ -134,10 +144,31 @@ function startedIds(line) {
   const out = [];
   for (const seg of line.split('"type":"tool_use"').slice(1)) {
     const head = seg.slice(0, 400);
-    if (seg.includes('"run_in_background":true') || head.includes('"name":"Monitor"')) out.push(/"id":"([^"]{1,80})"/.exec(head)?.[1] ?? '?');
+    const monitor = head.includes('"name":"Monitor"');
+    if (seg.includes('"run_in_background":true') || monitor) out.push({ id: /"id":"([^"]{1,80})"/.exec(head)?.[1] ?? '?', kind: monitor ? 'monitor' : 'flagged-call' });
   }
   return out;
 }
+/** The raw keys that can mark a launching tool result (a pre-filter only: the parsed record decides, and a quoted key has its quote marks escaped, so it does not match). */
+const LAUNCH_KEYS = ['"isAsync":true', '"status":"async_launched"', '"backgroundTaskId":', '"resumedAgentId":'];
+/**
+ * The launches a tool result line reports (the PARSED record decides, at any line length): its top-level toolUseResult has isAsync true, status
+ * "async_launched", a backgroundTaskId or a resumedAgentId. One per tool_result block, keyed by its tool_use_id, with the task id the later notice may carry
+ * (agentId, backgroundTaskId, resumedAgentId or taskId). A result that is an error started nothing. kind: what launched (agent, resume, bash, workflow).
+ */
+function launchesOf(rec) {
+  const t = rec?.toolUseResult;
+  if (!t || typeof t !== 'object' || Array.isArray(t)) return [];
+  const str = (v) => (typeof v === 'string' && v && v.length <= 80 ? v : '');
+  const task = str(t.resumedAgentId) || str(t.backgroundTaskId) || str(t.agentId) || str(t.taskId);
+  const launched = t.isAsync === true || t.status === 'async_launched' || !!str(t.backgroundTaskId) || !!str(t.resumedAgentId);
+  if (!launched) return [];
+  const kind = str(t.resumedAgentId) ? 'resume' : str(t.backgroundTaskId) ? 'bash' : str(t.agentId) ? 'agent' : 'workflow';
+  const blocks = Array.isArray(rec?.message?.content) ? rec.message.content : [];
+  return blocks.filter((b) => b && b.type === 'tool_result' && typeof b.tool_use_id === 'string' && b.tool_use_id && b.is_error !== true).map((b) => ({ id: b.tool_use_id.slice(0, 80), task, kind }));
+}
+/** The tool-use ids of the failed tool results of a parsed user record: a flagged call whose result is an error started nothing. */
+const failedIdsOf = (rec) => (Array.isArray(rec?.message?.content) ? rec.message.content : []).filter((b) => b && b.type === 'tool_result' && b.is_error === true && typeof b.tool_use_id === 'string').map((b) => b.tool_use_id.slice(0, 80));
 
 /** A recurring cron job expires by itself after this long (the CLI's own limit). */
 const RECURRING_LIFE_MS = 7 * 86400000;
@@ -195,14 +226,14 @@ function cronResultsOf(rec) {
  */
 function factOf(line) {
   if (line.includes('"type":"queue-operation"')) {
-    const f = { ts: stampOf(line), pend: 0, doneId: '' };   // (a queue line is parsed only when a pre-filter below hits)
+    const f = { ts: stampOf(line), pend: 0, doneId: '', doneTask: '' };   // (a queue line is parsed only when a pre-filter below hits)
     const enq = line.includes('"operation":"enqueue"');
     if (line.includes(NOTICE) || line.includes(RECONNECT_SIGNATURE)) {   // pre-filter; the parsed content decides
       const q = parseLine(line); const text = q.content;
       if (parsedStamp(q)) f.ts = parsedStamp(q);
       // a reconnect message's own enqueue is a queue item like any other (its dequeue balances it), but the newest one also marks the moment the hook is judging
       if (enq && typeof text === 'string' && isReconnectPrompt(text)) f.wake = true;
-      else f.doneId = closedId(text);
+      else { const c = closedOf(text); f.doneId = c?.id ?? ''; f.doneTask = c?.task ?? ''; }
     }
     if (enq) f.pend = 1;
     else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) f.pend = -1;
@@ -212,13 +243,22 @@ function factOf(line) {
   const asst = !user && line.includes('"type":"assistant"');
   if (!user && !asst) return null;
   if (line.includes('"isSidechain":true')) return null;
-  const f = { ts: stampOf(line), main: null, startIds: [], doneId: '' };
+  const f = { ts: stampOf(line), main: null, startIds: [], doneId: '', doneTask: '' };
   if (user) {
     let rec = null; const R = () => rec ?? (rec = parseLine(line));
     // this prompt is already in the transcript when the hook runs; a user line that only quotes the text is a prompt like any other
     if (line.includes(RECONNECT_SIGNATURE) && isReconnectPrompt(wholeText(R().message?.content))) return null;
-    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { f.doneId = closedId(leadText(R().message.content)); f.main = 'user-result'; if (parsedStamp(rec)) f.ts = parsedStamp(rec); return f; }
+    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { const c = closedOf(leadText(R().message.content)); f.doneId = c?.id ?? ''; f.doneTask = c?.task ?? ''; f.main = 'user-result'; if (parsedStamp(rec)) f.ts = parsedStamp(rec); return f; }
     f.main = line.includes(INTERRUPT) && startsInterrupted(R().message?.content) ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
+    // a tool result that says it launched background work (any length: the parsed record decides); a failed result cancels a flagged call
+    if (f.main === 'user-result' && line.includes('"toolUseResult"') && LAUNCH_KEYS.some((k) => line.includes(k))) {
+      const ls = launchesOf(R());
+      if (ls.length) f.launches = ls;
+    }
+    if (f.main === 'user-result' && line.includes('"is_error":true') && line.length <= 200000) {   // a failure hidden by the length leans to cut-off work: the flagged call stays open
+      const fl = failedIdsOf(R());
+      if (fl.length) f.failedIds = fl;
+    }
     // a CronCreate result is short; a line that cannot hold one is not parsed for it
     if (f.main === 'user-result' && line.length <= 20000 && (line.includes('"nextFireAt"') || line.includes('"Scheduled ') || line.includes('"is_error":true'))) {
       const rs = cronResultsOf(R());
@@ -294,7 +334,10 @@ export function judgeTail(file, o = {}) {
     }
     if (!main) return { decidable: false, cutOff: false, why: 'no-main-record' };
     if (!reached) return { decidable: false, cutOff: false, why: 'window-short' };
-    const open = new Set(); let pending = 0;
+    const open = new Map(); const closed = new Set(); let pending = 0;   // open: launch id -> { task, kind }; a launch that ended or failed is not opened again
+    const addOpen = (id, task, kind) => { if (closed.has(id)) return; const o = open.get(id); if (o) { if (task && !o.task) o.task = task; if (kind && o.kind === 'flagged-call') o.kind = kind; } else open.set(id, { task: task || '', kind }); };
+    const closeId = (id) => { open.delete(id); closed.add(id); };
+    const closeTask = (task) => { for (const [id, o] of open) if (o.task === task) { closeId(id); return; } };   // a notice with only a task id ends the OLDEST open launch of that task: one never closes another task's launch, and a lost ending leaves the newer one open
     // A timer lives in the CLI process, so what died is what had not fired when the process did. The process ended with its newest record, which is the last
     // one before the reconnect message (not the restart: a timer due between the quit and the restart never fired). No timestamp known: assume it did not fire.
     let last = 0; let beforeWake = true; const dues = []; const crons = new Map();   // crons: CronCreate tool-use id -> what is known of that job
@@ -303,8 +346,11 @@ export function judgeTail(file, o = {}) {
       if (f === wakeFact) beforeWake = false;
       if (beforeWake && f.ts > last) last = f.ts;
       if (f.pend) pending = Math.max(0, pending + f.pend);
-      for (const id of f.startIds ?? []) open.add(id);
-      if (f.doneId) open.delete(f.doneId);
+      for (const s of f.startIds ?? []) addOpen(s.id, '', s.kind);
+      for (const l of f.launches ?? []) addOpen(l.id, l.task, l.kind);
+      for (const id of f.failedIds ?? []) closeId(id);
+      if (f.doneId) closeId(f.doneId);
+      else if (f.doneTask) closeTask(f.doneTask);
       for (const ms of f.wakeDelays ?? []) dues.push(f.ts ? f.ts + ms : Infinity);
       for (const cid of f.cronCalls ?? []) crons.set(cid, { ts: f.ts, read: false });
       for (const r of f.cronResults ?? []) {   // a result of a CronCreate call seen in the window, or a structured one (its call may lie just before the window)
@@ -322,7 +368,7 @@ export function judgeTail(file, o = {}) {
       if (c.recurring ? (!c.ts || c.ts + RECURRING_LIFE_MS > last) : !Number.isFinite(c.next) || c.next > last) timer = true;
     }
     const bytes = end - pos;
-    if (open.size > 0) return { decidable: true, cutOff: true, why: 'background-open', bytes };
+    if (open.size > 0) return { decidable: true, cutOff: true, why: 'background-open', bytes, kinds: [...new Set([...open.values()].map((o) => o.kind))] };
     if (pending > 0) return { decidable: true, cutOff: true, why: 'queued-prompt', bytes };
     if (timer) return { decidable: true, cutOff: true, why: 'timer-open', bytes };
     if (main.main === 'assistant-done' || main.main === 'interrupted') return { decidable: true, cutOff: false, why: main.main === 'interrupted' ? 'user-stopped' : 'idle', bytes };

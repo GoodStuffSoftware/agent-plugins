@@ -488,3 +488,76 @@ test('R29 every CronCreate call counts: a result in another key order, a text-on
   // another tool's result that happens to start with the same words does not make a timer
   assert.equal(jt(idleAfter(textResult('zz', ONE_SHOT('job9')))).cutOff, false);
 });
+
+// ---- 0.10.0 third review: background work is recognised from what the tool RESULT says it launched ----
+const asstCall = (id, name, input = {}) => line({ type: 'assistant', isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id, name, input }] } });
+const resultWith = (id, toolUseResult, isError) => line({ type: 'user', isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'r', ...(isError ? { is_error: true } : {}) }] }, toolUseResult });
+const noticeTask = (status, task, kind = 'queue') => {
+  const content = `<task-notification>\n<task-id>${task}</task-id>\n<status>${status}</status>\n</task-notification>`;
+  return kind === 'queue' ? line({ type: 'queue-operation', operation: 'enqueue', content }) : line({ type: 'user', isSidechain: false, message: { role: 'user', content } });
+};
+// each launch kind: [the call, its result, the task id a later notice may carry, the tool-use id it carries]
+const LAUNCHES = {
+  'agent by default': () => [asstCall('L1', 'Agent', { description: 'd', prompt: 'p' }), resultWith('L1', { isAsync: true, status: 'async_launched', agentId: 'ag1', description: 'd', prompt: 'p', outputFile: 'o', canReadOutputFile: true }), 'ag1', 'L1'],
+  'agent with the flag false': () => [asstCall('L1', 'Agent', { description: 'd', prompt: 'p', run_in_background: false }), resultWith('L1', { isAsync: true, status: 'async_launched', agentId: 'ag1' }), 'ag1', 'L1'],
+  'SendMessage resuming a finished agent': () => [asstCall('L1', 'SendMessage', { to: 'x', message: 'm' }), resultWith('L1', { success: true, message: 'm', resumedAgentId: 'ag1' }), 'ag1', 'L1'],
+  'Bash moved to the background later': () => [asstCall('L1', 'Bash', { command: 'sleep 99' }), resultWith('L1', { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bk1' }), 'bk1', 'L1'],
+  'PowerShell moved to the background later': () => [asstCall('L1', 'PowerShell', { command: 'x' }), resultWith('L1', { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bk1' }), 'bk1', 'L1'],
+  'Workflow': () => [asstCall('L1', 'Workflow', { name: 'w' }), resultWith('L1', { runId: 'r', status: 'async_launched', taskId: 'wf1', summary: 's' }), 'wf1', 'L1'],
+};
+const jl = (...mid) => judge([at(DAY1, user('go')), ...mid.flat().map((l) => at(DAY1, l)), at(DAY1, asstDone()), THIS], { sinceMs: SINCE });
+
+test('R30 every kind of launch counts from its result: open at the restart lets the message through; closed by its tool-use id or by a task id alone blocks it', () => {
+  for (const [kind, mk] of Object.entries(LAUNCHES)) {
+    const [call, res, task, tid] = mk();
+    assert.deepEqual(pick(jl(call, res)), { decidable: true, cutOff: true, why: 'background-open' }, kind);
+    assert.equal(jl(call, res, notifyQueue('completed', tid), deq(), notifyUser('completed', tid)).cutOff, false, `${kind}: closed by its tool-use id`);
+    assert.equal(jl(call, res, noticeTask('completed', task), deq(), noticeTask('completed', task, 'user')).cutOff, false, `${kind}: closed by a notice with only the task id (written twice)`);
+    assert.equal(jl(call, res, noticeTask('failed', task), deq()).cutOff, false, `${kind}: a failed notice with only the task id`);
+    assert.equal(jl(call, res, noticeTask('completed', 'another'), deq()).why, 'background-open', `${kind}: another task's notice closes nothing`);
+    assert.equal(jl(call, res, notifyUser('completed', 'other-call')).why, 'background-open', `${kind}: another call's notice closes nothing`);
+    assert.equal(jl(call, res, noticeTask('running', task, 'user')).why, 'background-open', `${kind}: a running notice is not an end`);
+    // old transcripts: the result is missing (the app quit first) and the call has the flag: still counted
+  }
+  assert.equal(jl(asstCall('F1', 'Bash', { command: 'x', run_in_background: true })).why, 'background-open', 'a flagged call with no result');
+  assert.equal(jl(asstCall('F1', 'Bash', { command: 'x', run_in_background: true }), resultWith('F1', { backgroundTaskId: 'bk9' }), noticeTask('completed', 'bk9'), deq()).cutOff, false, 'the flagged call and its result are one launch, closed by the task id');
+  assert.equal(jl(asstCall('F1', 'Bash', { command: 'x', run_in_background: true }), resultWith('F1', { backgroundTaskId: 'bk9' }), notifyUser('completed', 'F1')).cutOff, false, 'the same id counts once');
+});
+
+test('R31 a flagged call whose result is an error started nothing; a launch whose result is an error neither', () => {
+  assert.equal(jl(asstCall('F1', 'Bash', { command: 'x', run_in_background: true }), textResult('F1', 'Error: nope', true)).cutOff, false);
+  assert.equal(jl(asstCall('A1', 'Agent', { description: 'd' }), resultWith('A1', { isAsync: true, status: 'async_launched', agentId: 'ag1' }, true)).cutOff, false);
+});
+
+test('R32 an agent that finished, was resumed by SendMessage and was still running: open; its notice (the SendMessage call id, or only the task id) closes it', () => {
+  const [agentCall, agentRes] = LAUNCHES['agent by default']();
+  const [sendCall, sendRes] = [asstCall('S1', 'SendMessage', { to: 'ag1', message: 'again' }), resultWith('S1', { success: true, message: 'm', resumedAgentId: 'ag1' })];
+  const first = [agentCall, agentRes, notifyQueue('completed', 'L1'), deq(), notifyUser('completed', 'L1'), asstDone()];
+  assert.equal(jl(first).cutOff, false, 'finished');
+  assert.deepEqual(pick(jl(first, sendCall, sendRes)), { decidable: true, cutOff: true, why: 'background-open' }, 'resumed and still running');
+  assert.equal(jl(first, sendCall, sendRes, notifyUser('completed', 'S1')).cutOff, false, 'the resumed run ended: the notice carries the SendMessage id');
+  assert.equal(jl(first, sendCall, sendRes, noticeTask('completed', 'ag1'), deq()).cutOff, false, 'the resumed run ended: the notice has only the task id');
+  // the first run's own late notice (its tool-use id) does not end the resumed one
+  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, notifyUser('completed', 'L1')).why, 'background-open');
+  // one task-only notice ends the OLDEST open launch of that task; the newer stays open (a lost ending is never read as an end)
+  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq()).why, 'background-open');
+  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq(), noticeTask('completed', 'ag1'), deq()).cutOff, false);
+});
+
+test('R33 a tool output or a prompt that only quotes the launch keys counts for nothing; a long result line still counts', () => {
+  const quote = '{"isAsync":true,"status":"async_launched","agentId":"ag1","backgroundTaskId":"bk1","resumedAgentId":"ag1"}';
+  const read = (id, tur) => [asstCall(id, 'Read', { file_path: 'x' }), tur];
+  // the keys inside a text field of a tool result, as the toolUseResult of a Read or Grep, and in a prompt
+  assert.equal(jl(read('Q1', resultWith('Q1', { file: { content: quote } }))).cutOff, false);
+  assert.equal(jl(read('Q2', textResult('Q2', quote))).cutOff, false);
+  assert.equal(jl(read('Q3', resultWith('Q3', { stdout: quote, stderr: '', interrupted: false }))).cutOff, false);
+  assert.equal(jl(user(`what does ${quote} mean?`)).cutOff, false);
+  assert.equal(jl(asstCall('Q4', 'Bash', { command: `echo '${quote}'` }), resultWith('Q4', { stdout: quote })).cutOff, false);
+  // keys that are not a launch: false and empty values
+  assert.equal(jl(read('Q5', resultWith('Q5', { isAsync: false, status: 'completed', backgroundTaskId: '', resumedAgentId: null }))).cutOff, false);
+  // a result line of any length is parsed: a 300 kB one still counts
+  const [call, res] = LAUNCHES['agent by default']();
+  const big = JSON.parse(res); big.toolUseResult.prompt = 'x'.repeat(300000);
+  assert.ok(JSON.stringify(big).length > 250000);
+  assert.equal(jl(call, JSON.stringify(big)).why, 'background-open');
+});
