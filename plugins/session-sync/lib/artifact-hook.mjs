@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { STATE_DIR, loadConfig } from './config.mjs';
 import { restoreQuiet, reconnectQuiet, afterSwitchQuiet, claimAfterSwitchNudge, nudgedSessionFinished, noteAfterSwitchSkip, afterSwitchInstruction } from './accounts/restore-due.mjs';
+import { isReconnectPrompt } from './accounts/rcquiet.mjs';
 import { QUEUE_DIR, entryFromHook, isNewArtifact, enqueue, wake, featureOn, activeAccount, interactiveSessionFor } from './artifacts.mjs';
 
 const mode = process.argv[2];
@@ -62,6 +63,8 @@ async function readInput() {
 
 try {
   const input = await readInput();
+  // 0.10.0: a Remote Control reconnect message (accounts/rcquiet.mjs) is none of this hook's business: no notice, no claim, no marker is spent on it
+  if (mode !== 'capture' && isReconnectPrompt(input.prompt)) process.exit(0);
   if (mode === 'capture') {
     // Cheapest checks first: the matcher already limits this to the Artifact tool, and only a publish without a url is new.
     if (input.tool_name === 'Artifact' && isNewArtifact(input.tool_input)) {

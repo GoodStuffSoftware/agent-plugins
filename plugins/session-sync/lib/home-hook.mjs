@@ -28,6 +28,8 @@ try {
   const { makeCtx } = await import('./accounts/state.mjs');
   const { homeHookText, readoptHome, readHookInput } = await import('./home/hook.mjs');
   const input = await readHookInput();
+  // 0.10.0: a Remote Control reconnect message (accounts/rcquiet.mjs) spends no relay claim and gets no instruction
+  if (mode === 'prompt' && (await import('./accounts/rcquiet.mjs')).isReconnectPrompt(input?.prompt)) process.exit(0);
   if (mode === 'comments') {
     const { commentsHookText } = await import('./home/comments-cmd.mjs');
     const text = await commentsHookText(makeCtx(), input, { cfg: loadConfig(), log });

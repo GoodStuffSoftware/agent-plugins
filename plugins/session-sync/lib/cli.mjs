@@ -34,11 +34,12 @@ import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
 import { makeCtx, loadState, withAccountsLock, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
 import { listFolders, groupOf, accountsOf, pendingPairs, answerPairs } from './accounts/folders.mjs';
-import { appState, lockfilePresent, signedInNow } from './accounts/appstate.mjs';
+import { appState, lockfilePresent, lockStartedAtMs, signedInNow } from './accounts/appstate.mjs';
 import { identityPass, identityTarget } from './accounts/transcript-identity.mjs';
 import { liveCliProcs } from './accounts/proc.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
+import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
 import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone } from './accounts/rclinks.mjs';
@@ -376,7 +377,7 @@ let waiterArmedHere = false;   // this process already armed (or joined) the wai
 const armWaiter = (ctx, reason) => { waiterArmedHere = true; return ensureWaiter(ctx, reason, spawnWaiter); };
 
 /** The Remote Control restore settings (config rcRestore.*), read afresh. Windows only: elsewhere the whole feature is off. */
-const rcRestoreNow = () => (platform() === 'win32' ? rcSettings(loadConfig()) : { enabled: false, days: 3, wake: false, wakeMax: 4, liveRelink: 'off' });
+const rcRestoreNow = () => (platform() === 'win32' ? rcSettings(loadConfig()) : { enabled: false, days: 3, wake: false, quietReconnect: false, wakeMax: 4, liveRelink: 'off' });
 
 /** The watcher also prepares Remote Control at the quit, with one account or several: a session start with the app running makes sure it is there. */
 function rcHookArm() {
@@ -1687,13 +1688,13 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, accountLink: value, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'rcRestore.enabled' || key === 'rcRestore.wake' || key === 'rcRestore.logonTask') {
+  if (key === 'rcRestore.enabled' || key === 'rcRestore.wake' || key === 'rcRestore.quietReconnect' || key === 'rcRestore.logonTask') {
     const sub = key.split('.')[1];
     const on = /^(true|1|yes|on)$/i.test(value);
     saveConfig({ rcRestore: { [sub]: on } });
     log(`config: ${key} -> ${on}`);
     const facts = { ok: true, [key]: on, configFile: CONFIG_FILE };
-    if (sub !== 'wake') {   // the logon task follows rcRestore.enabled and rcRestore.logonTask at once (Windows only; a no-op elsewhere)
+    if (sub !== 'wake' && sub !== 'quietReconnect') {   // the logon task follows rcRestore.enabled and rcRestore.logonTask at once (Windows only; a no-op elsewhere)
       try {
         const t = ensureLogonTask({ settings: rcRestoreNow(), force: true });
         if (t.action !== 'skipped' && t.action !== 'none') { facts.logonTask = t.ok ? t.action : `failed: ${t.error}`; log(`config: logon task ${facts.logonTask}`); }
@@ -1876,7 +1877,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -1969,6 +1970,16 @@ if (cmd === 'rc-wake') {
     const settings = rcRestoreNow();
     const prompt = String(input.prompt ?? '').trim();
     let woke = false;
+    // 0.10.0: a Remote Control reconnect message neither claims the restart nor starts the look; it is blocked when the chat has nothing to resume
+    if (isReconnectPrompt(prompt)) {
+      const qc = makeCtx();
+      const appStart = lockStartedAtMs(qc);
+      const q = reconnectDecision({ prompt, transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '', enabled: settings.enabled && settings.quietReconnect !== false, sinceMs: previousAppStartMs(qc.acc, appStart) });
+      const who = String(input.session_id ?? '').slice(0, 8);
+      if (q.block) { log(`rc-quiet: reconnect message blocked in session ${who}`); writeStdout(`${JSON.stringify(blockOutput())}\n`); }
+      else log(`rc-quiet: reconnect message let through (${q.why}) in session ${who}`);
+      process.exit(0);
+    }
     if (settings.enabled && settings.wake && input.session_id && prompt && !prompt.startsWith('/')) {
       // the prompt that claims the restart also clears the stale links of the sessions that have no CLI yet (liveRelink), before the instruction goes out
       const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000 });

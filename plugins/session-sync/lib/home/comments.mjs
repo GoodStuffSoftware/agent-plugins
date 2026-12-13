@@ -16,7 +16,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { accPath, readJson, writeJsonAtomic, sleepSync } from '../accounts/state.mjs';
+import { accPath, readJson, writeJsonAtomic, sleepSync, lockBusy, releaseLockFile } from '../accounts/state.mjs';
 import { pidAlive } from '../lock.mjs';
 
 export const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
@@ -92,7 +92,7 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
   try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
   for (let waited = 0; ; waited += 25) {
     try { writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
-      if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked
+      if (!lockBusy(e)) break;   // cannot write a lock here: go ahead unlocked. EEXIST, or on Windows EPERM/EACCES/EBUSY while the owner's delete is pending: held, wait
     }
     try {
       const rawLock = readFileSync(file, 'utf8');
@@ -100,6 +100,7 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
       if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > ttlMs) {
         // re-read just before the unlink: if another waiter already replaced the dead lock with its own, leave that one alone
         try { if (readFileSync(file, 'utf8') === rawLock) unlinkSync(file); } catch { /* another writer took it over first */ }
+        if (waited >= waitMs) break;   // a stale lock that cannot be removed must not spin forever: the bound counts every pass
         continue;
       }
     } catch { try { if (Date.now() - statSync(file).mtimeMs > ttlMs) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
@@ -109,7 +110,7 @@ export function withRegistryLock(ctx, fn, { waitMs = REG_LOCK_WAIT_MS, ttlMs = R
   regLockDepth++;
   try { return fn(); } finally {
     regLockDepth--;
-    if (held) { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } }
+    if (held) releaseLockFile(file);
   }
 }
 

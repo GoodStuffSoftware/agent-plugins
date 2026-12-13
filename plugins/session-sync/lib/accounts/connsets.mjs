@@ -16,7 +16,7 @@ import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, readd
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { accPath, readJson, writeJsonAtomic, sleepSync } from './state.mjs';
+import { accPath, readJson, readJsonSettled, writeJsonAtomic, sleepSync, lockBusy, releaseLockFile } from './state.mjs';
 import { pidAlive } from '../lock.mjs';
 import { listFolders, accountsOf, UUID } from './folders.mjs';
 import { switchHistory, acctAt } from './rclinks.mjs';
@@ -57,28 +57,34 @@ const SETS_LOCK_WAIT_MS = 2_000;   // never block a hook longer than this: past 
  * creator win; lock.mjs's acquireLock reads, then writes, so two writers can both think they hold it), holding pid and time, taken over when its
  * owner is gone or it is older than 30 s. Two writers (the hook, the waiter, a CLI command) no longer drop each other's change.
  * A held lock is waited out for up to 2 s; after that fn runs unlocked rather than failing. Re-entrant within one process.
+ * On Windows the create answers EPERM, EACCES or EBUSY (not EEXIST) while the owner's delete of its lock is pending: that counts as held too, so a writer
+ * does not go ahead unlocked in that instant. Only a folder that cannot hold a lock at all (any other code) runs unlocked at once.
  */
 let setsLockDepth = 0;
-export function withSetsLock(ctx, fn) {
+export function withSetsLock(ctx, fn, { waitMs = SETS_LOCK_WAIT_MS } = {}) {
   if (setsLockDepth > 0) return fn();
   const file = accPath(ctx, 'connector-sets.lock');
   let held = false;
   try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
   for (let waited = 0; ; waited += 25) {
     try { writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
-      if (e.code !== 'EEXIST') break;   // cannot write a lock here: go ahead unlocked, a skipped write is worse than a missed lock
+      if (!lockBusy(e)) break;   // cannot write a lock here: go ahead unlocked, a skipped write is worse than a missed lock
     }
     try {
       const cur = JSON.parse(readFileSync(file, 'utf8'));
-      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > SETS_LOCK_TTL_MS) { try { unlinkSync(file); } catch { /* another writer took it over first */ } continue; }
+      if (!pidAlive(cur?.pid) || Date.now() - (cur?.at || 0) > SETS_LOCK_TTL_MS) {
+        try { unlinkSync(file); } catch { /* another writer took it over first */ }
+        if (waited >= waitMs) break;   // a stale lock that cannot be removed must not spin forever: the bound counts every pass
+        continue;
+      }
     } catch { try { if (Date.now() - statSync(file).mtimeMs > SETS_LOCK_TTL_MS) unlinkSync(file); } catch { /* being written right now, or gone: look again */ } }
-    if (waited >= SETS_LOCK_WAIT_MS) break;
+    if (waited >= waitMs) break;
     sleepSync(25);
   }
   setsLockDepth++;
   try { return fn(); } finally {
     setsLockDepth--;
-    if (held) { try { if (JSON.parse(readFileSync(file, 'utf8')).pid === process.pid) unlinkSync(file); } catch { /* gone */ } }
+    if (held) releaseLockFile(file);
   }
 }
 
@@ -202,7 +208,7 @@ function collector(out, zone) {
 
 /** The stored sets: { v:1, cursor, accounts:{ <acct>: {...} } }. Anything unreadable is an empty store. */
 export function readSets(ctx) {
-  const raw = readJson(setsFile(ctx), null);
+  const raw = readJsonSettled(setsFile(ctx), null);   // a read that meets the file mid-replace (Windows: EPERM, EBUSY) tries again, never reads as an empty store
   const accounts = {};
   if (isObj(raw?.accounts)) {
     for (const [a, e] of Object.entries(raw.accounts)) {

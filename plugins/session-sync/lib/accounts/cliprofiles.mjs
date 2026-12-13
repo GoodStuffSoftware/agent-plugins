@@ -13,7 +13,7 @@
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { accPath, readJson, writeJsonAtomic, sleepSync } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, sleepSync, lockBusy, releaseLockFile } from './state.mjs';
 import { pidAlive } from '../lock.mjs';
 
 const lower = (s) => String(s ?? '').toLowerCase();
@@ -40,7 +40,7 @@ export function withFileLock(lockFile, fn, { waitMs = LOCK_WAIT_MS, ttlMs = LOCK
   try { mkdirSync(dirname(lockFile), { recursive: true }); } catch { /* the create below reports it */ }
   for (let waited = 0; ; waited += 25) {
     try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); held = true; break; } catch (e) {
-      if (e.code !== 'EEXIST') break;
+      if (!lockBusy(e)) break;   // EEXIST, or on Windows EPERM/EACCES/EBUSY while the owner's delete is pending: held, wait. Any other code: this folder cannot hold a lock.
     }
     try {
       const raw = readFileSync(lockFile, 'utf8');
@@ -57,7 +57,7 @@ export function withFileLock(lockFile, fn, { waitMs = LOCK_WAIT_MS, ttlMs = LOCK
   lockDepth.set(lockFile, 1);
   try { return fn(); } finally {
     lockDepth.delete(lockFile);
-    if (held) { try { if (JSON.parse(readFileSync(lockFile, 'utf8')).pid === process.pid) unlinkSync(lockFile); } catch { /* gone */ } }
+    if (held) releaseLockFile(lockFile);
   }
 }
 
