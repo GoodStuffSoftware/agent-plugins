@@ -197,9 +197,17 @@ export const DEFAULTS = Object.freeze({
   // lock. The lock only stops two pushes running AT ONCE; on its own, a hook
   // that fires seconds after the last one finished gets a fresh lock instantly
   // and syncs again. This is what actually caps "N conversations in an hour
-  // = N syncs." auto-pull's cheap remoteNewer() check is never throttled by
-  // this — only the expensive, notifying pull() call is.
+  // = N syncs." For a hook-started auto-pull it holds back the expensive,
+  // notifying pull(). The cheap remote check has its own window (next key).
   debounceMinutes: 5,
+  // Minutes that all chat starts on this machine share ONE look at the remote's
+  // marker file (a Google Drive read that can take seconds to a minute). The first
+  // start after the window opens runs the check in the background; the starts after
+  // it skip it. A check that failed, found the sync lock busy or never finished does
+  // not count, so the next start checks again. 0 = no sharing: every start runs its
+  // own check (still in the background, so no start ever waits for the remote). A
+  // manual auto-pull, pull or push never looks at this. Invalid values use 5.
+  remoteCheckMinutes: 5,
   // Extra rclone --exclude patterns, on top of the built-in credential excludes.
   extraExcludes: [],
   // Several claude.ai accounts signed into the desktop app on this machine:
@@ -241,6 +249,12 @@ export const DEFAULTS = Object.freeze({
   comments: COMMENTS_DEFAULTS,
 });
 
+/** remoteCheckMinutes: a finite number 0..1440 (0 = no sharing); anything else is the default. */
+export const REMOTE_CHECK_DEFAULT_MIN = 5;
+export function remoteCheckMinutes(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1440 ? v : REMOTE_CHECK_DEFAULT_MIN;
+}
+
 export const ACCOUNT_LINK_MODES = Object.freeze(['ask', 'auto', 'off']);
 
 export function loadConfig() {
@@ -255,6 +269,7 @@ export function loadConfig() {
   cfg.rcIdentity = rcIdentitySettings(file);
   cfg.home = homeSettings(file);
   cfg.comments = commentsSettings(file);
+  cfg.remoteCheckMinutes = remoteCheckMinutes(file.remoteCheckMinutes);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
   const fromFile = String(cfg.accountLink ?? '').trim().toLowerCase();
@@ -339,6 +354,7 @@ export function describeConfig(cfg = loadConfig()) {
     notifications: cfg.notifications !== false,
     notifyMode: cfg.notifyMode || DEFAULTS.notifyMode,
     debounceMinutes: Number.isFinite(cfg.debounceMinutes) ? cfg.debounceMinutes : DEFAULTS.debounceMinutes,
+    remoteCheckMinutes: remoteCheckMinutes(cfg.remoteCheckMinutes),
     accountLink: cfg.accountLink || DEFAULTS.accountLink,
     progressIcon: cfg.progressIcon !== false,
     rcRestore: rcSettings(cfg),
