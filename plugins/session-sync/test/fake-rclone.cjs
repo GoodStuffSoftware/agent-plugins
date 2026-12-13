@@ -21,7 +21,9 @@ const asExe = /^rclone/i.test(path.basename(process.execPath));
 const asScript = path.basename(process.argv[1] || '') === 'fake-rclone.cjs';
 
 if (asExe || asScript) {
-  const args = asExe ? process.argv.slice(1) : process.argv.slice(2);
+  // Node turns a first argument that is not an option (here "copyto") into an absolute script path,
+  // so in the exe form its basename is the real first argument.
+  const args = asExe ? [path.basename(process.argv[1] || ''), ...process.argv.slice(2)] : process.argv.slice(2);
   const dir = process.env.FAKE_RCLONE_DIR;
   const read = (name, dflt = '') => { try { return fs.readFileSync(path.join(dir, name), 'utf8').trim(); } catch { return dflt; } };
   const finish = (code) => process.exit(code);
