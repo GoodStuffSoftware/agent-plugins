@@ -561,3 +561,22 @@ test('R33 a tool output or a prompt that only quotes the launch keys counts for 
   assert.ok(JSON.stringify(big).length > 250000);
   assert.equal(jl(call, JSON.stringify(big)).why, 'background-open');
 });
+
+test('R34 a successful TaskStop ends its task even with no notice (76 of 295 real stops have none); a failed stop, or one for another task, ends nothing', () => {
+  const stop = (id, task) => [asstCall(id, 'TaskStop', { task_id: task }), resultWith(id, { message: 'Successfully stopped task', task_id: task, task_type: 'local_bash', command: 'x' })];
+  for (const [kind, mk] of Object.entries(LAUNCHES)) {
+    const [call, res, task] = mk();
+    assert.equal(jl(call, res, ...stop('K1', task)).cutOff, false, `${kind}: stopped`);
+    assert.equal(jl(call, res, ...stop('K1', 'another')).why, 'background-open', `${kind}: another task stopped`);
+    assert.equal(jl(call, res, asstCall('K1', 'TaskStop', { task_id: task })).why, 'background-open', `${kind}: a stop with no result is not an end`);
+    assert.equal(jl(call, res, asstCall('K1', 'TaskStop', { task_id: task }), textResult('K1', 'Error: no running task', true)).why, 'background-open', `${kind}: a failed stop`);
+  }
+  // the Monitor tool: its result names the task a stop refers to
+  const mon = [asstMonitor('M1'), resultWith('M1', { taskId: 'mon1', timeoutMs: 1800000, persistent: false })];
+  assert.equal(jl(...mon).why, 'background-open');
+  assert.equal(jl(...mon, ...stop('K1', 'mon1')).cutOff, false);
+  assert.equal(jl(...mon, ...stop('K1', 'other')).why, 'background-open');
+  // a stopped task that is started again by a new call is open again
+  const [call, res, task] = LAUNCHES['Bash moved to the background later']();
+  assert.equal(jl(call, res, ...stop('K1', task), asstCall('L2', 'Bash', { command: 'y' }), resultWith('L2', { backgroundTaskId: 'bk2' })).why, 'background-open');
+});

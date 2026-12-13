@@ -6,7 +6,8 @@
  * A chat whose work the restart cut off (a running turn, background agents or tasks with no completion recorded) still gets the message, so it resumes.
  * Background work is recognised by what the transcript says it started: a call with run_in_background true, a Monitor call, and any tool RESULT that
  * says it launched something (toolUseResult isAsync true, status "async_launched", a backgroundTaskId or a resumedAgentId: an Agent that runs in the
- * background by default, a SendMessage that resumes a finished agent, a Bash or PowerShell moved to the background later, a Workflow).
+ * background by default, a SendMessage that resumes a finished agent, a Bash or PowerShell moved to the background later, a Workflow). It ends with a
+ * terminal task notice (by tool-use id, or by task id when the notice has none) or with a successful TaskStop result for its task id.
  *
  * Every session-sync UserPromptSubmit hook calls isReconnectPrompt() first and leaves its own state alone for such a prompt (crossorg marker,
  * rc-wake claim, home relay, artifact notices). The hooks of one prompt run in parallel as separate processes, so the recogniser is pure and strict.
@@ -150,7 +151,7 @@ function startedIds(line) {
   return out;
 }
 /** The raw keys that can mark a launching tool result (a pre-filter only: the parsed record decides, and a quoted key has its quote marks escaped, so it does not match). */
-const LAUNCH_KEYS = ['"isAsync":true', '"status":"async_launched"', '"backgroundTaskId":', '"resumedAgentId":'];
+const LAUNCH_KEYS = ['"isAsync":true', '"status":"async_launched"', '"backgroundTaskId":', '"resumedAgentId":', '"persistent":'];
 /**
  * The launches a tool result line reports (the PARSED record decides, at any line length): its top-level toolUseResult has isAsync true, status
  * "async_launched", a backgroundTaskId or a resumedAgentId. One per tool_result block, keyed by its tool_use_id, with the task id the later notice may carry
@@ -161,11 +162,22 @@ function launchesOf(rec) {
   if (!t || typeof t !== 'object' || Array.isArray(t)) return [];
   const str = (v) => (typeof v === 'string' && v && v.length <= 80 ? v : '');
   const task = str(t.resumedAgentId) || str(t.backgroundTaskId) || str(t.agentId) || str(t.taskId);
-  const launched = t.isAsync === true || t.status === 'async_launched' || !!str(t.backgroundTaskId) || !!str(t.resumedAgentId);
+  const monitor = !!str(t.taskId) && typeof t.persistent === 'boolean';   // the Monitor tool's result: it gives the task id a stop names
+  const launched = monitor || t.isAsync === true || t.status === 'async_launched' || !!str(t.backgroundTaskId) || !!str(t.resumedAgentId);
   if (!launched) return [];
-  const kind = str(t.resumedAgentId) ? 'resume' : str(t.backgroundTaskId) ? 'bash' : str(t.agentId) ? 'agent' : 'workflow';
+  const kind = monitor ? 'monitor' : str(t.resumedAgentId) ? 'resume' : str(t.backgroundTaskId) ? 'bash' : str(t.agentId) ? 'agent' : 'workflow';
   const blocks = Array.isArray(rec?.message?.content) ? rec.message.content : [];
   return blocks.filter((b) => b && b.type === 'tool_result' && typeof b.tool_use_id === 'string' && b.tool_use_id && b.is_error !== true).map((b) => ({ id: b.tool_use_id.slice(0, 80), task, kind }));
+}
+/**
+ * The task a successful TaskStop result ended (its toolUseResult has task_id and task_type; a failed stop is a plain string). A stop is written without a
+ * terminal notice in about a quarter of the real cases (76 of 295), so the stop itself ends the task.
+ */
+function stoppedTasksOf(rec) {
+  const t = rec?.toolUseResult;
+  if (!t || typeof t !== 'object' || Array.isArray(t) || typeof t.task_id !== 'string' || !t.task_id || typeof t.task_type !== 'string') return [];
+  const blocks = Array.isArray(rec?.message?.content) ? rec.message.content : [];
+  return blocks.some((b) => b && b.type === 'tool_result' && b.is_error === true) ? [] : [t.task_id.slice(0, 80)];
 }
 /** The tool-use ids of the failed tool results of a parsed user record: a flagged call whose result is an error started nothing. */
 const failedIdsOf = (rec) => (Array.isArray(rec?.message?.content) ? rec.message.content : []).filter((b) => b && b.type === 'tool_result' && b.is_error === true && typeof b.tool_use_id === 'string').map((b) => b.tool_use_id.slice(0, 80));
@@ -255,6 +267,10 @@ function factOf(line) {
       const ls = launchesOf(R());
       if (ls.length) f.launches = ls;
     }
+    if (f.main === 'user-result' && line.includes('"toolUseResult"') && line.includes('"task_type":')) {
+      const st = stoppedTasksOf(R());
+      if (st.length) f.stoppedTasks = st;
+    }
     if (f.main === 'user-result' && line.includes('"is_error":true') && line.length <= 200000) {   // a failure hidden by the length leans to cut-off work: the flagged call stays open
       const fl = failedIdsOf(R());
       if (fl.length) f.failedIds = fl;
@@ -337,7 +353,9 @@ export function judgeTail(file, o = {}) {
     const open = new Map(); const closed = new Set(); let pending = 0;   // open: launch id -> { task, kind }; a launch that ended or failed is not opened again
     const addOpen = (id, task, kind) => { if (closed.has(id)) return; const o = open.get(id); if (o) { if (task && !o.task) o.task = task; if (kind && o.kind === 'flagged-call') o.kind = kind; } else open.set(id, { task: task || '', kind }); };
     const closeId = (id) => { open.delete(id); closed.add(id); };
-    const closeTask = (task) => { for (const [id, o] of open) if (o.task === task) { closeId(id); return; } };   // a notice with only a task id ends the OLDEST open launch of that task: one never closes another task's launch, and a lost ending leaves the newer one open
+    // a notice with only a task id ends the OLDEST open launch of that task: it never closes another task's launch, and a lost ending leaves the newer one open
+    const closeTask = (task) => { for (const [id, o] of open) if (o.task === task) { closeId(id); return; } };
+    const stopTask = (task) => { for (const [id, o] of [...open]) if (o.task === task) closeId(id); };   // a successful TaskStop: nothing of that task runs any more
     // A timer lives in the CLI process, so what died is what had not fired when the process did. The process ended with its newest record, which is the last
     // one before the reconnect message (not the restart: a timer due between the quit and the restart never fired). No timestamp known: assume it did not fire.
     let last = 0; let beforeWake = true; const dues = []; const crons = new Map();   // crons: CronCreate tool-use id -> what is known of that job
@@ -351,6 +369,7 @@ export function judgeTail(file, o = {}) {
       for (const id of f.failedIds ?? []) closeId(id);
       if (f.doneId) closeId(f.doneId);
       else if (f.doneTask) closeTask(f.doneTask);
+      for (const task of f.stoppedTasks ?? []) stopTask(task);
       for (const ms of f.wakeDelays ?? []) dues.push(f.ts ? f.ts + ms : Infinity);
       for (const cid of f.cronCalls ?? []) crons.set(cid, { ts: f.ts, read: false });
       for (const r of f.cronResults ?? []) {   // a result of a CronCreate call seen in the window, or a structured one (its call may lie just before the window)
