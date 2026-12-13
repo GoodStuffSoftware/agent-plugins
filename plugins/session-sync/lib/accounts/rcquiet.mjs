@@ -126,15 +126,15 @@ function startsInterrupted(content) {
 }
 /**
  * The launch a terminal notification closes: { id } its tool-use id (the call that started it; for a resumed agent the SendMessage call), else { task }
- * its task id (about a third of real notices carry no tool-use id), else { id: '?' } (closes a launch whose id could not be read). A completion is written
+ * its task ids (about a third of real notices carry no tool-use id; a stop of several tasks lists them all), else { id: '?' } (closes a launch whose id could not be read). A completion is written
  * twice (queue line and user line), so ids, not counts. text: a record's own text, which must START with the notice. null: not a terminal notice.
  */
 function closedOf(text) {
   if (typeof text !== 'string' || !text.trimStart().startsWith(NOTICE) || !TERMINAL.test(text)) return null;
   const id = /<tool-use-id>([^<]{1,80})</.exec(text)?.[1];
   if (id) return { id };
-  const task = /<task-id>([^<]{1,80})</.exec(text)?.[1];
-  return task ? { task } : { id: '?' };
+  const tasks = [...text.matchAll(/<task-id>([^<]{1,80})</g)].map((m) => m[1]).slice(0, 64);   // a stop of several tasks is one notice with several task ids
+  return tasks.length ? { tasks } : { id: '?' };
 }
 /**
  * The tool calls of this line that start a background task: ids of the tool_use blocks with run_in_background (any length of command or prompt), and of
@@ -238,14 +238,14 @@ function cronResultsOf(rec) {
  */
 function factOf(line) {
   if (line.includes('"type":"queue-operation"')) {
-    const f = { ts: stampOf(line), pend: 0, doneId: '', doneTask: '' };   // (a queue line is parsed only when a pre-filter below hits)
+    const f = { ts: stampOf(line), pend: 0, doneId: '', doneTasks: [] };   // (a queue line is parsed only when a pre-filter below hits)
     const enq = line.includes('"operation":"enqueue"');
     if (line.includes(NOTICE) || line.includes(RECONNECT_SIGNATURE)) {   // pre-filter; the parsed content decides
       const q = parseLine(line); const text = q.content;
       if (parsedStamp(q)) f.ts = parsedStamp(q);
       // a reconnect message's own enqueue is a queue item like any other (its dequeue balances it), but the newest one also marks the moment the hook is judging
       if (enq && typeof text === 'string' && isReconnectPrompt(text)) f.wake = true;
-      else { const c = closedOf(text); f.doneId = c?.id ?? ''; f.doneTask = c?.task ?? ''; }
+      else { const c = closedOf(text); f.doneId = c?.id ?? ''; f.doneTasks = c?.tasks ?? []; }
     }
     if (enq) f.pend = 1;
     else if (line.includes('"operation":"dequeue"') || line.includes('"operation":"remove"')) f.pend = -1;
@@ -255,12 +255,12 @@ function factOf(line) {
   const asst = !user && line.includes('"type":"assistant"');
   if (!user && !asst) return null;
   if (line.includes('"isSidechain":true')) return null;
-  const f = { ts: stampOf(line), main: null, startIds: [], doneId: '', doneTask: '' };
+  const f = { ts: stampOf(line), main: null, startIds: [], doneId: '', doneTasks: [] };
   if (user) {
     let rec = null; const R = () => rec ?? (rec = parseLine(line));
     // this prompt is already in the transcript when the hook runs; a user line that only quotes the text is a prompt like any other
     if (line.includes(RECONNECT_SIGNATURE) && isReconnectPrompt(wholeText(R().message?.content))) return null;
-    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { const c = closedOf(leadText(R().message.content)); f.doneId = c?.id ?? ''; f.doneTask = c?.task ?? ''; f.main = 'user-result'; if (parsedStamp(rec)) f.ts = parsedStamp(rec); return f; }
+    if (line.includes(NOTICE) && leadText(R().message?.content).trimStart().startsWith(NOTICE)) { const c = closedOf(leadText(R().message.content)); f.doneId = c?.id ?? ''; f.doneTasks = c?.tasks ?? []; f.main = 'user-result'; if (parsedStamp(rec)) f.ts = parsedStamp(rec); return f; }
     f.main = line.includes(INTERRUPT) && startsInterrupted(R().message?.content) ? 'interrupted' : line.includes('"tool_use_id"') ? 'user-result' : 'user-prompt';
     // a tool result that says it launched background work (any length: the parsed record decides); a failed result cancels a flagged call
     if (f.main === 'user-result' && line.includes('"toolUseResult"') && LAUNCH_KEYS.some((k) => line.includes(k))) {
@@ -368,7 +368,7 @@ export function judgeTail(file, o = {}) {
       for (const l of f.launches ?? []) addOpen(l.id, l.task, l.kind);
       for (const id of f.failedIds ?? []) closeId(id);
       if (f.doneId) closeId(f.doneId);
-      else if (f.doneTask) closeTask(f.doneTask);
+      else for (const t of f.doneTasks ?? []) closeTask(t);
       for (const task of f.stoppedTasks ?? []) stopTask(task);
       for (const ms of f.wakeDelays ?? []) dues.push(f.ts ? f.ts + ms : Infinity);
       for (const cid of f.cronCalls ?? []) crons.set(cid, { ts: f.ts, read: false });

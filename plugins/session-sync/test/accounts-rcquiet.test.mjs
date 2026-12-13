@@ -580,3 +580,11 @@ test('R34 a successful TaskStop ends its task even with no notice (76 of 295 rea
   const [call, res, task] = LAUNCHES['Bash moved to the background later']();
   assert.equal(jl(call, res, ...stop('K1', task), asstCall('L2', 'Bash', { command: 'y' }), resultWith('L2', { backgroundTaskId: 'bk2' })).why, 'background-open');
 });
+
+test('R35 one stopped notice that lists several task ids closes each of them, and no other', () => {
+  const many = (...tasks) => line({ type: 'queue-operation', operation: 'enqueue', content: `<task-notification>\n${tasks.map((t) => `<task-id>${t}</task-id>`).join('\n')}\n<status>stopped</status>\n<summary>s</summary>\n</task-notification>` });
+  const two = [asstCall('A1', 'Agent', { description: 'd' }), resultWith('A1', { isAsync: true, status: 'async_launched', agentId: 'ag1' }), asstCall('A2', 'Agent', { description: 'd' }), resultWith('A2', { isAsync: true, status: 'async_launched', agentId: 'ag2' }), asstCall('A3', 'Agent', { description: 'd' }), resultWith('A3', { isAsync: true, status: 'async_launched', agentId: 'ag3' })];
+  assert.equal(jl(two, many('ag1', 'ag2', 'ag3'), deq()).cutOff, false);
+  assert.equal(jl(two, many('ag1', 'ag3'), deq()).why, 'background-open', 'ag2 is still running');
+  assert.equal(jl(two, many('other', 'ag1'), deq()).why, 'background-open');
+});
