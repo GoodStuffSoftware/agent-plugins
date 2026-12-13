@@ -7,7 +7,8 @@
  * Background work is recognised by what the transcript says it started: a call with run_in_background true, a Monitor call, and any tool RESULT that
  * says it launched something (toolUseResult isAsync true, status "async_launched", a backgroundTaskId or a resumedAgentId: an Agent that runs in the
  * background by default, a SendMessage that resumes a finished agent, a Bash or PowerShell moved to the background later, a Workflow). It ends with a
- * terminal task notice (by tool-use id, or by task id when the notice has none) or with a successful TaskStop result for its task id.
+ * terminal task notice (by tool-use id, or by task id when the notice has none; a task-id-only notice never ends a resumed
+ * agent, whose own end carries its SendMessage tool-use id) or with a successful TaskStop result for its task id.
  *
  * Every session-sync UserPromptSubmit hook calls isReconnectPrompt() first and leaves its own state alone for such a prompt (crossorg marker,
  * rc-wake claim, home relay, artifact notices). The hooks of one prompt run in parallel as separate processes, so the recogniser is pure and strict.
@@ -126,7 +127,7 @@ function startsInterrupted(content) {
 }
 /**
  * The launch a terminal notification closes: { id } its tool-use id (the call that started it; for a resumed agent the SendMessage call), else { task }
- * its task ids (about a third of real notices carry no tool-use id; a stop of several tasks lists them all), else { id: '?' } (closes a launch whose id could not be read). A completion is written
+ * its task ids (about a third of real notices carry no tool-use id; a stop of several tasks lists them all; such a notice never closes a resumed agent's launch, see closeTask), else { id: '?' } (closes a launch whose id could not be read). A completion is written
  * twice (queue line and user line), so ids, not counts. text: a record's own text, which must START with the notice. null: not a terminal notice.
  */
 function closedOf(text) {
@@ -353,8 +354,10 @@ export function judgeTail(file, o = {}) {
     const open = new Map(); const closed = new Set(); let pending = 0;   // open: launch id -> { task, kind }; a launch that ended or failed is not opened again
     const addOpen = (id, task, kind) => { if (closed.has(id)) return; const o = open.get(id); if (o) { if (task && !o.task) o.task = task; if (kind && o.kind === 'flagged-call') o.kind = kind; } else open.set(id, { task: task || '', kind }); };
     const closeId = (id) => { open.delete(id); closed.add(id); };
-    // a notice with only a task id ends the OLDEST open launch of that task: it never closes another task's launch, and a lost ending leaves the newer one open
-    const closeTask = (task) => { for (const [id, o] of open) if (o.task === task) { closeId(id); return; } };
+    // a notice with only a task id ends the OLDEST open launch of that task: it never closes another task's launch, and a lost ending leaves the newer one open.
+    // It never closes a resume (kind 'resume'): a resumed agent keeps the task id of its first run, so such a notice can be a stale repeat of the first run's end
+    // (8 of 328 real resumes were closed that way while the agent ran). A resume ends with a notice carrying its own SendMessage tool-use id (307 of 307) or a successful TaskStop.
+    const closeTask = (task) => { for (const [id, o] of open) if (o.task === task && o.kind !== 'resume') { closeId(id); return; } };
     const stopTask = (task) => { for (const [id, o] of [...open]) if (o.task === task) closeId(id); };   // a successful TaskStop: nothing of that task runs any more
     // A timer lives in the CLI process, so what died is what had not fired when the process did. The process ended with its newest record, which is the last
     // one before the reconnect message (not the restart: a timer due between the quit and the restart never fired). No timestamp known: assume it did not fire.

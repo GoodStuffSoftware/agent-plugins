@@ -507,13 +507,15 @@ const LAUNCHES = {
 };
 const jl = (...mid) => judge([at(DAY1, user('go')), ...mid.flat().map((l) => at(DAY1, l)), at(DAY1, asstDone()), THIS], { sinceMs: SINCE });
 
-test('R30 every kind of launch counts from its result: open at the restart lets the message through; closed by its tool-use id or by a task id alone blocks it', () => {
+test('R30 every kind of launch counts from its result: open at the restart lets the message through; closed by its tool-use id (or, except a resume, by a task id alone) blocks it', () => {
   for (const [kind, mk] of Object.entries(LAUNCHES)) {
     const [call, res, task, tid] = mk();
     assert.deepEqual(pick(jl(call, res)), { decidable: true, cutOff: true, why: 'background-open' }, kind);
     assert.equal(jl(call, res, notifyQueue('completed', tid), deq(), notifyUser('completed', tid)).cutOff, false, `${kind}: closed by its tool-use id`);
-    assert.equal(jl(call, res, noticeTask('completed', task), deq(), noticeTask('completed', task, 'user')).cutOff, false, `${kind}: closed by a notice with only the task id (written twice)`);
-    assert.equal(jl(call, res, noticeTask('failed', task), deq()).cutOff, false, `${kind}: a failed notice with only the task id`);
+    // a resumed agent keeps its first run's task id, so a notice with only that id may be a stale repeat: it never ends the resume (R36)
+    const byTask = kind === 'SendMessage resuming a finished agent' ? 'background-open' : null;
+    assert.equal(byTask ? jl(call, res, noticeTask('completed', task), deq(), noticeTask('completed', task, 'user')).why : jl(call, res, noticeTask('completed', task), deq(), noticeTask('completed', task, 'user')).cutOff, byTask ?? false, `${kind}: a notice with only the task id (written twice)`);
+    assert.equal(byTask ? jl(call, res, noticeTask('failed', task), deq()).why : jl(call, res, noticeTask('failed', task), deq()).cutOff, byTask ?? false, `${kind}: a failed notice with only the task id`);
     assert.equal(jl(call, res, noticeTask('completed', 'another'), deq()).why, 'background-open', `${kind}: another task's notice closes nothing`);
     assert.equal(jl(call, res, notifyUser('completed', 'other-call')).why, 'background-open', `${kind}: another call's notice closes nothing`);
     assert.equal(jl(call, res, noticeTask('running', task, 'user')).why, 'background-open', `${kind}: a running notice is not an end`);
@@ -529,19 +531,20 @@ test('R31 a flagged call whose result is an error started nothing; a launch whos
   assert.equal(jl(asstCall('A1', 'Agent', { description: 'd' }), resultWith('A1', { isAsync: true, status: 'async_launched', agentId: 'ag1' }, true)).cutOff, false);
 });
 
-test('R32 an agent that finished, was resumed by SendMessage and was still running: open; its notice (the SendMessage call id, or only the task id) closes it', () => {
+test('R32 an agent that finished, was resumed by SendMessage and was still running: open; its own notice (the SendMessage call id) closes it, a task-id-only one does not', () => {
   const [agentCall, agentRes] = LAUNCHES['agent by default']();
   const [sendCall, sendRes] = [asstCall('S1', 'SendMessage', { to: 'ag1', message: 'again' }), resultWith('S1', { success: true, message: 'm', resumedAgentId: 'ag1' })];
   const first = [agentCall, agentRes, notifyQueue('completed', 'L1'), deq(), notifyUser('completed', 'L1'), asstDone()];
   assert.equal(jl(first).cutOff, false, 'finished');
   assert.deepEqual(pick(jl(first, sendCall, sendRes)), { decidable: true, cutOff: true, why: 'background-open' }, 'resumed and still running');
   assert.equal(jl(first, sendCall, sendRes, notifyUser('completed', 'S1')).cutOff, false, 'the resumed run ended: the notice carries the SendMessage id');
-  assert.equal(jl(first, sendCall, sendRes, noticeTask('completed', 'ag1'), deq()).cutOff, false, 'the resumed run ended: the notice has only the task id');
+  assert.equal(jl(first, sendCall, sendRes, noticeTask('completed', 'ag1'), deq()).why, 'background-open', 'a notice with only the task id does not end a resumed run (it may repeat the first run\'s end)');
   // the first run's own late notice (its tool-use id) does not end the resumed one
   assert.equal(jl(agentCall, agentRes, sendCall, sendRes, notifyUser('completed', 'L1')).why, 'background-open');
-  // one task-only notice ends the OLDEST open launch of that task; the newer stays open (a lost ending is never read as an end)
+  // one task-only notice ends the first run (not the resume); the resume stays open however many task-only notices follow
   assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq()).why, 'background-open');
-  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq(), noticeTask('completed', 'ag1'), deq()).cutOff, false);
+  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq(), noticeTask('completed', 'ag1'), deq()).why, 'background-open');
+  assert.equal(jl(agentCall, agentRes, sendCall, sendRes, noticeTask('completed', 'ag1'), deq(), noticeTask('completed', 'ag1'), deq(), notifyUser('completed', 'S1')).cutOff, false, 'its own tool-use id ends it');
 });
 
 test('R33 a tool output or a prompt that only quotes the launch keys counts for nothing; a long result line still counts', () => {
@@ -587,4 +590,21 @@ test('R35 one stopped notice that lists several task ids closes each of them, an
   assert.equal(jl(two, many('ag1', 'ag2', 'ag3'), deq()).cutOff, false);
   assert.equal(jl(two, many('ag1', 'ag3'), deq()).why, 'background-open', 'ag2 is still running');
   assert.equal(jl(two, many('other', 'ag1'), deq()).why, 'background-open');
+});
+
+test('R36 a notice with only a task id never closes a resumed agent (stale repeat of the first run end); the closed set, a tombstone-free stop and a failed stop', () => {
+  const [agentCall, agentRes] = LAUNCHES['agent by default']();
+  const sendCall = asstCall('S1', 'SendMessage', { to: 'ag1', message: 'again' }); const sendRes = resultWith('S1', { success: true, message: 'm', resumedAgentId: 'ag1' });
+  const stopT = (id, task) => [asstCall(id, 'TaskStop', { task_id: task }), resultWith(id, { message: 'Successfully stopped task', task_id: task, task_type: 'local_agent', command: 'x' })];
+  // real sequence (case 2a): the first run's notice is written to the queue, the agent is resumed, and the user-line copy of that same notice arrives while the resumed run is going
+  assert.equal(jl(agentCall, agentRes, noticeTask('completed', 'ag1'), sendCall, sendRes, deq(), noticeTask('completed', 'ag1', 'user')).why, 'background-open', 'the stale copy closes nothing');
+  assert.equal(jl(agentCall, agentRes, noticeTask('completed', 'ag1'), sendCall, sendRes, deq(), noticeTask('completed', 'ag1', 'user'), notifyUser('completed', 'S1')).cutOff, false, 'the resumed run ends with its own tool-use id');
+  assert.equal(jl(agentCall, agentRes, noticeTask('completed', 'ag1'), sendCall, sendRes, deq(), noticeTask('completed', 'ag1', 'user'), ...stopT('K1', 'ag1')).cutOff, false, 'a successful TaskStop still closes it');
+  // M14: a stop is no tombstone for the task: the agent stopped, then resumed, is open
+  assert.equal(jl(agentCall, agentRes, ...stopT('K1', 'ag1'), sendCall, sendRes).why, 'background-open');
+  // M15: a launch that already ended (its notice came first) is not opened again by its late result
+  const flagged = asstCall('X1', 'Bash', { command: 'x', run_in_background: true });
+  assert.equal(jl(flagged, notifyQueue('completed', 'X1'), deq(), notifyUser('completed', 'X1'), resultWith('X1', { backgroundTaskId: 'bk1' })).cutOff, false);
+  // M17: a stop whose result is an error ended nothing
+  assert.equal(jl(agentCall, agentRes, asstCall('K1', 'TaskStop', { task_id: 'ag1' }), resultWith('K1', { message: 'no', task_id: 'ag1', task_type: 'local_agent', command: 'x' }, true)).why, 'background-open');
 });
