@@ -6,6 +6,7 @@
  *   node lib/cli.mjs push           local -> remote
  *   node lib/cli.mjs pull           remote -> local
  *   node lib/cli.mjs auto-pull      pull ONLY if another machine pushed since ours
+ *                                   (from the hook: one shared, background check per remoteCheckMinutes)
  *   node lib/cli.mjs config          print settings
  *   node lib/cli.mjs config remote <remote:path>   change where backups go
  *
@@ -27,9 +28,10 @@
  *   --quiet       Suppress ALL notifications for this run, hook or not.
  */
 
-import { push, pull, preflight, remoteNewer, remoteRecordList, readDeferredFiles } from './sync.mjs';
+import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
+import { gate, recordOwner, adoptClaim, releaseClaim, markDone } from './remote-check.mjs';
 import { notify, registerWindowsSender } from './notify.mjs';
-import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
+import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
 import { makeCtx, loadState, withAccountsLock, saveState, accPath, readJson, writeJsonAtomic, rollbackActive, rollbackMarkerFile } from './accounts/state.mjs';
@@ -90,6 +92,9 @@ const SENDER_REGISTERED = join(STATE_DIR, 'sender-registered.txt');
 const LOCK_FILE = join(STATE_DIR, 'sync.lock');
 const DEFER_FILE = join(STATE_DIR, 'deferred-push.json');
 const DEBOUNCE_MS = Math.max(0, Number(CFG.debounceMinutes) || 0) * 60000;
+const REMOTE_CLAIM = join(STATE_DIR, 'remote-check.claim');
+const REMOTE_DONE = join(STATE_DIR, 'remote-check-done.txt');
+const REMOTE_CHECK_MS = remoteCheckMinutes(CFG.remoteCheckMinutes) * 60000;
 
 // How long a deferred worker waits before re-attempting a push that could not
 // take the sync lock, or that failed. Env-overridable so tests can exercise
@@ -110,6 +115,10 @@ const fromHook = process.argv.includes('--from-hook');
 // human. See deferredPushWorker().
 const isDeferredWorker = process.argv.includes('--deferred');
 
+// Set ONLY by the hook's own spawn: the detached background half of `auto-pull --from-hook`,
+// the one place the shared remote check (lib/remote-check.mjs) actually reads the remote.
+const sharedCheck = process.argv.includes('--shared-check');
+
 function ensureState() { try { mkdirSync(STATE_DIR, { recursive: true }); } catch {} }
 function log(line) {
   ensureState();
@@ -125,7 +134,8 @@ function log(line) {
  * again. This is the actual throttle for "N conversations in an hour = N
  * syncs," and it only ever applies to hook-triggered runs (see `fromHook`).
  *
- * NOTE: only `auto-pull` still uses this as a plain skip, and deliberately —
+
+ * NOTE: only the hook-started `auto-pull` pull still uses this as a plain skip, and deliberately —
  * a skipped pull costs freshness, never data (the remote keeps everything, and
  * the next SessionStart pulls it). A skipped PUSH costs the conversation, so
  * push goes through the coalescing deferral in defer.mjs instead.
@@ -1667,6 +1677,17 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, notifyMode: value, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'remoteCheckMinutes') {
+    const n = Number(value);
+    if (value === '' || !Number.isFinite(n) || n < 0 || n > 1440) {
+      console.error(`"${value}" is not a valid remoteCheckMinutes — use a number of minutes from 0 to 1440 (0 = every chat start checks on its own).`);
+      process.exit(2);
+    }
+    saveConfig({ remoteCheckMinutes: n });
+    log(`config: remoteCheckMinutes -> ${n}`);
+    console.log(JSON.stringify({ ok: true, remoteCheckMinutes: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'debounceMinutes') {
     const n = Number(value);
     if (!Number.isFinite(n) || n < 0) {
@@ -1877,7 +1898,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -2144,19 +2165,51 @@ try {
 
   if (cmd === 'auto-pull') {
     if (fromHook) {
-      // The cheap check (one tiny remote marker file) never needs the lock
-      // and never gets debounced — it's the actual pull that's expensive and
-      // worth throttling. No lock is held between here and the hand-off, so
-      // this never blocks a concurrent push from proceeding.
+      // 0.10.1: the hook NEVER waits for the remote. The marker read (a Google Drive
+      // read, 35 s cold) runs in a detached `auto-pull --shared-check` child, and all
+      // chats that start within remoteCheckMinutes share ONE such child (see
+      // lib/remote-check.mjs). Here: a few local file reads, one spawn, exit.
+      const g = gate({ claimFile: REMOTE_CLAIM, doneFile: REMOTE_DONE, windowMs: REMOTE_CHECK_MS });
+      if (!g.run) {
+        const ago = g.agoMs !== undefined ? ` (last check ${Math.round(g.agoMs / 1000)}s ago)` : '';
+        log(`auto-pull: shared check — skipped, ${g.why === 'fresh' ? 'already checked in this window' : 'a check is already running'}${ago}`);
+        process.exit(0);
+      }
+      const pid = spawnDetachedSelf(['auto-pull', '--shared-check', ...(g.shared ? [] : ['--no-window'])]);
+      if (g.shared) {
+        if (pid) { if (existsSync(REMOTE_CLAIM)) recordOwner(REMOTE_CLAIM, pid); }
+        else releaseClaim(REMOTE_CLAIM, 0);   // could not start it: let the next start try
+      }
+      process.exit(0);
+    }
+    if (sharedCheck) {
+      // The background half of the hook. Logs ONE result line. A check that gets no answer
+      // (unreadable remote, sync lock busy, failed pull) never calls markDone, so the next
+      // chat start checks again; the claim is always released on the way out.
+      const windowed = !process.argv.includes('--no-window');
+      if (windowed) {
+        if (!adoptClaim(REMOTE_CLAIM)) { log('auto-pull: shared check — skipped, a check is already running'); process.exit(0); }
+        process.on('exit', () => releaseClaim(REMOTE_CLAIM));
+      }
+      const done = () => { if (windowed) markDone(REMOTE_DONE); };
       const since = existsSync(LAST_PULL) ? readFileSync(LAST_PULL, 'utf8').trim() : null;
-      const hit = await remoteNewer(REMOTE, since);
-      if (!hit) { log('auto-pull: nothing newer'); process.exit(0); }
+      const chk = await remoteCheck(REMOTE, since);
+      if (chk.state === 'unreadable') { log('auto-pull: remote could not be read — will check again at the next start'); process.exit(0); }
+      if (chk.state === 'nothing') { done(); log('auto-pull: nothing newer'); process.exit(0); }
+      const hit = chk.hit;
       if (tooSoonSince(LAST_PULL, DEBOUNCE_MS)) {
+        done();   // answered; the debounce only holds the pull back
         log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — deferred, pulled within the last ${CFG.debounceMinutes} min (debounce)`);
         process.exit(0);
       }
-      const pid = spawnDetachedSelf(['auto-pull']);
-      log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — handed off to background pid ${pid}`);
+      const lock = acquireLock(LOCK_FILE);
+      if (!lock.acquired) { log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — sync busy (${lock.reason}), will check again at the next start`); process.exit(0); }
+      process.on('exit', () => lock.release());
+      if (windowed) recordOwner(REMOTE_CLAIM, process.pid, 'pull');
+      log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — pulling`);
+      const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+      if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); done(); }
+      else log('auto-pull: pull failed — will check again at the next start');
       process.exit(0);
     }
     const lock = acquireLock(LOCK_FILE);
