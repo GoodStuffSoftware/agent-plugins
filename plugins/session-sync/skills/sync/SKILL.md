@@ -32,7 +32,7 @@ Safe to run with Claude open: only flat files are synced (`.jsonl` transcripts a
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" auto-pull
 ```
 
-Reads one small marker file and exits if nothing changed. Cheap enough to run often — this is what the session-start hook uses. It's also the answer to *"how do I switch machines without closing Claude?"*, since a start hook never fires if the app never restarts.
+Reads one small marker file and exits if nothing changed. Run by hand it checks right away and waits for the answer. The session-start hook runs the same check in the background instead: all chats that start within `remoteCheckMinutes` (default 5) share one check, and no chat waits for Google Drive. It's also the answer to *"how do I switch machines without closing Claude?"*, since a start hook never fires if the app never restarts.
 
 ## Reading the result
 

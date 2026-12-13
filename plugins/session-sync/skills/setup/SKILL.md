@@ -64,6 +64,7 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config enabled false          # pause o
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config notifications false    # silence EVERYTHING, failures included
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config notifyMode all         # a toast every sync, not just the first ever
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config debounceMinutes 15     # widen the gap between hook-triggered syncs
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config remoteCheckMinutes 10    # chats starting within 10 minutes share one remote check (0 = each checks on its own)
 ```
 
 `CLAUDE_SESSION_SYNC_REMOTE` still overrides the config file if set — useful for CI, but tell

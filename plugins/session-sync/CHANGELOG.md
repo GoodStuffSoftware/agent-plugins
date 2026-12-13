@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.1 - 2026-12-13
+
+### Fixed
+
+* **session-sync:** starting a chat no longer waits for Google Drive. The start hook used to read the remote's marker file and wait for it before it returned: 35 seconds on a cold start (1.7 seconds warm), 2372 reads in the log for 4 real pulls, and 60 of them in the 17 minutes after one app restart. Now the hook decides from local files, starts a hidden background process for the read, and returns at once, also for the chat that owns the read. All chats that start within `remoteCheckMinutes` (default 5) share one read. A read that failed, could not read the remote, was cut off, or found newer data while another sync held the lock does not count as done, so the next chat start reads again. A crashed read blocks the others for at most 60 seconds, a read that hangs is taken over after 3 minutes, and a time stamp in the future after a clock change blocks nothing. Newer data from another computer is still pulled, and the `debounceMinutes` limit on hook-started pulls is unchanged. A manual `auto-pull`, `pull` or `push` works as before and ignores the window.
+
+### Added
+
+* **session-sync:** the setting `remoteCheckMinutes` (default `5`; `0` makes every start do its own read, still in the background). Set it with `config remoteCheckMinutes <minutes>`.
+
 ## 0.10.0 - 2026-12-12
 
 ### Changed

@@ -34,7 +34,7 @@ The setup skill checks for [rclone](https://rclone.org), helps you point it at a
 ## How it works
 
 ```
-SessionStart ──▶ auto-pull   (only if another machine pushed — reads one small marker)
+SessionStart ──▶ auto-pull   (only if another machine pushed — one shared background check per 5 minutes, the chat never waits for it)
 SessionEnd   ──▶ push
 ```
 
@@ -81,6 +81,7 @@ everything else.
 | `notifications false` | silence EVERYTHING, including failures — a full opt-out |
 | `notifyMode` | how chatty routine (non-failure) toasts are: `first-run` (default — one toast ever, to confirm it's alive, then quiet), `all` (a toast every time), `failures` (never, only failures/conflicts show) |
 | `debounceMinutes` | hook-triggered pushes only: **defer** (never discard) if the last one succeeded within this many minutes (default `5`; `0` disables the wait). Several conversations ending together coalesce into one background push that runs when the window lapses — the request is recorded on disk, so even a machine shut down mid-wait retries it next session. Never applies to a manual `push`/`pull` — the sync skill's "push before switching machines" always runs immediately. |
+| `remoteCheckMinutes` | how long all chats that start on this machine share ONE look at the remote (default `5`; `0` = every start does its own look). The first start after the window opens runs the look in the background and the others skip it, so no chat start waits for Google Drive. A look that failed, could not read the remote, or found the sync busy does not count: the next start looks again. A manual `auto-pull`, `pull` or `push` never uses the window. |
 | `crossOrg.prompt` | the first-prompt notice after an account switch (0.5.28): `warn` (default), `block` or `off`. See "First prompt after a switch" below |
 | `home.routing` | the home chat (0.6.0): `true` (default) sends every session-sync notice to one chat; `false` tells every session, as before 0.6.0. See "Home chat" below |
 | `home.pollSec` | how often the home chat's waiter (`home wait`) looks for new items, in seconds (default `60`, 1 to 3600) |
@@ -114,7 +115,7 @@ storage, a wrongly-deleted one costs the data.
 
 ### Switching machines without closing Claude
 
-A start hook never fires if the app never restarts. `auto-pull` reads a `MACHINE|timestamp` marker on the remote, so a machine that stays open still notices when another one pushed. Run it on a timer if you like — it exits in well under a second when nothing changed.
+A start hook never fires if the app never restarts. `auto-pull` reads a `MACHINE|timestamp` marker on the remote, so a machine that stays open still notices when another one pushed. Run by hand it checks at once and waits for the answer. At chat start the hook never waits: the read happens in a background process, and chats that start within `remoteCheckMinutes` (default 5) share one read. Run it on a timer if you like.
 
 ## What syncs, and what deliberately doesn't
 
