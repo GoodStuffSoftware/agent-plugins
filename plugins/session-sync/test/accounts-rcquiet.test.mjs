@@ -339,12 +339,13 @@ const enq = (content) => line({ type: 'queue-operation', operation: 'enqueue', c
 const IDLE = [at(DAY1, user('hi')), at(DAY1, asstDone())];
 const QUOTED_NOTICE = '<task-notification><tool-use-id>a</tool-use-id><status>completed</status></task-notification>';
 
-test('R20 the interrupt marker counts only at the start of a text or content field, never quoted inside one', () => {
+test('R20 the interrupt marker counts only at the start of a user prompt text or text block, never quoted inside one, never in a tool result', () => {
   const stopped = (rec) => judge([at(DAY1, user('go')), at(DAY1, asstTool()), at(DAY1, rec), THIS], { sinceMs: SINCE });
   // at the start: the user stopped the chat himself (string, text block, tool result block)
   assert.equal(stopped(user('[Request interrupted by user]')).why, 'user-stopped');
   assert.equal(stopped(userBlocks([{ type: 'text', text: '[Request interrupted by user for tool use]' }])).why, 'user-stopped');
-  assert.equal(stopped(resultText('[Request interrupted by user for tool use]')).why, 'user-stopped');
+  // a tool result that starts with the marker is tool output, not the user: the turn is still open (no real interrupt is a tool result)
+  for (const rec of [resultText('[Request interrupted by user for tool use]'), resultText('[Request interrupted by user]')]) { const j = stopped(rec); assert.deepEqual([j.decidable, j.cutOff], [true, true], 'tool result'); assert.notEqual(j.why, 'user-stopped'); }
   // quoted inside a prompt, a tool result, a block: the turn is still open
   for (const rec of [user('what does [Request interrupted by user] mean?'), resultText('see [Request interrupted by user in file x'), userBlocks([{ type: 'text', text: 'look: [Request interrupted by user' }]), user('x'.repeat(5000) + '[Request interrupted by user')]) {
     const j = stopped(rec);

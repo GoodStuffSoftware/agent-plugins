@@ -114,11 +114,11 @@ function wholeText(content) {
   for (const b of content) { if (!b || b.type !== 'text' || typeof b.text !== 'string') return ''; t += b.text; }
   return t;
 }
-/** Does a content field START with the interrupt marker: a string, a text block, or the content of a tool result block. Not anywhere inside. */
+/** Does a content field START with the interrupt marker: a string, or a user text block. Not anywhere inside, and never a tool result: in 200 real transcripts every genuine interrupt was a plain text block, so a tool output that starts with the marker is output, not the user stopping the chat. */
 function startsInterrupted(content) {
   if (typeof content === 'string') return content.startsWith(INTERRUPT);
   if (!Array.isArray(content)) return false;
-  return content.some((b) => b && ((typeof b.text === 'string' && b.text.startsWith(INTERRUPT)) || (b.type === 'tool_result' && leadText(b.content).startsWith(INTERRUPT))));
+  return content.some((b) => b && b.type !== 'tool_result' && typeof b.text === 'string' && b.text.startsWith(INTERRUPT));
 }
 /** The task a notification closes: its tool-use id (the call that started it), else its task id. A completion is written twice (queue line and user line), so ids, not counts. text: a record's own text, which must START with the notice. */
 function closedId(text) {
