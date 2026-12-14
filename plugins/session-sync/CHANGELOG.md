@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.1 - 2026-12-13
+
+### Fixed
+
+* **session-sync:** starting a chat no longer waits for Google Drive. The start hook used to read the remote's marker file and wait for it before it returned: 35 seconds on a cold start (1.7 seconds warm), 2372 reads in the log for 4 real pulls, and 60 of them in the 17 minutes after one app restart. Now the hook decides from local files, starts a hidden background process for the read, and returns at once, also for the chat that owns the read. All chats that start within `remoteCheckMinutes` (default 5) share one read. A read that failed, could not read the remote, was cut off, or found newer data while another sync held the lock does not count as done, so the next chat start reads again. A crashed read blocks the others for at most 60 seconds, a read that hangs is stopped after 2 minutes and taken over after 3, and a time stamp in the future after a clock change blocks nothing. Two chats whose clocks differ by a few milliseconds still share one read, and a late chat can no longer remove or overwrite the claim of the chat that took over. No state of the claim files can stop reads for good: a leftover takeover token (three of them, or one dated in the future after the clock was set back) or a claim that cannot be deleted blocks the other chats for at most 31 minutes, then the next chat start reads without a claim, and leftover tokens are cleaned up. A read that has timed out is now cut off at once, also when rclone runs through a wrapper that keeps its output open (it used to wait for that wrapper to finish). Known limits, each costing at most one extra read: if another program has taken the process number of a crashed read, that read looks alive until its bound runs out (3 minutes, or 30 while it pulls); and a chat that stalls for more than 30 seconds in the middle of taking over a claim can end up with two chats reading. When a read finds newer data inside the `debounceMinutes` limit, the read counts as done and the pull is held back, so that data can wait up to one more window (5 minutes by default) than before. Newer data from another computer is still pulled, and the `debounceMinutes` limit on hook-started pulls is unchanged. A manual `auto-pull`, `pull` or `push` works as before and ignores the window.
+
+### Added
+
+* **session-sync:** the setting `remoteCheckMinutes` (default `5`; `0` makes every start do its own read, still in the background). Set it with `config remoteCheckMinutes <minutes>`.
+
 ## 0.10.0 - 2026-12-12
 
 ### Changed

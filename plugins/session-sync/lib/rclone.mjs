@@ -123,8 +123,11 @@ export function copyFlags({ paced = true, retries = 3 } = {}) {
   return f;
 }
 
-/** Run rclone, always injecting --config. Resolves { code, stdout, stderr }. */
-export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf(), onLine } = {}) {
+/**
+ * Run rclone, always injecting --config. Resolves { code, stdout, stderr }.
+ * timeoutMs (optional): stop THIS rclone process after that long and resolve { code: null, timedOut: true }.
+ */
+export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf(), onLine, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     if (!rclone) return reject(new Error('rclone not found — run /session-sync:setup'));
     const full = conf ? [...args, '--config', conf] : args;
@@ -132,8 +135,29 @@ export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf()
     let stdout = '', stderr = '';
     child.stdout.on('data', (d) => { stdout += d; onLine?.(String(d).trim()); });
     child.stderr.on('data', (d) => { stderr += d; onLine?.(String(d).trim()); });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    let timedOut = false;
+    let settled = false;
+    let killTimer = null;
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      // Settle NOW. Waiting for 'close' would wait for the output pipes, and a wrapper's own child can hold them for
+      // minutes after the wrapper is killed. Kill the direct child, drop our end of the pipes, answer; a later
+      // 'close', 'error' or stream error is ignored. If the child ignores SIGTERM it gets SIGKILL a few seconds later.
+      timedOut = true;
+      try { child.kill(); } catch { /* already gone */ }
+      killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } }, 3000);
+      killTimer.unref?.();
+      for (const s of [child.stdout, child.stderr]) { try { s.destroy(); } catch { /* already closed */ } }
+      if (!settled) { settled = true; resolve({ code: null, stdout, stderr, timedOut: true }); }
+    }, timeoutMs) : null;
+    for (const s of [child.stdout, child.stderr]) s.on('error', () => { /* a destroyed pipe: nothing to report */ });
+    child.on('error', (e) => { if (timer) clearTimeout(timer); if (settled) return; settled = true; reject(e); });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (settled) return;
+      settled = true;
+      resolve({ code, stdout, stderr });
+    });
   });
 }
 

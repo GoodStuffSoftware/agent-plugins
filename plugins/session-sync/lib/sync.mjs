@@ -632,19 +632,39 @@ async function writeMarker(remote, onLog = () => {}) {
  * an app-start hook alone never fires if the app never restarts.
  */
 export async function remoteNewer(remote, sinceIso = null) {
+  return (await remoteCheck(remote, sinceIso)).hit;
+}
+
+/**
+ * The same check as remoteNewer(), but it says WHY there is no hit.
+ *   state 'newer'      another machine pushed after `sinceIso`; `hit` is { machine, ts }
+ *   state 'nothing'    the remote was read and holds nothing newer (our own push, an older
+ *                      stamp, or no marker at all: rclone exit 3 or 4 = not found)
+ *   state 'unreadable' the remote could not be read, or the marker is garbled: nobody can say
+ * remoteNewer() folds the last two into null, as it always did; the shared start check
+ * (lib/remote-check.mjs) must not count an 'unreadable' answer as a finished check.
+ */
+export async function remoteCheck(remote, sinceIso = null, { timeoutMs } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'session-sync-'));
   const f = join(dir, MARKER);
-  const { code } = await runRclone(['copyto', `${remote}/${MARKER}`, f, '--log-level', 'ERROR']);
-  if (code !== 0 || !existsSync(f)) return null;
-  const raw = stripBom(readFileSync(f, 'utf8')).trim();
-  const [machineRaw, ts] = raw.split('|');
-  if (!machineRaw || !ts) return null;
-  const machine = machineRaw.trim().toLowerCase();          // see machineId()
-  if (machine === machineId()) return null;                 // our own push
-  const when = new Date(ts);
-  if (Number.isNaN(when.getTime())) return null;            // unparseable stamp
-  if (sinceIso && when <= new Date(sinceIso)) return null;
-  return { machine, ts };
+  const none = (state) => ({ state, hit: null });
+  try {
+    const { code, timedOut } = await runRclone(['copyto', `${remote}/${MARKER}`, f, '--log-level', 'ERROR'], { timeoutMs });
+    if (timedOut) return { ...none('unreadable'), timedOut: true };   // a hung read says nothing about the remote
+    if (code === 3 || code === 4) return none('nothing');
+    if (code !== 0 || !existsSync(f)) return none('unreadable');
+    const raw = stripBom(readFileSync(f, 'utf8')).trim();
+    const [machineRaw, ts] = raw.split('|');
+    if (!machineRaw || !ts) return none('unreadable');
+    const machine = machineRaw.trim().toLowerCase();          // see machineId()
+    if (machine === machineId()) return none('nothing');      // our own push
+    const when = new Date(ts);
+    if (Number.isNaN(when.getTime())) return none('unreadable');   // unparseable stamp
+    if (sinceIso && when <= new Date(sinceIso)) return none('nothing');
+    return { state: 'newer', hit: { machine, ts } };
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
 }
 
 /** Everything the status skill needs, without doing any transfer. */
