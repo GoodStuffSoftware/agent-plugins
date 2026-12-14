@@ -37,9 +37,22 @@
  * The op token is a second exclusive file named after the claim id, so those three actors cannot overlap on one
  * claim. While a claim file exists nobody can create one, so a takeover removes exactly the claim it judged stale.
  * A process that was slow cannot overwrite or remove a later owner's claim: its id no longer matches.
- * REMAINING WINDOW: a token abandoned by a crash is skipped after TOKEN_MAX_MS (the next level of token is
- * used). A process that stalls for more than that while it holds a token, inside a few file calls, could overlap
- * with the next holder. That needs a crash or a 30 second stall of a process in the middle of two file calls.
+ * ABANDONED TOKENS. A token older than TOKEN_MAX_MS (30 s), or dated more than CLAIM_SKEW_MS ahead of the clock
+ * (a crash, then the clock was set back), counts as abandoned and is skipped: the next of TOKEN_LEVELS (3) levels
+ * is used. Tokens are not removed on sight (two processes removing one could both end up holding it). They are
+ * swept when a claim is made or skipped past: any token older than CLAIM_STUCK_MS or dated beyond the skew goes.
+ *
+ * NO CLAIM STATE STOPS CHECKS FOR GOOD. If a stale claim cannot be replaced, because all token levels are
+ * abandoned or the file cannot be deleted, a start waits only until the claim is older than CLAIM_STUCK_MS
+ * (PULL_MAX_MS + 1 min = 31 min, the longest claim bound plus a margin). After that, or at once when the claim is
+ * dated beyond the skew, the start runs its check without a claim (degraded, as for a folder that cannot hold one).
+ * Every start in that state checks until one answers and the window starts, which costs extra reads, not a lost check.
+ * A token held by a live process, or a claim another start just replaced, is not this case: that start gets 'lost'.
+ *
+ * KNOWN LIMIT, two owners: a process that stalls for more than TOKEN_MAX_MS (30 s) between its re-read and its
+ * delete, while it holds a token, can overlap with the next token holder. Both then own a check. The cost is one
+ * extra read (the pull is still guarded by sync.lock). It needs a crash or a 30 s stall inside two file calls.
+ * A reused pid (see above) is the other known limit.
  *
  * Nothing here talks to the network. Every function takes its paths, so tests run on temp folders.
  */
