@@ -8,16 +8,18 @@
  *     can hang, fail or answer, so no test touches the network or the real remote.
  */
 
+import './sandbox-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, copyFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, copyFileSync, chmodSync, utimesSync, readdirSync } from 'node:fs';
 import { tmpdir, platform } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { gate, windowFresh, tryClaim, claimLive, readClaim, recordOwner, adoptClaim, releaseClaim, markDone,
-  CLAIM_GRACE_MS, CHECK_MAX_MS, PULL_MAX_MS } from '../lib/remote-check.mjs';
+  CLAIM_GRACE_MS, CHECK_MAX_MS, PULL_MAX_MS, CLAIM_SKEW_MS } from '../lib/remote-check.mjs';
+import { remoteCheck } from '../lib/sync.mjs';
 import { remoteCheckMinutes, loadConfig, DEFAULTS } from '../lib/config.mjs';
 import { acquireLock } from '../lib/lock.mjs';
 
@@ -53,7 +55,7 @@ test('gate: first start runs, and its claim blocks the next start while it can b
   try {
     const a = gate({ ...f, windowMs: WINDOW });
     assert.equal(a.run, true);
-    recordOwner(f.claimFile, process.pid);
+    assert.equal(recordOwner(f.claimFile, a.id, process.pid), true);
     const b = gate({ ...f, windowMs: WINDOW });
     assert.equal(b.run, false);
     assert.equal(b.why, 'held');
@@ -85,8 +87,9 @@ test('gate: a stamp in the future (clock change) does not block checks', () => {
 test('gate: a garbled or missing stamp does not block checks', () => {
   const f = folder();
   try {
-    assert.equal(gate({ ...f, windowMs: WINDOW }).run, true);
-    releaseClaim(f.claimFile, 0);
+    const first = gate({ ...f, windowMs: WINDOW });
+    assert.equal(first.run, true);
+    releaseClaim(f.claimFile, first.id);
     writeFileSync(f.doneFile, 'not a date');
     assert.equal(gate({ ...f, windowMs: WINDOW }).run, true);
   } finally { rm(f.dir); }
@@ -120,12 +123,28 @@ test('gate: a start that died before it recorded the pid holds the claim for the
   } finally { rm(f.dir); }
 });
 
+// WHY THIS FAILED ON WINDOWS AND MACOS: the claim's time is then the file's mtime, and a file system's clock is
+// read at another moment than Date.now() (coarse timer, cached time): the mtime was a few ms AHEAD of the gate's
+// "now", and a claim dated in the future was taken for a clock change and retaken at once. The mtime is pushed ahead
+// here, so the failure no longer depends on the platform's timer.
 test('gate: a half-written claim file counts as just made, then ages out', () => {
   const f = folder();
   try {
     writeFileSync(f.claimFile, '{"pid":');
-    assert.equal(gate({ ...f, windowMs: WINDOW }).run, false);
+    const ahead = new Date(Date.now() + 2000);
+    utimesSync(f.claimFile, ahead, ahead);
+    assert.equal(gate({ ...f, windowMs: WINDOW }).run, false, 'a file time a little ahead of our clock is still "just made"');
     assert.equal(gate({ ...f, windowMs: WINDOW, now: Date.now() + CLAIM_GRACE_MS + 5000 }).run, true);
+  } finally { rm(f.dir); }
+});
+
+test('gate: a half-written claim whose file time is far in the future (clock change) does not block', () => {
+  const f = folder();
+  try {
+    writeFileSync(f.claimFile, '{"pid":');
+    const far = new Date(Date.now() + 3 * 3600 * 1000);
+    utimesSync(f.claimFile, far, far);
+    assert.equal(gate({ ...f, windowMs: WINDOW }).run, true);
   } finally { rm(f.dir); }
 });
 
@@ -153,14 +172,139 @@ test('gate: a claim dated in the future (clock change) does not block', () => {
 test('claim: adopt, record and release only touch our own claim', () => {
   const f = folder();
   try {
-    assert.equal(tryClaim(f.claimFile).claimed, true);
-    assert.equal(adoptClaim(f.claimFile, process.pid), true);
+    const mine = tryClaim(f.claimFile);
+    assert.equal(mine.claimed, true);
+    assert.equal(adoptClaim(f.claimFile, mine.id, process.pid), true);
     assert.equal(readClaim(f.claimFile).pid, process.pid);
-    releaseClaim(f.claimFile, process.pid + 1);   // not ours
+    assert.equal(releaseClaim(f.claimFile, 'deadbeef'), false, 'not ours');
     assert.equal(existsSync(f.claimFile), true);
-    assert.equal(adoptClaim(f.claimFile, process.pid + 1), false, 'a live owner is not adopted over');
-    releaseClaim(f.claimFile, process.pid);
+    assert.equal(adoptClaim(f.claimFile, 'deadbeef', process.pid + 1), false, 'a claim with another id is not adopted over');
+    assert.equal(readClaim(f.claimFile).pid, process.pid);
+    assert.equal(releaseClaim(f.claimFile, mine.id), true);
     assert.equal(existsSync(f.claimFile), false);
+  } finally { rm(f.dir); }
+});
+
+// REGRESSION (clock skew): gate()/tryClaim read the clock once at entry, so a start that read it a millisecond
+// EARLIER than the owner that created the claim saw that claim dated in the future, called it stale and took it.
+test('claim: a live claim stamped a little ahead of our clock is held, not taken (skew)', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    const a = tryClaim(f.claimFile, T + 1);
+    assert.equal(a.claimed, true);
+    for (const behind of [0, 1, 5, 50, 1000, CLAIM_SKEW_MS - 1000]) {
+      const b = tryClaim(f.claimFile, T + 1 - behind);
+      assert.equal(b.claimed, false, `a clock ${behind} ms behind the owner's must not retake the claim`);
+      assert.equal(b.why, 'held');
+    }
+    assert.equal(readClaim(f.claimFile).id, a.id, 'the owner still holds it');
+  } finally { rm(f.dir); }
+});
+
+test('gate: two starts whose clocks differ by a millisecond give one check (skew)', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    const late = gate({ ...f, windowMs: WINDOW, now: T + 1 });   // reached the create first, with the later clock
+    const early = gate({ ...f, windowMs: WINDOW, now: T });
+    assert.equal(late.run, true);
+    assert.equal(early.run, false);
+    assert.equal(early.why, 'held');
+  } finally { rm(f.dir); }
+});
+
+test('claim: a claim dated far ahead of our clock (clock change) is stale, even with a live pid', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    writeFileSync(f.claimFile, JSON.stringify({ id: 'abc123', pid: process.pid, at: T + CLAIM_SKEW_MS + 5000, phase: 'check' }));
+    assert.equal(claimLive(readClaim(f.claimFile), T), false);
+    assert.equal(tryClaim(f.claimFile, T).claimed, true);
+  } finally { rm(f.dir); }
+});
+
+test('gate: a stamp a little ahead of our clock counts as just made', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    markDone(f.doneFile, T + 3);
+    assert.equal(gate({ ...f, windowMs: WINDOW, now: T }).run, false);
+    assert.equal(gate({ ...f, windowMs: WINDOW, now: T }).why, 'fresh');
+  } finally { rm(f.dir); }
+});
+
+// REGRESSION (stale takeover): after one start replaced a stale claim, a start that had read the clock earlier
+// saw the NEW claim as future-dated, took it over too, and two starts ran a check.
+test('claim: a stale claim is replaced by exactly one start, and later starts (even with an earlier clock) find it held', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    writeFileSync(f.claimFile, JSON.stringify({ id: 'abc123', pid: deadPid(), at: T - 10 * 60 * 1000, phase: 'check' }));
+    const winner = tryClaim(f.claimFile, T + 2);
+    assert.equal(winner.claimed, true);
+    for (const t of [T, T + 1, T + 2, T + 3]) {
+      const r = tryClaim(f.claimFile, t);
+      assert.equal(r.claimed, false, `clock ${t - T}`);
+      assert.equal(r.why, 'held');
+    }
+    assert.equal(readClaim(f.claimFile).id, winner.id);
+    assert.deepEqual(readdirSync(f.dir).filter((n) => /\.op-/.test(n)), [], 'no takeover token is left behind');
+  } finally { rm(f.dir); }
+});
+
+test('claim: a start that judged a claim stale cannot take it once another start replaced it', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    const stale = { id: 'abc123', pid: deadPid(), at: T - 10 * 60 * 1000, phase: 'check' };
+    writeFileSync(f.claimFile, JSON.stringify(stale));
+    const first = tryClaim(f.claimFile, T);
+    assert.equal(first.claimed, true);
+    // The new owner dies at once; its claim is stale too, and a second takeover is allowed.
+    recordOwner(f.claimFile, first.id, deadPid(), 'check', T);
+    const second = tryClaim(f.claimFile, T + 1);
+    assert.equal(second.claimed, true);
+    assert.notEqual(second.id, first.id);
+  } finally { rm(f.dir); }
+});
+
+// REGRESSION (late owner): an overrun check used to delete, and a late parent used to overwrite, the claim of
+// whoever took over.
+test('claim: release and record by a start that no longer owns the claim change nothing', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    const old = tryClaim(f.claimFile, T);
+    assert.equal(recordOwner(f.claimFile, old.id, deadPid(), 'check', T), true);   // its owner crashed
+    const next = tryClaim(f.claimFile, T + 1000);
+    assert.equal(next.claimed, true);
+    assert.notEqual(next.id, old.id);
+    const before = readFileSync(f.claimFile, 'utf8');
+    assert.equal(recordOwner(f.claimFile, old.id, 4242, 'pull', T + 2000), false, 'a late parent must not overwrite the new owner');
+    assert.equal(readFileSync(f.claimFile, 'utf8'), before);
+    assert.equal(releaseClaim(f.claimFile, old.id), false, 'an overrun check must not delete the new owner');
+    assert.equal(readFileSync(f.claimFile, 'utf8'), before);
+    assert.equal(adoptClaim(f.claimFile, old.id, 4242), false);
+    assert.equal(recordOwner(f.claimFile, next.id, process.pid, 'check', T + 3000), true);
+    assert.equal(readClaim(f.claimFile).pid, process.pid);
+    assert.equal(releaseClaim(f.claimFile, next.id), true);
+    assert.equal(existsSync(f.claimFile), false);
+    assert.equal(releaseClaim(f.claimFile, next.id), false, 'releasing twice is harmless');
+  } finally { rm(f.dir); }
+});
+
+test('claim: a takeover token left by a crash does not block the next takeover for ever', () => {
+  const f = folder();
+  try {
+    const T = Date.now();
+    writeFileSync(f.claimFile, JSON.stringify({ id: 'abc123', pid: deadPid(), at: T - 10 * 60 * 1000, phase: 'check' }));
+    const tok = `${f.claimFile}.op-abc123-0`;
+    writeFileSync(tok, '1');
+    assert.equal(tryClaim(f.claimFile, T).claimed, false, 'a fresh token means a takeover is under way');
+    const old = new Date(Date.now() - 5 * 60 * 1000);
+    utimesSync(tok, old, old);
+    assert.equal(tryClaim(f.claimFile, T).claimed, true, 'an abandoned token is passed over');
   } finally { rm(f.dir); }
 });
 
@@ -177,15 +321,15 @@ test('gate: 60 processes racing for one check give exactly one', async () => {
   const script = join(f.dir, 'race.mjs');
   writeFileSync(script, `
     import { gate } from ${JSON.stringify(pathToFileURL(join(HERE, '..', 'lib', 'remote-check.mjs')).href)};
-    const [claimFile, doneFile, go] = process.argv.slice(2);
+    const [claimFile, doneFile, go, idx] = process.argv.slice(2);
     while (Date.now() < Number(go)) { /* spin until the common start time */ }
-    const g = gate({ claimFile, doneFile, windowMs: 300000 });
+    const g = gate({ claimFile, doneFile, windowMs: 300000, now: Date.now() + (Number(idx) % 9) - 4 });   // clocks a few ms apart
     process.stdout.write(JSON.stringify({ run: g.run, why: g.why ?? null }));
   `);
   try {
     const go = String(Date.now() + 2500);
-    const runs = await Promise.all(Array.from({ length: 60 }, () => new Promise((resolve) => {
-      const c = spawn(process.execPath, [script, f.claimFile, f.doneFile, go], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const runs = await Promise.all(Array.from({ length: 60 }, (_, i) => new Promise((resolve) => {
+      const c = spawn(process.execPath, [script, f.claimFile, f.doneFile, go, String(i)], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
       let out = '';
       c.stdout.on('data', (d) => { out += d; });
       c.on('close', () => { try { resolve(JSON.parse(out)); } catch { resolve({ run: 'error', out }); } });
@@ -202,21 +346,23 @@ test('claim: 60 processes racing to replace one STALE claim give one owner', asy
   const script = join(f.dir, 'race2.mjs');
   writeFileSync(script, `
     import { gate } from ${JSON.stringify(pathToFileURL(join(HERE, '..', 'lib', 'remote-check.mjs')).href)};
-    const [claimFile, doneFile, go] = process.argv.slice(2);
+    const [claimFile, doneFile, go, idx] = process.argv.slice(2);
     while (Date.now() < Number(go)) { /* spin */ }
-    const g = gate({ claimFile, doneFile, windowMs: 300000 });
+    const g = gate({ claimFile, doneFile, windowMs: 300000, now: Date.now() + (Number(idx) % 9) - 4 });   // clocks a few ms apart
     process.stdout.write(JSON.stringify({ run: g.run }));
   `);
   try {
     writeFileSync(f.claimFile, JSON.stringify({ pid: deadPid(), at: Date.now() - 10 * 60 * 1000, phase: 'check' }));
     const go = String(Date.now() + 2500);
-    const runs = await Promise.all(Array.from({ length: 60 }, () => new Promise((resolve) => {
-      const c = spawn(process.execPath, [script, f.claimFile, f.doneFile, go], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const runs = await Promise.all(Array.from({ length: 60 }, (_, i) => new Promise((resolve) => {
+      const c = spawn(process.execPath, [script, f.claimFile, f.doneFile, go, String(i)], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
       let out = '';
       c.stdout.on('data', (d) => { out += d; });
       c.on('close', () => { try { resolve(JSON.parse(out)); } catch { resolve({ run: 'error' }); } });
     })));
-    assert.equal(runs.filter((r) => r.run === true).length, 1);
+    assert.equal(runs.filter((r) => r.run === 'error').length, 0, 'every process answered');
+    assert.equal(runs.filter((r) => r.run === true).length, 1, 'exactly one process replaced the stale claim');
+    assert.deepEqual(readdirSync(f.dir).filter((n) => /\.op-/.test(n)), [], 'no takeover token is left behind');
   } finally { rm(f.dir); }
 });
 
@@ -285,7 +431,11 @@ const runCli = (w, args, opts = {}) => {
 };
 const hook = (w) => runCli(w, ['auto-pull', '--from-hook']);
 /** Wait until no check is running: the claim file is gone. */
-const idle = (w) => until(() => !existsSync(w.claim) && !existsSync(`${w.claim}.takeover-0`), { timeoutMs: 30000 });
+const idle = (w) => until(() => !existsSync(w.claim), { timeoutMs: 30000 });
+/** How many log lines contain this text. */
+const logCount = (w, text) => w.log().split('\n').filter((l) => l.includes(text)).length;
+const SKIP_FRESH = 'already checked in this window';
+const SKIP_HELD = 'a check is already running';
 
 test('hook: returns without waiting for a hanging remote, and the background check finishes the job later', async () => {
   const w = world({ mode: 'hang' });
@@ -314,12 +464,30 @@ test('hook: starts inside one window share one check (5 at once, then 1 more ins
     assert.ok(await until(() => existsSync(w.done)), 'the one check answered');
     assert.ok(await idle(w));
     assert.equal(w.reads(), 1, 'one read for five starts');
+    const freshBefore = logCount(w, SKIP_FRESH);   // a slow burst member may already have found the window answered
     const r = hook(w);
     assert.equal(r.status, 0);
     await wait(1500);
     assert.equal(w.reads(), 1, 'a start inside the window does not read the remote');
-    assert.match(w.log(), /shared check - skipped|shared check — skipped/);
+    assert.equal(logCount(w, SKIP_FRESH) - freshBefore, 1, 'the sixth start was skipped because the window was already answered');
   } finally { w.cleanup(); }
+});
+
+test('remoteCheck: a hung marker read is cut off at its timeout and says "unreadable", not "nothing newer"', async () => {
+  const w = world({ mode: 'hang' });
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, w.env());
+    const t0 = Date.now();
+    const r = await remoteCheck(w.remote, null, { timeoutMs: 1500 });
+    assert.equal(r.state, 'unreadable');
+    assert.equal(r.timedOut, true);
+    assert.ok(Date.now() - t0 < 20000, 'it returned long before the fake read would answer');
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    w.cleanup();
+  }
 });
 
 test('hook: the window expires, then the next start checks again', async () => {
@@ -419,6 +587,7 @@ test('hook: a claim left by a start that died before recording its pid is retake
     hook(w);
     await wait(1500);
     assert.equal(w.reads(), 0, 'inside the grace time the claim holds');
+    assert.equal(logCount(w, SKIP_HELD), 1, 'the start was skipped because a check is running');
     writeFileSync(w.claim, JSON.stringify({ pid: 0, at: Date.now() - CLAIM_GRACE_MS - 5000, phase: 'check' }));
     hook(w);
     assert.ok(await until(() => existsSync(w.done)));
@@ -453,6 +622,7 @@ test('hook: an invalid remoteCheckMinutes in the file uses the default window', 
     hook(w);
     await wait(1500);
     assert.equal(w.reads(), 1);
+    assert.equal(logCount(w, SKIP_FRESH), 1, 'the second start was skipped because the default window was already answered');
   } finally { w.cleanup(); }
 });
 

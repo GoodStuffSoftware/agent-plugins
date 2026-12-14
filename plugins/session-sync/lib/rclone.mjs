@@ -123,8 +123,11 @@ export function copyFlags({ paced = true, retries = 3 } = {}) {
   return f;
 }
 
-/** Run rclone, always injecting --config. Resolves { code, stdout, stderr }. */
-export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf(), onLine } = {}) {
+/**
+ * Run rclone, always injecting --config. Resolves { code, stdout, stderr }.
+ * timeoutMs (optional): stop THIS rclone process after that long and resolve { code: null, timedOut: true }.
+ */
+export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf(), onLine, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     if (!rclone) return reject(new Error('rclone not found — run /session-sync:setup'));
     const full = conf ? [...args, '--config', conf] : args;
@@ -132,8 +135,10 @@ export function runRclone(args, { rclone = findRclone(), conf = findRcloneConf()
     let stdout = '', stderr = '';
     child.stdout.on('data', (d) => { stdout += d; onLine?.(String(d).trim()); });
     child.stderr.on('data', (d) => { stderr += d; onLine?.(String(d).trim()); });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    let timedOut = false;
+    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; try { child.kill(); } catch { /* already gone */ } }, timeoutMs) : null;
+    child.on('error', (e) => { if (timer) clearTimeout(timer); reject(e); });
+    child.on('close', (code) => { if (timer) clearTimeout(timer); resolve({ code: timedOut ? null : code, stdout, stderr, ...(timedOut ? { timedOut } : {}) }); });
   });
 }
 

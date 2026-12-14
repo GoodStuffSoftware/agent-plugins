@@ -644,12 +644,13 @@ export async function remoteNewer(remote, sinceIso = null) {
  * remoteNewer() folds the last two into null, as it always did; the shared start check
  * (lib/remote-check.mjs) must not count an 'unreadable' answer as a finished check.
  */
-export async function remoteCheck(remote, sinceIso = null) {
+export async function remoteCheck(remote, sinceIso = null, { timeoutMs } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'session-sync-'));
   const f = join(dir, MARKER);
   const none = (state) => ({ state, hit: null });
   try {
-    const { code } = await runRclone(['copyto', `${remote}/${MARKER}`, f, '--log-level', 'ERROR']);
+    const { code, timedOut } = await runRclone(['copyto', `${remote}/${MARKER}`, f, '--log-level', 'ERROR'], { timeoutMs });
+    if (timedOut) return { ...none('unreadable'), timedOut: true };   // a hung read says nothing about the remote
     if (code === 3 || code === 4) return none('nothing');
     if (code !== 0 || !existsSync(f)) return none('unreadable');
     const raw = stripBom(readFileSync(f, 'utf8')).trim();

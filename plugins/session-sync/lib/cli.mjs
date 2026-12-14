@@ -29,7 +29,7 @@
  */
 
 import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
-import { gate, recordOwner, adoptClaim, releaseClaim, markDone } from './remote-check.mjs';
+import { gate, recordOwner, adoptClaim, releaseClaim, markDone, READ_MAX_MS } from './remote-check.mjs';
 import { notify, registerWindowsSender } from './notify.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
@@ -2175,10 +2175,11 @@ try {
         log(`auto-pull: shared check — skipped, ${g.why === 'fresh' ? 'already checked in this window' : 'a check is already running'}${ago}`);
         process.exit(0);
       }
-      const pid = spawnDetachedSelf(['auto-pull', '--shared-check', ...(g.shared ? [] : ['--no-window'])]);
+      const pid = spawnDetachedSelf(['auto-pull', '--shared-check', ...(g.shared ? [] : ['--no-window']), ...(g.id ? [`--claim-id=${g.id}`] : [])]);
       if (g.shared) {
-        if (pid) { if (existsSync(REMOTE_CLAIM)) recordOwner(REMOTE_CLAIM, pid); }
-        else releaseClaim(REMOTE_CLAIM, 0);   // could not start it: let the next start try
+        // Both act only on the claim this start made (by its id): a late call cannot touch a later owner's claim.
+        if (pid) recordOwner(REMOTE_CLAIM, g.id, pid);
+        else releaseClaim(REMOTE_CLAIM, g.id);   // could not start it: let the next start try
       }
       process.exit(0);
     }
@@ -2187,14 +2188,15 @@ try {
       // (unreadable remote, sync lock busy, failed pull) never calls markDone, so the next
       // chat start checks again; the claim is always released on the way out.
       const windowed = !process.argv.includes('--no-window');
+      const claimId = (process.argv.find((a) => a.startsWith('--claim-id=')) || '').slice('--claim-id='.length) || null;
       if (windowed) {
-        if (!adoptClaim(REMOTE_CLAIM)) { log('auto-pull: shared check — skipped, a check is already running'); process.exit(0); }
-        process.on('exit', () => releaseClaim(REMOTE_CLAIM));
+        if (!adoptClaim(REMOTE_CLAIM, claimId)) { log('auto-pull: shared check — skipped, a check is already running'); process.exit(0); }
+        process.on('exit', () => releaseClaim(REMOTE_CLAIM, claimId));
       }
       const done = () => { if (windowed) markDone(REMOTE_DONE); };
       const since = existsSync(LAST_PULL) ? readFileSync(LAST_PULL, 'utf8').trim() : null;
-      const chk = await remoteCheck(REMOTE, since);
-      if (chk.state === 'unreadable') { log('auto-pull: remote could not be read — will check again at the next start'); process.exit(0); }
+      const chk = await remoteCheck(REMOTE, since, { timeoutMs: READ_MAX_MS });   // a hung read is cut off here, so hung checks do not pile up
+      if (chk.state === 'unreadable') { log(`auto-pull: remote could not be read${chk.timedOut ? ' (the read timed out)' : ''} — will check again at the next start`); process.exit(0); }
       if (chk.state === 'nothing') { done(); log('auto-pull: nothing newer'); process.exit(0); }
       const hit = chk.hit;
       if (tooSoonSince(LAST_PULL, DEBOUNCE_MS)) {
@@ -2205,7 +2207,7 @@ try {
       const lock = acquireLock(LOCK_FILE);
       if (!lock.acquired) { log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — sync busy (${lock.reason}), will check again at the next start`); process.exit(0); }
       process.on('exit', () => lock.release());
-      if (windowed) recordOwner(REMOTE_CLAIM, process.pid, 'pull');
+      if (windowed) recordOwner(REMOTE_CLAIM, claimId, process.pid, 'pull');
       log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — pulling`);
       const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
       if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); done(); }

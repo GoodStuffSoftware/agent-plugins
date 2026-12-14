@@ -12,30 +12,54 @@
  * TWO FILES in the state folder:
  *   remote-check-done.txt   ISO time of the last check that GOT AN ANSWER (nothing newer, or newer and
  *                           handled). A failed, hung, crashed or lock-blocked check never writes it, so the
- *                           next start checks again. A stamp in the future (clock change) counts for nothing.
- *   remote-check.claim      JSON { pid, at, phase }: who is checking right now. Created with the exclusive
+ *                           next start checks again. A stamp in the future (clock change) counts for nothing;
+ *                           one a few seconds ahead (clock skew between two starts) counts as just made.
+ *   remote-check.claim      JSON { id, pid, at, phase }: who is checking right now. Created with the exclusive
  *                           flag, so of any number of starts exactly one gets it. It blocks the others only
  *                           while its owner can be alive:
  *                             - no pid recorded yet (the start is still spawning it): CLAIM_GRACE_MS
  *                             - pid recorded and gone: not at all (a crashed check is retaken at once)
  *                             - pid alive in phase 'check': CHECK_MAX_MS (a hung read does not block for long)
  *                             - pid alive in phase 'pull': PULL_MAX_MS (a real pull can take minutes)
- *                             - a claim dated in the future (clock change): not at all
- *                           Taking over a stale claim goes through a second exclusive file named after the stale
- *                           claim, so two starts that both find it stale do not both take it.
+ *                             - a claim dated more than CLAIM_SKEW_MS in the future (clock change): not at all
+ *                           A claim dated a little in the future (two processes whose clocks were read a
+ *                           millisecond apart) is a LIVE claim of age 0, never a stale one.
+ *                           KNOWN LIMIT: the pid is the only proof of life. If a dead owner's pid number now
+ *                           belongs to another program, the claim looks alive until its bound runs out
+ *                           (3 min in the check phase, 30 min in the pull phase). A heartbeat would tell, but
+ *                           it adds a failure mode of its own (a busy event loop looks dead), so it is not done.
+ *
+ * OWNERSHIP, by construction rather than by timing. Every claim carries a random `id`. The claim file is
+ * only ever changed in three ways, and each one checks the id first:
+ *   - created, with the exclusive flag, by a start that finds no file (one creator wins, on every platform);
+ *   - replaced, by the one start that holds the "op token" of the STALE claim's id;
+ *   - rewritten (recordOwner) or removed (releaseClaim) by its owner, holding the op token of its own id.
+ * The op token is a second exclusive file named after the claim id, so those three actors cannot overlap on one
+ * claim. While a claim file exists nobody can create one, so a takeover removes exactly the claim it judged stale.
+ * A process that was slow cannot overwrite or remove a later owner's claim: its id no longer matches.
+ * REMAINING WINDOW: a token abandoned by a crash is skipped after TOKEN_MAX_MS (the next level of token is
+ * used). A process that stalls for more than that while it holds a token, inside a few file calls, could overlap
+ * with the next holder. That needs a crash or a 30 second stall of a process in the middle of two file calls.
  *
  * Nothing here talks to the network. Every function takes its paths, so tests run on temp folders.
  */
 
 import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 import { pidAlive } from './lock.mjs';
 
 export const CLAIM_GRACE_MS = 60 * 1000;
 export const CHECK_MAX_MS = 3 * 60 * 1000;
 export const PULL_MAX_MS = 30 * 60 * 1000;
-const TOKEN_MAX_MS = 30 * 1000;   // a takeover token older than this was left by a crash
+export const READ_MAX_MS = 2 * 60 * 1000;      // the marker read itself is cut off here, inside CHECK_MAX_MS
+export const CLAIM_SKEW_MS = 10 * 1000;        // a stamp this far ahead of our clock is skew; further ahead is a clock change
+const TOKEN_MAX_MS = 30 * 1000;                // an op token older than this was left by a crash
+const TOKEN_LEVELS = 3;
+const TOKEN_WAIT_MS = 300;                     // release and record wait this long for a busy token
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);   // Windows answers these, not EEXIST, while a delete is pending
+
+function sleepMs(ms) { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } }
 
 /** An ISO stamp file as epoch ms, or null when absent or unparseable. */
 function readStampMs(file) {
@@ -45,31 +69,44 @@ function readStampMs(file) {
   } catch { return null; }
 }
 
-/** Was the last answered check less than `windowMs` ago? A stamp in the future counts for nothing. */
+/** Was the last answered check less than `windowMs` ago? A stamp far in the future counts for nothing. */
 export function windowFresh(doneFile, windowMs, now = Date.now()) {
   const done = readStampMs(doneFile);
-  if (done === null || done > now) return { fresh: false, doneAt: done };
-  return { fresh: now - done < windowMs, doneAt: done, agoMs: now - done };
+  if (done === null || done - now > CLAIM_SKEW_MS) return { fresh: false, doneAt: done };
+  const ago = Math.max(0, now - done);
+  return { fresh: ago < windowMs, doneAt: done, agoMs: ago };
 }
 
-/** The claim as { pid, at, phase }; an unreadable or half-written file counts as "just made, no owner yet". */
+/**
+ * The claim as { id, pid, at, phase }; an unreadable or half-written file counts as "just made, no owner yet"
+ * (its time is the file's own, and its id is made from that time).
+ */
 export function readClaim(claimFile) {
   let st = null;
   try { st = statSync(claimFile); } catch { return null; }
   try {
     const j = JSON.parse(readFileSync(claimFile, 'utf8'));
     if (j && typeof j === 'object' && Number.isFinite(j.at)) {
-      return { pid: Number.isInteger(j.pid) ? j.pid : 0, at: j.at, phase: j.phase === 'pull' ? 'pull' : 'check' };
+      return {
+        id: typeof j.id === 'string' && /^[0-9a-f]{1,32}$/.test(j.id) ? j.id : `a${j.at}`,
+        pid: Number.isInteger(j.pid) ? j.pid : 0,
+        at: j.at,
+        phase: j.phase === 'pull' ? 'pull' : 'check',
+      };
     }
   } catch { /* fall through to the file's own time */ }
-  return { pid: 0, at: Math.round(st.mtimeMs), phase: 'check' };
+  const at = Math.round(st.mtimeMs);
+  return { id: `m${at}`, pid: 0, at, phase: 'check' };
 }
 
 /** Can the owner of this claim still be doing the check? See the header for each case. */
 export function claimLive(info, now = Date.now()) {
   if (!info) return false;
-  const age = now - info.at;
-  if (age < 0) return false;
+  let age = now - info.at;
+  if (age < 0) {
+    if (-age > CLAIM_SKEW_MS) return false;   // far ahead: a clock change, not skew
+    age = 0;                                  // a little ahead: the claim was made just now by a clock that reads later
+  }
   if (!info.pid) return age < CLAIM_GRACE_MS;
   if (!pidAlive(info.pid)) return false;
   return age < (info.phase === 'pull' ? PULL_MAX_MS : CHECK_MAX_MS);
@@ -80,63 +117,97 @@ function tryCreate(file, body) {
   catch (e) { return { ok: false, code: e?.code }; }
 }
 
+const sameClaim = (a, b) => a.id === b.id && a.pid === b.pid && a.at === b.at;
+
 /**
- * Try to become the one checker. Returns { claimed: true } (also { degraded: true } when this folder cannot hold
- * a claim: then the check runs unclaimed rather than not at all) or { claimed: false, why: 'held' | 'lost' }.
+ * Run fn() while holding the op token of claim `id`. Returns { held: false } when another process holds it
+ * (after waiting up to waitMs), else { held: true, value }. A token left by a crash (older than TOKEN_MAX_MS) is not
+ * removed, because two processes removing it could both end up holding one; the next level's token is used instead.
  */
-export function tryClaim(claimFile, now = Date.now()) {
+function withToken(claimFile, id, fn, waitMs = 0) {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    for (let g = 0; g < TOKEN_LEVELS; g++) {
+      const tok = `${claimFile}.op-${id}-${g}`;
+      if (tryCreate(tok, String(process.pid)).ok) {
+        try { return { held: true, value: fn() }; }
+        finally { try { unlinkSync(tok); } catch { /* best effort */ } }
+      }
+      let st = null;
+      try { st = statSync(tok); } catch { /* a delete is pending, or it is gone */ }
+      if (st && Date.now() - st.mtimeMs > TOKEN_MAX_MS) continue;   // abandoned by a crash: next level
+      break;
+    }
+    if (Date.now() >= end) return { held: false };
+    sleepMs(10);
+  }
+}
+
+/**
+ * Try to become the one checker. `now` is for tests; without it every time reading is taken when it is needed.
+ * Returns { claimed: true, id } (no id and { degraded: true } when this folder cannot hold a claim: then the check
+ * runs unclaimed rather than not at all) or { claimed: false, why: 'held' | 'lost' }.
+ */
+export function tryClaim(claimFile, now) {
+  const clock = () => now ?? Date.now();
   try { mkdirSync(dirname(claimFile), { recursive: true }); } catch { /* the create below reports it */ }
-  const body = JSON.stringify({ pid: 0, at: now, phase: 'check' });
-  const first = tryCreate(claimFile, body);
-  if (first.ok) return { claimed: true };
+  const id = randomBytes(8).toString('hex');
+  const mine = () => JSON.stringify({ id, pid: 0, at: clock(), phase: 'check' });
+  const first = tryCreate(claimFile, mine());
+  if (first.ok) return { claimed: true, id };
   if (first.code !== 'EEXIST' && !(BUSY.has(first.code) && existsSync(claimFile))) {
     return { claimed: true, degraded: true };   // cannot hold a claim here: check anyway
   }
   const info = readClaim(claimFile);
   if (info === null) {
     // It vanished between the two calls: one more try, then let the next start have it.
-    return tryCreate(claimFile, body).ok ? { claimed: true } : { claimed: false, why: 'lost' };
+    return tryCreate(claimFile, mine()).ok ? { claimed: true, id } : { claimed: false, why: 'lost' };
   }
-  if (claimLive(info, now)) return { claimed: false, why: 'held', info };
+  if (claimLive(info, clock())) return { claimed: false, why: 'held', info };
 
-  // Stale. Exactly one start may replace it: the one that creates the token named after this claim.
-  const token = `${claimFile}.takeover-${info.at}`;
-  let t = tryCreate(token, String(now));
-  if (!t.ok) {
-    let old = false;
-    try { old = now - statSync(token).mtimeMs > TOKEN_MAX_MS; } catch { /* gone: retry below */ }
-    if (old) { try { unlinkSync(token); } catch { /* another start did */ } t = tryCreate(token, String(now)); }
-    else if (!existsSync(token)) t = tryCreate(token, String(now));
-    if (!t.ok) return { claimed: false, why: 'lost' };
-  }
-  try {
+  // Stale. Only the start that holds the op token of THIS claim may replace it, and it re-reads the claim first,
+  // so it removes exactly the claim it judged stale. Nobody else can create the file while it exists.
+  const r = withToken(claimFile, info.id, () => {
     const again = readClaim(claimFile);
-    if (!again || again.at !== info.at || again.pid !== info.pid) return { claimed: false, why: 'lost' };   // already replaced
-    try { unlinkSync(claimFile); } catch { return { claimed: false, why: 'lost' }; }
-    return tryCreate(claimFile, body).ok ? { claimed: true } : { claimed: false, why: 'lost' };
-  } finally {
-    try { unlinkSync(token); } catch { /* best effort */ }
-  }
+    if (!again || !sameClaim(again, info)) return false;   // already replaced, or its owner moved on
+    try { unlinkSync(claimFile); } catch { return false; }
+    return tryCreate(claimFile, mine()).ok;
+  });
+  return r.held && r.value ? { claimed: true, id } : { claimed: false, why: 'lost' };
 }
 
-/** The owner records its pid (and the phase). `at` restarts so the age bound counts from here. */
-export function recordOwner(claimFile, pid, phase = 'check', now = Date.now()) {
-  try { writeFileSync(claimFile, JSON.stringify({ pid, at: now, phase })); } catch { /* the claim then ages out */ }
+/**
+ * The owner of claim `id` records its pid (and the phase). `at` restarts so the age bound counts from here.
+ * Does nothing, and says so (false), when the claim is no longer ours.
+ */
+export function recordOwner(claimFile, id, pid, phase = 'check', now) {
+  if (!id) return false;
+  const r = withToken(claimFile, id, () => {
+    const cur = readClaim(claimFile);
+    if (!cur || cur.id !== id) return false;
+    try { writeFileSync(claimFile, JSON.stringify({ id, pid, at: now ?? Date.now(), phase })); return true; } catch { return false; }
+  }, TOKEN_WAIT_MS);
+  return r.held && r.value === true;
 }
 
-/** True when this process may run the check: nobody else holds a live claim. Adopts a claim with no pid yet. */
-export function adoptClaim(claimFile, pid = process.pid) {
-  const info = readClaim(claimFile);
-  if (!info || info.pid === 0 || info.pid === pid || !pidAlive(info.pid)) { recordOwner(claimFile, pid); return true; }
-  return false;
+/**
+ * The background check takes over claim `id` (made for it by the hook) and records its own pid.
+ * No id = the hook could not hold a claim at all: run, unclaimed. False = the claim is no longer ours.
+ */
+export function adoptClaim(claimFile, id, pid = process.pid) {
+  if (!id) return true;
+  return recordOwner(claimFile, id, pid, 'check');
 }
 
-/** Drop the claim, but only our own (or one nobody has taken over). */
-export function releaseClaim(claimFile, pid = process.pid) {
-  try {
-    const info = readClaim(claimFile);
-    if (info && (info.pid === pid || info.pid === 0)) unlinkSync(claimFile);
-  } catch { /* best effort */ }
+/** Drop claim `id`, and only that one: a later owner's claim stays. */
+export function releaseClaim(claimFile, id) {
+  if (!id) return false;
+  const r = withToken(claimFile, id, () => {
+    const cur = readClaim(claimFile);
+    if (!cur || cur.id !== id) return false;
+    try { unlinkSync(claimFile); return true; } catch { return false; }
+  }, TOKEN_WAIT_MS);
+  return r.held && r.value === true;
 }
 
 /** The check got an answer: start the window. */
@@ -145,21 +216,20 @@ export function markDone(doneFile, now = Date.now()) {
 }
 
 /**
- * The hook's whole decision, with no network. { run: true } = this start owns a check (its claim is made; the
- * caller starts the background process and calls recordOwner with its pid). { run: false, why, ... } = skip.
+ * The hook's whole decision, with no network. { run: true, id } = this start owns a check (its claim is made; the
+ * caller starts the background process and calls recordOwner with the id and the pid). { run: false, why, ... } = skip.
  * windowMs <= 0 = no sharing: always run, no claim, no stamp.
  */
 export function gate({ claimFile, doneFile, windowMs, now: given }) {
-  const now = given ?? Date.now();
   if (!(windowMs > 0)) return { run: true, shared: false };
-  const w = windowFresh(doneFile, windowMs, now);
+  const w = windowFresh(doneFile, windowMs, given ?? Date.now());
   if (w.fresh) return { run: false, why: 'fresh', agoMs: w.agoMs };
-  const c = tryClaim(claimFile, now);
+  const c = tryClaim(claimFile, given);
   if (c.claimed) {
     // A check may have finished between the stamp read above and the claim: look again before starting another.
     const again = windowFresh(doneFile, windowMs, given ?? Date.now());
-    if (again.fresh) { releaseClaim(claimFile, 0); return { run: false, why: 'fresh', agoMs: again.agoMs }; }
-    return { run: true, shared: true, degraded: !!c.degraded };
+    if (again.fresh) { releaseClaim(claimFile, c.id); return { run: false, why: 'fresh', agoMs: again.agoMs }; }
+    return { run: true, shared: true, degraded: !!c.degraded, id: c.id };
   }
   return { run: false, why: c.why === 'held' ? 'held' : 'lost' };
 }
