@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gate, windowFresh, tryClaim, claimLive, readClaim, recordOwner, adoptClaim, releaseClaim, markDone,
   CLAIM_GRACE_MS, CHECK_MAX_MS, PULL_MAX_MS, CLAIM_SKEW_MS } from '../lib/remote-check.mjs';
 import { remoteCheck } from '../lib/sync.mjs';
+import { runRclone } from '../lib/rclone.mjs';
 import { remoteCheckMinutes, loadConfig, DEFAULTS } from '../lib/config.mjs';
 import { acquireLock } from '../lib/lock.mjs';
 
@@ -540,6 +541,20 @@ test('remoteCheck: a hung marker read is cut off at its timeout and says "unread
     Object.assign(process.env, saved);
     w.cleanup();
   }
+});
+
+// A wrapper (cmd.exe, a shell script) whose own child keeps the output pipes open used to hold the call for the
+// child's whole life: killing the wrapper does not close the pipes. The call must settle at the timeout.
+test('runRclone: the timeout settles at once even when a grandchild holds the pipes open', async () => {
+  // The wrapper's own child (ping, sleep) lives 12 s and keeps the pipes; killing the wrapper does not close them.
+  const [rclone, args] = WIN ? ['cmd.exe', ['/c', 'ping -n 13 127.0.0.1']] : ['/bin/sh', ['-c', 'sleep 12; echo done']];
+  const t0 = Date.now();
+  const r = await runRclone(args, { rclone, conf: null, timeoutMs: 800 });
+  const ms = Date.now() - t0;
+  assert.equal(r.timedOut, true);
+  assert.equal(r.code, null);
+  assert.ok(ms < 8000, `settled after ${ms} ms (the grandchild lives 12 s)`);
+  await wait(600);   // no late callback or unhandled error follows (a failure would surface as a test error)
 });
 
 test('hook: the window expires, then the next start checks again', async () => {
