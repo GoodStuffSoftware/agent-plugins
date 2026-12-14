@@ -134,7 +134,6 @@ function log(line) {
  * again. This is the actual throttle for "N conversations in an hour = N
  * syncs," and it only ever applies to hook-triggered runs (see `fromHook`).
  *
-
  * NOTE: only the hook-started `auto-pull` pull still uses this as a plain skip, and deliberately —
  * a skipped pull costs freshness, never data (the remote keeps everything, and
  * the next SessionStart pulls it). A skipped PUSH costs the conversation, so
@@ -2217,9 +2216,8 @@ try {
     const lock = acquireLock(LOCK_FILE);
     if (!lock.acquired) { log(`auto-pull skipped — ${lock.reason}`); process.exit(0); }
     process.on('exit', () => lock.release());
-    // Cheap: reads one tiny marker file. Safe to call often. Re-checked here
-    // (already checked once by the hook-invoked parent, if any) because a
-    // manual run of `auto-pull` never went through that parent at all.
+    // Cheap: reads one tiny marker file. Safe to call often. A manual run of
+    // `auto-pull` ignores the shared window and always reads the remote itself.
     const since = existsSync(LAST_PULL) ? readFileSync(LAST_PULL, 'utf8').trim() : null;
     const hit = await remoteNewer(REMOTE, since);
     if (!hit) { log('auto-pull: nothing newer'); process.exit(0); }

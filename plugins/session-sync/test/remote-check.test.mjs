@@ -308,6 +308,58 @@ test('claim: a takeover token left by a crash does not block the next takeover f
   } finally { rm(f.dir); }
 });
 
+const opTokens = (dir) => readdirSync(dir).filter((n) => /\.op-/.test(n));
+const staleClaim = (f, ageMs) => writeFileSync(f.claimFile, JSON.stringify({ id: 'abc123', pid: deadPid(), at: Date.now() - ageMs, phase: 'check' }));
+
+// CASE a: a stale claim and three abandoned tokens of its id used to block checks for good.
+test('claim: three abandoned takeover tokens do not stop checks for good (bound: CLAIM_STUCK_MS)', () => {
+  const f = folder();
+  try {
+    staleClaim(f, 40 * 60 * 1000);
+    const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    for (let g = 0; g < 3; g++) { const tok = `${f.claimFile}.op-abc123-${g}`; writeFileSync(tok, '1'); utimesSync(tok, old, old); }
+    const soon = gate({ ...f, windowMs: WINDOW, now: Date.now() - 15 * 60 * 1000 });
+    assert.equal(soon.run, false, 'inside the bound the claim still blocks');
+    const later = gate({ ...f, windowMs: WINDOW });
+    assert.equal(later.run, true, 'a claim far past its bound with unusable tokens runs the check unclaimed');
+    assert.equal(later.degraded, true);
+    assert.deepEqual(opTokens(f.dir), [], 'the abandoned tokens are swept');
+  } finally { rm(f.dir); }
+});
+
+// CASE b: one abandoned token dated in the future (crash, then the clock was set back).
+test('claim: a takeover token dated far in the future counts as abandoned', () => {
+  const f = folder();
+  try {
+    staleClaim(f, 10 * 60 * 1000);
+    const tok = `${f.claimFile}.op-abc123-0`;
+    writeFileSync(tok, '1');
+    const ahead = new Date(Date.now() + 24 * 3600 * 1000);
+    utimesSync(tok, ahead, ahead);
+    const g = gate({ ...f, windowMs: WINDOW });
+    assert.equal(g.run, true);
+    assert.equal(g.degraded, false, 'a normal takeover, not the unclaimed path');
+    assert.equal(readClaim(f.claimFile).id, g.id);
+    assert.deepEqual(opTokens(f.dir), [], 'the future-dated token is swept');
+  } finally { rm(f.dir); }
+});
+
+// CASE c: a stale claim that cannot be deleted or replaced (a directory stands at the claim path).
+test('claim: a stale claim that cannot be replaced runs the check unclaimed once far past its bound', () => {
+  const f = folder();
+  try {
+    mkdirSync(f.claimFile);
+    assert.equal(gate({ ...f, windowMs: WINDOW }).run, false, 'a fresh unreadable claim is held');
+    const stale = gate({ ...f, windowMs: WINDOW, now: Date.now() + 5 * 60 * 1000 });
+    assert.equal(stale.run, false, 'stale but inside the bound: wait');
+    assert.equal(stale.why, 'lost');
+    const stuck = gate({ ...f, windowMs: WINDOW, now: Date.now() + PULL_MAX_MS + 5 * 60 * 1000 });
+    assert.equal(stuck.run, true);
+    assert.equal(stuck.degraded, true);
+    assert.deepEqual(opTokens(f.dir), []);
+  } finally { rm(f.dir); }
+});
+
 test('config: remoteCheckMinutes default 5, 0 allowed, invalid values fall back', () => {
   assert.equal(DEFAULTS.remoteCheckMinutes, 5);
   assert.equal(remoteCheckMinutes(0), 0);

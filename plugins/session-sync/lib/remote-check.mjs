@@ -44,9 +44,9 @@
  * Nothing here talks to the network. Every function takes its paths, so tests run on temp folders.
  */
 
-import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync, statSync, readdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname } from 'node:path';
+import { dirname, basename, join } from 'node:path';
 import { pidAlive } from './lock.mjs';
 
 export const CLAIM_GRACE_MS = 60 * 1000;
@@ -54,7 +54,8 @@ export const CHECK_MAX_MS = 3 * 60 * 1000;
 export const PULL_MAX_MS = 30 * 60 * 1000;
 export const READ_MAX_MS = 2 * 60 * 1000;      // the marker read itself is cut off here, inside CHECK_MAX_MS
 export const CLAIM_SKEW_MS = 10 * 1000;        // a stamp this far ahead of our clock is skew; further ahead is a clock change
-const TOKEN_MAX_MS = 30 * 1000;                // an op token older than this was left by a crash
+export const CLAIM_STUCK_MS = PULL_MAX_MS + 60 * 1000;   // a claim older than this that cannot be replaced is skipped (see header)
+const TOKEN_MAX_MS = 30 * 1000;               // an op token older than this was left by a crash
 const TOKEN_LEVELS = 3;
 const TOKEN_WAIT_MS = 300;                     // release and record wait this long for a busy token
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);   // Windows answers these, not EEXIST, while a delete is pending
@@ -127,6 +128,7 @@ const sameClaim = (a, b) => a.id === b.id && a.pid === b.pid && a.at === b.at;
 function withToken(claimFile, id, fn, waitMs = 0) {
   const end = Date.now() + waitMs;
   for (;;) {
+    let exhausted = true;   // true when every level held an ABANDONED token (none was merely busy)
     for (let g = 0; g < TOKEN_LEVELS; g++) {
       const tok = `${claimFile}.op-${id}-${g}`;
       if (tryCreate(tok, String(process.pid)).ok) {
@@ -135,12 +137,37 @@ function withToken(claimFile, id, fn, waitMs = 0) {
       }
       let st = null;
       try { st = statSync(tok); } catch { /* a delete is pending, or it is gone */ }
-      if (st && Date.now() - st.mtimeMs > TOKEN_MAX_MS) continue;   // abandoned by a crash: next level
+      if (st && tokenAbandoned(st.mtimeMs)) continue;   // abandoned by a crash: next level
+      exhausted = false;
       break;
     }
-    if (Date.now() >= end) return { held: false };
+    if (Date.now() >= end) return { held: false, exhausted };
     sleepMs(10);
   }
+}
+
+/** An op token older than TOKEN_MAX_MS was left by a crash; so was one dated beyond the skew (the clock was set back). */
+function tokenAbandoned(mtimeMs, now = Date.now()) {
+  return now - mtimeMs > TOKEN_MAX_MS || mtimeMs - now > CLAIM_SKEW_MS;
+}
+
+/**
+ * Remove op tokens that are certainly dead: older than CLAIM_STUCK_MS (longer than any claim lives) or dated beyond
+ * the skew. Without this, tokens left by crashes would pile up. Best effort; a token this old cannot be in use.
+ */
+function sweepTokens(claimFile) {
+  try {
+    const prefix = `${basename(claimFile)}.op-`;
+    const now = Date.now();
+    for (const n of readdirSync(dirname(claimFile))) {
+      if (!n.startsWith(prefix)) continue;
+      const p = join(dirname(claimFile), n);
+      try {
+        const m = statSync(p).mtimeMs;
+        if (now - m > CLAIM_STUCK_MS || m - now > CLAIM_SKEW_MS) unlinkSync(p);
+      } catch { /* gone, or busy: the next sweep */ }
+    }
+  } catch { /* best effort */ }
 }
 
 /**
@@ -157,7 +184,7 @@ export function tryClaim(claimFile, now) {
   // Windows answers EPERM/EACCES/EBUSY, not EEXIST, while the delete of the previous claim is pending, and the file
   // then does not exist either. That is a claim being replaced, not a folder that cannot hold one: give it a moment.
   for (let i = 0; !first.ok && BUSY.has(first.code) && !existsSync(claimFile) && i < 30; i++) { sleepMs(10); first = tryCreate(claimFile, mine()); }
-  if (first.ok) return { claimed: true, id };
+  if (first.ok) { sweepTokens(claimFile); return { claimed: true, id }; }
   if (first.code !== 'EEXIST' && !(BUSY.has(first.code) && existsSync(claimFile))) {
     return { claimed: true, degraded: true };   // cannot hold a claim here: check anyway
   }
@@ -172,11 +199,21 @@ export function tryClaim(claimFile, now) {
   // so it removes exactly the claim it judged stale. Nobody else can create the file while it exists.
   const r = withToken(claimFile, info.id, () => {
     const again = readClaim(claimFile);
-    if (!again || !sameClaim(again, info)) return false;   // already replaced, or its owner moved on
-    try { unlinkSync(claimFile); } catch { return false; }
-    return tryCreate(claimFile, mine()).ok;
+    if (!again || !sameClaim(again, info)) return 'moved';   // already replaced, or its owner moved on
+    try { unlinkSync(claimFile); } catch { return 'stuck'; }
+    return tryCreate(claimFile, mine()).ok ? 'won' : 'moved';
   });
-  return r.held && r.value ? { claimed: true, id } : { claimed: false, why: 'lost' };
+  if (r.held && r.value === 'won') { sweepTokens(claimFile); return { claimed: true, id }; }
+  // A claim that is far past any bound and still cannot be replaced (tokens all abandoned, or the file cannot be
+  // deleted) must not stop checks for good: run this one unclaimed, like a folder that cannot hold a claim.
+  // A token merely held by a live process, or a claim someone else just replaced, is not this case.
+  const age = clock() - info.at;
+  const farPast = age > CLAIM_STUCK_MS || -age > CLAIM_SKEW_MS;
+  if (farPast && ((r.held && r.value === 'stuck') || (!r.held && r.exhausted))) {
+    sweepTokens(claimFile);
+    return { claimed: true, degraded: true };
+  }
+  return { claimed: false, why: 'lost' };
 }
 
 /**
