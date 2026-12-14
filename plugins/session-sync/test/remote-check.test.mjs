@@ -585,6 +585,24 @@ test('hook: a failed check does not count; the next start checks again', async (
   } finally { w.cleanup(); }
 });
 
+test('hook: a failed pull leaves the window open; the next start checks again', async () => {
+  const w = world();
+  try {
+    writeFileSync(join(w.fakeDir, 'pull.txt'), 'fail');
+    hook(w);
+    assert.ok(await until(() => /pull failed/.test(w.log())), w.log());
+    assert.ok(await idle(w));
+    assert.equal(w.reads(), 1);
+    assert.equal(existsSync(w.done), false, 'a failed pull must not start the window');
+    assert.equal(existsSync(w.lastPull), false);
+    writeFileSync(join(w.fakeDir, 'pull.txt'), 'ok');
+    hook(w);
+    assert.ok(await until(() => w.reads() === 2), 'the next start reads again');
+    assert.ok(await until(() => existsSync(w.done)), w.log());
+    assert.ok(existsSync(w.lastPull));
+  } finally { w.cleanup(); }
+});
+
 test('hook: a garbled marker is "could not tell", not "nothing newer"', async () => {
   const w = world({ mode: 'garbled' });
   try {

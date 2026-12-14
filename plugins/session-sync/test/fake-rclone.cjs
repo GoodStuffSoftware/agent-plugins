@@ -11,7 +11,8 @@
  *                 hang waits for release.txt to exist, then answers as ok
  *   marker.txt    the marker text to serve (for example "othermachine|2099-01-01T00:00:00.000Z")
  *   calls.log     one line appended per marker read: "<epoch ms> <pid> read"
- * Every other rclone command (copy, sync, ...) succeeds and does nothing.
+ *   pull.txt      fail = every command other than the marker read exits 1 (a pull that fails)
+ * Every other rclone command (copy, sync, ...) succeeds and does nothing, unless pull.txt says fail.
  */
 'use strict';
 const fs = require('node:fs');
@@ -49,6 +50,6 @@ if (asExe || asScript) {
       answer();
     } else answer();
   } else {
-    finish(0);
+    finish(read('pull.txt') === 'fail' ? 1 : 0);
   }
 }
