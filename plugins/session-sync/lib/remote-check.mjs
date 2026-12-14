@@ -153,7 +153,10 @@ export function tryClaim(claimFile, now) {
   try { mkdirSync(dirname(claimFile), { recursive: true }); } catch { /* the create below reports it */ }
   const id = randomBytes(8).toString('hex');
   const mine = () => JSON.stringify({ id, pid: 0, at: clock(), phase: 'check' });
-  const first = tryCreate(claimFile, mine());
+  let first = tryCreate(claimFile, mine());
+  // Windows answers EPERM/EACCES/EBUSY, not EEXIST, while the delete of the previous claim is pending, and the file
+  // then does not exist either. That is a claim being replaced, not a folder that cannot hold one: give it a moment.
+  for (let i = 0; !first.ok && BUSY.has(first.code) && !existsSync(claimFile) && i < 30; i++) { sleepMs(10); first = tryCreate(claimFile, mine()); }
   if (first.ok) return { claimed: true, id };
   if (first.code !== 'EEXIST' && !(BUSY.has(first.code) && existsSync(claimFile))) {
     return { claimed: true, degraded: true };   // cannot hold a claim here: check anyway
