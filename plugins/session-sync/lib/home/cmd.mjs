@@ -291,7 +291,9 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const actionOf = (i) => {
       if (typeof i.command === 'string' && i.command) return i.command;
       const a = table[i.kind];
-      return typeof a === 'string' ? a : a && typeof a === 'object' ? (a.command ?? a.how ?? a.action ?? a.text ?? null) : null;
+      if (typeof a === 'string') return a;
+      if (!a || typeof a !== 'object') return null;
+      return typeof a.command === 'string' && a.command ? `node "${cli}" ${a.command.replace(/<sid>/g, sid)}` : (a.how ?? a.action ?? a.text ?? null);   // ITEM_ACTIONS: {command (a cli.mjs subcommand, or null), how}
     };
     const running = homeRunning(ctx, home, now());
     const hb = running ? readAlive(ctx) : null;
