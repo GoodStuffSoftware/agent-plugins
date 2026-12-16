@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   readRegistry, writeRegistry, commentWatchFile, withRegistryLock, addWatch, removeWatch, dueEntries, dueAtOf, windowOf, parseThreads, diffThreads, applySweep,
-  pruneRegistry, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN,
+  pruneRegistry, isStale, settingsOf, artifactIdOf, urlOf, STALE_MS, GONE_GRACE_MS, FAIL_CAP_MIN,
 } from '../lib/home/comments.mjs';
 import { commentsCommand, commentsHookText } from '../lib/home/comments-cmd.mjs';
 import { collectItems, fingerprint } from '../lib/home/items.mjs';
@@ -388,6 +388,21 @@ test('due: never swept is due at once; else one interval after the last sweep; s
   assert.deepEqual(dueEntries(reg, w.now + 6 * MIN, CFG), []);
 });
 
+test('touch: a good read with no change keeps an entry alive past 7 days; a failed read does not', () => {
+  const DAY = 24 * 60 * MIN;
+  const t0 = 1_800_000_000_000;
+  const good = { seen: {}, lastSweepAt: null, intervalMin: 10, touchedAt: t0, addedAt: t0, sessions: [{ cliId: SID1 }] };
+  applySweep(good, { t1: { n: 1, resolved: false } }, t0 + MIN, CFG);   // first read: a change
+  applySweep(good, { t1: { n: 1, resolved: false } }, t0 + 6 * DAY, CFG);   // day 6: no change
+  assert.equal(good.touchedAt, t0 + 6 * DAY, 'a good read with no change renews touchedAt');
+  assert.equal(isStale(good, t0 + 8 * DAY), false, 'day 8: not stale');
+  assert.equal(isStale(good, t0 + 13 * DAY + 1), true, 'untouched for 7 days after the last good read');
+  const bad = { seen: {}, lastSweepAt: null, intervalMin: 10, touchedAt: t0, addedAt: t0, sessions: [{ cliId: SID1 }] };
+  applySweep(bad, null, t0 + 6 * DAY, CFG, { failed: true });
+  assert.equal(bad.touchedAt, t0, 'a failed read does not renew touchedAt');
+  assert.equal(isStale(bad, t0 + 7 * DAY + 1), true, 'only failing: stale after 7 days');
+});
+
 test('backoff and reset: quiet sweeps double the interval up to maxPollMin; a change or a config pollMin resets it', () => {
   const e = { seen: {}, lastSweepAt: 1, intervalMin: 10, touchedAt: 0 };
   const cfg = { comments: { pollMin: 10, maxPollMin: 60 } };
@@ -405,7 +420,7 @@ test('backoff and reset: quiet sweeps double the interval up to maxPollMin; a ch
   assert.equal(e.intervalMin, 20, 'the interval floors at the configured pollMin before doubling');
   applySweep(e, t(2), 500, { comments: { pollMin: 5, maxPollMin: 30 } }, { failed: true });
   assert.equal(e.intervalMin, 40, 'a failed read doubles past maxPollMin (the cap is 24 h)');
-  assert.equal(e.touchedAt, 300, 'a quiet sweep is not activity');
+  assert.equal(e.touchedAt, 400, 'a good read touches the entry, a failed read does not');
 });
 
 test('settingsOf: defaults, a bad value falls back, maxPollMin never below pollMin', () => {

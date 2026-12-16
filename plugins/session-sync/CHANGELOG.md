@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2 - 2026-12-16
+
+### Fixed
+
+* **session-sync:** a comment watch no longer expires while its chat is alive. An entry was dropped 7 days after it was added unless a sweep found a new comment, so a quiet artifact stopped being reported as due. Now every good read of the comments renews the 7 days. A failed read still does not, so an artifact that can never be read expires after 7 days.
+
 ## 0.10.1 - 2026-12-13
 
 ### Fixed
