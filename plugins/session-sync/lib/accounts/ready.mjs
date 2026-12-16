@@ -10,6 +10,8 @@
  * 4. GO or NO-GO: behind session-record copies in the TARGET account (the source account's are repaired by its next quit: info only),
  *    sessions mid-turn (report.heldConversations, the "still running in" lines), the waiter running at the newest version, and no rpm copy
  *    of the target account older than the cache.
+ * 5. 0.11.0: when `behind-target` is the only NO-GO reason (and not `--no-fix`, not during a switch), the hidden rectify child of step 3 runs once,
+ *    the behind copies are counted again, and the reason is dropped when none are left (JSON `autoRectify`).
  *
  * Everything outside the pure decisions is passed in (`deps`), so the tests run it against a fixture home with no process started.
  */
@@ -22,7 +24,8 @@ import { spawnSync } from 'node:child_process';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, loadState, loadOwnLinks } from './state.mjs';
 import { listFolders, groupOf, accountsOf, RECORD } from './folders.mjs';
-import { appState } from './appstate.mjs';
+import { appState, coolingEndsAt } from './appstate.mjs';
+import { goLiveInProgress } from './golive.mjs';
 import { desktopCopies } from './desktop.mjs';
 import { compareVersions, PLUGIN_VERSION } from './version.mjs';
 import { inventory, classify, makeSummarizer } from './rectify.mjs';
@@ -216,7 +219,7 @@ export async function runReady(ctx, o = {}) {
     app: (c) => appState({ ctx: c, readOnly: true }), replaceOld: (c) => replaceOldWaiter(c), ensure: ensureWaiter, launch: launchViaHelper,
     child: defaultChild, sleep: defaultSleep, waitMs: 20 * 1000, rcNames: (c, x) => rcNameStatus(c, x), listProcs: () => liveCliProcs({ platform: ctx.platform }),
     sets: (c, x) => ensureSets(c, x), waivers: (c) => readWaivers(c), emails: () => loadConfig().artifactShare?.emails ?? {},
-    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), identityStored: (c, a) => hasStoredBlock(c, a), host: () => hostname(), ...(o.deps ?? {}),
+    config: () => connectorParitySettings(loadConfig()), localEntries: (c, x) => localEntriesStatus(c, x), web: (c, a) => webForAccount(c, a), goLive: (c) => goLiveInProgress(c), checkpoint: (c, a, x) => checkpointFacts(c, a, x), share: () => readShareState(QUEUE_DIR), identityStored: (c, a) => hasStoredBlock(c, a), host: () => hostname(), ...(o.deps ?? {}),
   };
   const reasons = [];
   const warnings = [];
@@ -326,6 +329,40 @@ export async function runReady(ctx, o = {}) {
     } catch (e) { warn('connectors-unknown', `connector check failed: ${String(e?.message ?? e).slice(0, 120)}`); }
   }
 
+  // 6b (0.11.0): when the only NO-GO reason is `behind-target`, run the existing hidden rectify child once and look again. Never with --no-fix, never
+  // with another reason (mid-turn, waiter, connectors, ...), never while a switch is in progress. Rectify keeps its own lock and its backups.
+  const autoRectify = { ran: false, ok: null, before: behind.target, after: behind.target, reason: 'not-needed' };
+  if (reasons.some((x) => x.code === 'behind-target')) {
+    const switching = (() => {
+      try {
+        if (coolingEndsAt(state, now) > 0 || deps.goLive(ctx)) return true;
+        return !!(app.signedIn && state.signed?.acct && app.signedIn !== state.signed.acct);   // the app is on an account the watcher has not noted yet
+      } catch { return true; }   // fail safe: not judged means no automatic repair
+    })();
+    const deadline = t0 + BUDGET_MS;
+    if (o.noFix) autoRectify.reason = 'no-fix';
+    else if (reasons.length !== 1) autoRectify.reason = 'other-reasons';
+    else if (switching) autoRectify.reason = 'switch-in-progress';
+    else if (take?.mode === 'child' && take.ok) autoRectify.reason = 'rectified-by-takeover';   // the takeover's rectify child ran just before the count above
+    else if (deadline - Date.now() < 15000) autoRectify.reason = 'time-budget';
+    else {
+      autoRectify.ran = true;
+      autoRectify.reason = null;
+      try {
+        const c = deps.child(join(newest.path, 'lib', 'cli.mjs'), Math.max(5000, Math.min(CHILD_CAP_MS, deadline - Date.now() - 10000)));
+        autoRectify.ok = !!c?.ok;
+        if (c?.error) autoRectify.reason = String(c.error).slice(0, 160);
+      } catch (e) { autoRectify.ok = false; autoRectify.reason = String(e?.message ?? e).slice(0, 160); }
+      try {
+        behind = behindCounts(ctx, group, state, target);
+        autoRectify.after = behind.target;
+      } catch (e) { autoRectify.ok = false; autoRectify.reason = autoRectify.reason ?? `recount failed: ${String(e?.message ?? e).slice(0, 120)}`; }
+      const i = reasons.findIndex((x) => x.code === 'behind-target');
+      if (autoRectify.after === 0) reasons.splice(i, 1);
+      else reasons[i] = { code: 'behind-target', text: `${behind.target} session copy(ies) in the target account are behind (rectify ran, ${autoRectify.before} before)` };
+    }
+  }
+
   // 7 (0.5.22): the plugin-managed local connector entries; WARN only, never a NO-GO (a dry run: nothing is written, nothing is added)
   let localEntries = null;
   {   // not gated on connectorParity.enabled: the waiter applies local entries whatever that says
@@ -366,7 +403,7 @@ export async function runReady(ctx, o = {}) {
   }
 
   return {
-    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint, rcSpawn,
+    ok: true, command: 'ready', verdict: reasons.length ? 'NO-GO' : 'GO', reasons, warnings, connectors, restore, localEntries, web, checkpoint, rcSpawn, autoRectify,
     target: id8(target), loaded: id8(loaded), newest: { version: newest.version, path: newest.path },
     copies, waiter: { before, after, takeover: take }, behind, midTurn, staleHolds, rc, elapsedMs: Date.now() - t0,
   };
@@ -488,6 +525,7 @@ export function formatReady(r) {
   const w = r.waiter;
   out.push(`waiter ${w.before.alive ? (w.before.version ?? '?') : 'none'} -> ${w.after.alive ? (w.after.version ?? '?') : 'none'}`);
   out.push(`behind copies: target ${r.behind.target}, source ${r.behind.source}${r.behind.target ? ` (${r.behind.targetIds.slice(0, 10).join(', ')})` : ''}`);
+  if (r.autoRectify?.ran) out.push(`auto rectify: ${r.autoRectify.ok ? 'ran' : 'failed'}, behind target copies ${r.autoRectify.before} -> ${r.autoRectify.after}${r.autoRectify.reason ? ` (${r.autoRectify.reason})` : ''}`);
   out.push(`mid-turn: ${r.midTurn.length ? r.midTurn.map((m) => m.id).join(', ') : 'none'}`);
   const cp = r.connectors;
   if (cp?.source?.count !== null && cp?.target?.count !== null && cp) {
