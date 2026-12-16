@@ -69,9 +69,12 @@ export function artifactShareSettings(cfg = {}) {
  * Connector parity at an account switch (accounts/connsets.mjs, busfail.mjs). enabled: false skips the connector comparison in `accounts ready`
  * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
  * back `accounts connector-stale` looks for sessions. reconnectAfterSwitch (0.5.24): false stops the post-switch connector check the hook asks sessions for.
+ * reconnectGate (0.11.0): 'evidence' (default) tells a session to run the check only when the plugin can see a reason (accounts/reconnect-gate.mjs);
+ * 'always' is the 0.10.2 behaviour (every due session is told; the list of chronic failures is still added to the text).
  */
 // autoRestore (0.6.0, default false): only the boolean true turns it on.
-export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true, autoRestore: false });
+export const RECONNECT_GATE_MODES = Object.freeze(['evidence', 'always']);
+export const CONNECTOR_PARITY_DEFAULTS = Object.freeze({ enabled: true, busUrls: Object.freeze(['https://deckhand.goodstuff.software/mcp']), staleDays: 7, localEntries: Object.freeze([]), reconnectAfterSwitch: true, reconnectGate: 'evidence', autoRestore: false });
 
 /** 0.5.22 leg B: why a plugin-managed local MCP entry (name, url) is refused, or null. https only, no userinfo/query/fragment (it is stored and printed); name [a-z0-9-]+, never `agent-bus` or `plugin*`. */
 export function localEntryProblem(name, url) {
@@ -92,6 +95,7 @@ export function connectorParitySettings(cfg = {}) {
     enabled: raw.enabled === undefined ? CONNECTOR_PARITY_DEFAULTS.enabled : raw.enabled !== false,
     busUrls: urls.length ? urls : [...CONNECTOR_PARITY_DEFAULTS.busUrls],
     reconnectAfterSwitch: raw.reconnectAfterSwitch === undefined ? CONNECTOR_PARITY_DEFAULTS.reconnectAfterSwitch : raw.reconnectAfterSwitch !== false,
+    reconnectGate: RECONNECT_GATE_MODES.includes(String(raw.reconnectGate ?? '').trim().toLowerCase()) ? String(raw.reconnectGate).trim().toLowerCase() : CONNECTOR_PARITY_DEFAULTS.reconnectGate,
     autoRestore: raw.autoRestore === undefined ? CONNECTOR_PARITY_DEFAULTS.autoRestore : raw.autoRestore === true,
     staleDays: Number.isInteger(days) && days >= 1 && days <= 90 ? days : CONNECTOR_PARITY_DEFAULTS.staleDays,
     localEntries: (Array.isArray(raw.localEntries) ? raw.localEntries : []).filter((e, i, a) => e && typeof e === 'object' && !localEntryProblem(e.name, e.url) && a.findIndex((x) => x?.name === e.name) === i).map((e) => ({ name: e.name, url: String(e.url) })),
@@ -150,13 +154,20 @@ export function crossOrgSettings(cfg = {}) {
 /**
  * The comment relay (0.7.0, lib/home/comments.mjs): `relay` (default true; false = no registration, no due item), `pollMin` (default 10, 1-240: how long after a
  * sweep the next one is due) and `maxPollMin` (default 60, 1-1440: the backoff ceiling while nothing changes; never below pollMin). A bad value falls back.
+ * 0.11.0: `quietMaxPollMin` (default 240, 1-1440; never below maxPollMin) is the ceiling for an artifact that has never had a thread (set it to maxPollMin's value
+ * to get the 0.10.2 cadence back); `batchAheadMin` (default 15, 0-240; 0 = off) sweeps the entries that fall due within that many minutes together with one that is due now.
  */
-export const COMMENTS_DEFAULTS = Object.freeze({ relay: true, pollMin: 10, maxPollMin: 60 });
+export const COMMENTS_DEFAULTS = Object.freeze({ relay: true, pollMin: 10, maxPollMin: 60, quietMaxPollMin: 240, batchAheadMin: 15 });
 export function commentsSettings(cfg = {}) {
   const raw = cfg?.comments && typeof cfg.comments === 'object' ? cfg.comments : {};
   const int = (v, lo, hi, d) => { const n = typeof v === 'number' ? v : NaN; return Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
   const pollMin = int(raw.pollMin, 1, 240, COMMENTS_DEFAULTS.pollMin);
-  return { relay: raw.relay === undefined ? COMMENTS_DEFAULTS.relay : raw.relay !== false, pollMin, maxPollMin: Math.max(pollMin, int(raw.maxPollMin, 1, 1440, COMMENTS_DEFAULTS.maxPollMin)) };
+  const maxPollMin = Math.max(pollMin, int(raw.maxPollMin, 1, 1440, COMMENTS_DEFAULTS.maxPollMin));
+  return {
+    relay: raw.relay === undefined ? COMMENTS_DEFAULTS.relay : raw.relay !== false, pollMin, maxPollMin,
+    quietMaxPollMin: Math.max(maxPollMin, int(raw.quietMaxPollMin, 1, 1440, COMMENTS_DEFAULTS.quietMaxPollMin)),
+    batchAheadMin: int(raw.batchAheadMin, 0, 240, COMMENTS_DEFAULTS.batchAheadMin),
+  };
 }
 
 /**

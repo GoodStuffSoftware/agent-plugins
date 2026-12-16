@@ -400,7 +400,7 @@ const NOLIST_GIVE_UP_MS = 60 * 60 * 1000;
  * The connector names the app's account is captured with. A set that is not settled yet may be short (the app announces 4, then 8, then 9 right after a
  * sign-in): it is still listed, with `partial` true; a set with connectors withheld by the app is not trusted. No set or no connectors: names empty.
  */
-function expectedFor(ctx, active, sets) {
+export function expectedFor(ctx, active, sets) {
   try {
     const all = sets ?? readSets(ctx);
     const set = all.accounts[active];
@@ -420,7 +420,7 @@ async function transcriptOf(ctx, active, sid, o = {}) {
 }
 
 /** 0.5.30: of the expected connectors, the names this session's own tool calls use (any id the connector has had, or its claude_ai_ name). [] when unknown. */
-async function usedExpected(ctx, exp, transcript, rec) {
+export async function usedExpected(ctx, exp, transcript, rec) {
   try {
     const ids = usedToolIds(transcript, { cacheDir: accPath(ctx, 'connector-use') });
     if (!ids) return [];
