@@ -59,8 +59,8 @@ import { applyLocalEntries, undoLocalEntries, takeLocalEntryNotice, localEntries
 import { localEntryProblem } from './config.mjs';
 import { identityStep, identityReport, formatCliIdentity } from './accounts/cliidentity-step.mjs';
 import { captureProfile } from './accounts/cliidentity.mjs';
-import { newestSwitchMs, reconnectAskedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
-import { buildReport, formatReport, postSwitchFile } from './accounts/afterswitch.mjs';
+import { newestSwitchMs, reconnectAskedCount, reconnectSkippedCount, markAfterSwitchDone, afterSwitchDoneAt } from './accounts/restore-due.mjs';
+import { buildReport, formatReport, postSwitchFile, digestLines, nextSteps, applyAfterSwitch, sessionEvidence, reportHasError, OPEN_KINDS } from './accounts/afterswitch.mjs';
 import { approveRestore, removeRestoreAnswers, listRestoreAnswers, parseProvider, pluginCli } from './accounts/connrestore.mjs';
 import { pluginsCommand } from './accounts/pluginmirror.mjs';
 import { busFailures, formatBusFailures } from './accounts/busfail.mjs';
@@ -1174,9 +1174,12 @@ async function cliProfileCommand(ctx, args) {
  * 0.5.30: the connectors the calling session USES (its own transcript's tool_use names, connuse.mjs), by the names the sets know them by. The session id comes
  * from `--session <cliSessionId>` (the nudge passes it) or the CLAUDE_CODE_SESSION_ID / CLAUDE_SESSION_ID environment variable; no id or no transcript: known false.
  */
-function sessionUsedConnectors(ctx, args, env = process.env) {
+function sessionIdOf(args, env = process.env) {
   const i = args.indexOf('--session');
-  const sid = String((i >= 0 ? args[i + 1] : env.CLAUDE_CODE_SESSION_ID ?? env.CLAUDE_SESSION_ID) ?? '').toLowerCase();
+  return String((i >= 0 ? args[i + 1] : env.CLAUDE_CODE_SESSION_ID ?? env.CLAUDE_SESSION_ID) ?? '').toLowerCase();
+}
+function sessionUsedConnectors(ctx, args, env = process.env) {
+  const sid = sessionIdOf(args, env);
   const none = { known: false, session: null, names: [] };
   try {
     if (!/^[0-9a-f-]{36}$/.test(sid)) return none;
@@ -1204,12 +1207,39 @@ async function afterSwitchCommand(ctx, args) {
     ...(s.artifacts?.pending > 0 ? ['The artifact queue has pending entries: hand off to the share-artifacts skill.'] : []),
     'When done, run `accounts after-switch --done` to mark this switch done.',
   ];
+  if (args.includes('--apply')) return afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore });
   const lines = [...formatReport(rep)];
   lines.push(usedConnectors.known ? `this session uses: ${usedConnectors.names.length ? usedConnectors.names.join(', ') : 'no connector'}` : 'this session\'s used connectors are not known (no session id or transcript): name no missing connector');
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   if (mark) lines.push('marked done: no more nudges for this switch');
   sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, digest: digestLines(rep, { used: usedConnectors }) }, lines);
+  return 0;
+}
+
+/**
+ * 0.11.0: `accounts after-switch --apply [--session <cliId>] [--json]`. The live report, then the one unattended step (the plugin mirror the waiter already runs:
+ * same lock, backup and verify; no rc-sweep), the reconnect evidence for the session, the `next` list and the digest. The switch is marked done only when `next`
+ * holds no connector-check, restore-connectors or share-artifacts entry and no step returned an error. The digest is digestLines (one source for text, JSON, home item).
+ */
+async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore }) {
+  const cfg = loadConfig();
+  const sid = sessionIdOf(args);
+  const apply = rep ? await applyAfterSwitch(ctx, rep, { cfg }) : { mirror: { ran: false, ok: true, plugins: [], after: [] } };
+  const evidence = rep ? await sessionEvidence(ctx, { sid, cfg }) : null;
+  let local = []; try { local = Object.keys(readLocalRecord(ctx).entries); } catch { /* none known */ }
+  const next = nextSteps(rep, { used: usedConnectors, evidence, sid, local });
+  const digest = digestLines(rep, { used: usedConnectors, evidence, apply });
+  const open = next.some((n) => OPEN_KINDS.includes(n.kind)) || reportHasError(rep);
+  const markedDone = !!rep && !open && !doneBefore;
+  if (markedDone) markAfterSwitchDone(ctx.acc, rep.sw);
+  const done = !!doneBefore || markedDone;
+  const lines = [...digest];
+  next.forEach((n, i) => lines.push(`${i + 1}. [${n.kind}] ${n.why}${n.how ? `\n   ${n.how.split('\n').join('\n   ')}` : ''}`));
+  if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
+  else if (markedDone) lines.push('marked done: no more nudges for this switch');
+  else if (rep) lines.push('run accounts after-switch --done when these are handled');
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, usedConnectors, apply, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, markedDone }, lines);
   return 0;
 }
 
@@ -1394,7 +1424,7 @@ async function accountsCommand(sub, args) {
       if (to !== null && (!to || to.startsWith('--'))) throw new ReadyError('--to needs an account id (or the start of one)');
       const rcs = rcRestoreNow();
       const selfSessions = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_CODE_HOST_SESSION_ID];   // 0.5.28: the session running this command is never sent a checkpoint
-      const r = await runReady(ctx, { to, live: has('--live'), checkpoint: has('--checkpoint'), selfSessions, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
+      const r = await runReady(ctx, { to, live: has('--live'), checkpoint: has('--checkpoint'), noFix: has('--no-fix'), selfSessions, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
       emit(r, formatReady(r));
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -1414,7 +1444,11 @@ async function accountsCommand(sub, args) {
     const lines = formatStatus(st, { all: has('--all') });
     try {   // 0.5.24: sessions asked to check their connectors after the latest switch
       const sw = newestSwitchMs(ctx.acc);
-      if (sw) { st.connectorCheck = { switchAt: new Date(sw).toISOString(), sessionsAsked: reconnectAskedCount(ctx.acc, sw) }; lines.push(`Connector check after the latest switch: ${st.connectorCheck.sessionsAsked} session(s) asked.`); }
+      if (sw) {
+        st.connectorCheck = { switchAt: new Date(sw).toISOString(), sessionsAsked: reconnectAskedCount(ctx.acc, sw), sessionsSkipped: reconnectSkippedCount(ctx.acc, sw, 'no-evidence') };   // 0.11.0: a sudden all-skip shows here (ADR 0002)
+        lines.push(`Connector check after the latest switch: ${st.connectorCheck.sessionsAsked} session(s) asked.`);
+        lines.push(`connector check: ${st.connectorCheck.sessionsAsked} asked, ${st.connectorCheck.sessionsSkipped} skipped (no evidence)`);
+      }
     } catch { /* a status line, never a failure */ }
     try {   // 0.5.25: would a link add (claude mcp add --web) land on the signed-in account?
       if (st.app.signedIn) { st.web = await webForAccount(ctx, st.app.signedIn, { claudePath: readLocalRecord(ctx).claudePath }); lines.push(webLine(st.web)); }
@@ -1634,7 +1668,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1797,6 +1831,24 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'connectorParity.reconnectGate') {   // 0.11.0 (ADR 0002): evidence = tell a session only when the plugin sees a reason; always = the 0.10.2 behaviour
+    const v = String(value ?? '').trim().toLowerCase();
+    if (!['evidence', 'always'].includes(v)) { console.error('usage: config connectorParity.reconnectGate <evidence|always>'); process.exit(2); }
+    saveConfig({ connectorParity: { reconnectGate: v } });
+    log(`config: ${key} -> ${v}`);
+    console.log(JSON.stringify({ ok: true, [key]: v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'comments.quietMaxPollMin' || key === 'comments.batchAheadMin') {   // 0.11.0: the back-off ceiling of a never-commented artifact; how far ahead due sweeps are batched (0 = off)
+    const lo = key === 'comments.batchAheadMin' ? 0 : 1;
+    const max = key === 'comments.batchAheadMin' ? 240 : 1440;
+    const n = Number(value);
+    if (value === '' || !Number.isInteger(n) || n < lo || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from ${lo} to ${max}.`); process.exit(2); }
+    saveConfig({ comments: { [key.slice(9)]: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.staleDays') {
     const n = Number(value);
     if (!Number.isInteger(n) || n < 1 || n > 90) { console.error(`"${value}" is not a valid connectorParity.staleDays: use a whole number of days from 1 to 90.`); process.exit(2); }
@@ -1897,7 +1949,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 

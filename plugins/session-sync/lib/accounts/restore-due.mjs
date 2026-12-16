@@ -100,6 +100,18 @@ export function reconnectAskedCount(acc, sw) {
   return n;
 }
 
+/** 0.11.0: sessions skipped for the switch `sw` with the marker reason `reason` (the evidence gate writes 'no-evidence'): the status line `connector check: N asked, M skipped (no evidence)`. Never throws. */
+export function reconnectSkippedCount(acc, sw, reason = 'no-evidence') {
+  let n = 0;
+  try {
+    for (const f of readdirSync(acc)) {
+      if (!/^reconnect-[0-9a-f]{16}\.json$/.test(f)) continue;
+      try { const m = JSON.parse(readFileSync(join(acc, f), 'utf8')); if (m?.d === 'skip' && m.sw === sw && m.reason === reason) n++; } catch { /* skip */ }
+    }
+  } catch { /* none */ }
+  return n;
+}
+
 /** Remove reconnect markers whose file is older than 30 days by the real clock (file times are real; called when one is written; best effort). */
 export function pruneReconnectMarkers(acc) {
   const now = Date.now();
