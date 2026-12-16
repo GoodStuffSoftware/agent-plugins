@@ -1,30 +1,62 @@
 /**
- * home/cmd.mjs - `session-sync home <sub>` (0.6.0): set | show | clear | check | ack | report | wait.
+ * home/cmd.mjs - `session-sync home <sub>` (0.6.0): set | show | clear | check | ack | report | wait | run (0.11.0).
  *
- *   homeCommand(sub, args, {ctx, cfg, log, out}) -> Promise<exit code>
+ *   homeCommand(sub, args, {ctx, cfg, log, out, deps}) -> Promise<exit code>
  *
  * Needs neither rclone nor `enabled` (cli.mjs dispatches it before those checks). `--json` prints one JSON object. All state is in
  * state.mjs; the items come from items.mjs (pure); `check` is the one place that runs the REAL take functions (they claim).
- * `wait` starts no child process: it loops, writes a heartbeat each poll and exits with one JSON line.
+ * `wait` starts no child process: it loops, writes a heartbeat each poll and exits with one JSON line. `run` (the cold start) starts nothing either:
+ * only the completion of the home chat's own background `home wait` wakes it, so a waiter spawned from here would wake nobody.
+ *
+ * 0.11.0 `wait`: no timeout exit unless `--max-min` (or a non-default `home.waitMaxMin`) asks for one (a 7-day life cap ends it instead); exits `timeout` with
+ * `why: "plugin-updated"` when a newer copy of the plugin is installed; `--ack <keys|all>` acknowledges before the first poll; `--check` adds the `home check`
+ * object to a `new` exit. The exit line keeps its shape: `{"reason":"new|moved|timeout|already-running", ...}`, new fields only add.
  */
 
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { listFolders } from '../accounts/folders.mjs';
+import { cacheCopies, rpmCopies } from '../accounts/ready.mjs';
+import { compareVersions, PLUGIN_VERSION } from '../accounts/version.mjs';
+import { HOME_DEFAULTS } from '../config.mjs';
 import { recordForCliSession } from '../accounts/rcrestore.mjs';
 import { signedInNow } from '../accounts/appstate.mjs';
 import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint } from './items.mjs';
+import * as itemsModule from './items.mjs';
 import { pendingLinks } from '../accounts/cliprofiles.mjs';
 import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
 import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
 
-export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min 480] [--gap-sec 60]   (add --json for one JSON object)';
+export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min <n>] [--gap-sec 60] [--ack k1,k2|all] [--check] | run --session <cliId>   (add --json for one JSON object)';
 
 /** Least time between two `home wait` exits with reason `new` (a different item set inside it waits for the gap to pass). */
 export const NEW_GAP_MS = 60 * 1000;
+/** 0.11.0: a `home wait` without `--max-min` runs this long, then exits `timeout` (it does not wake the home for a plain timeout before that). */
+export const WAIT_LIFE_MS = 7 * 24 * 3600 * 1000;
+/** A newer copy in the cache or the app's folders ends a waiter only after it ran this long (a re-arm from an old copy would otherwise exit again at once); a change of the waiter's own copy ends it at once. */
+export const UPDATE_MIN_RUN_MS = 30 * 60 * 1000;
 
+const SELF_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The versions installed now: this copy as it is on disk, the CLI cache's copies and the desktop app's. Never throws. */
+export function installedCopies(ctx) {
+  const out = [];
+  try { out.push({ kind: 'self', version: String(JSON.parse(readFileSync(join(SELF_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version ?? '') }); } catch { /* unreadable: no signal */ }
+  try { out.push(...cacheCopies(homedir())); } catch { /* none */ }
+  try { out.push(...rpmCopies(ctx)); } catch { /* none */ }
+  return out;
+}
+/** True when a newer version than `selfVersion` is installed: this copy's own files changed (at once), or another copy is newer and the waiter ran at least `minRunMs`. Pure. */
+export function pluginUpdated(copies, selfVersion, ranMs, minRunMs = UPDATE_MIN_RUN_MS) {
+  if (!selfVersion) return false;
+  return copies.some((c) => compareVersions(c.version, selfVersion) === 1 && (c.kind === 'self' || ranMs >= minRunMs));
+}
 const NAME_BAD = /^https?:|:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function activeOf(ctx) { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } }
@@ -67,14 +99,59 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     return [...new Set(out)];
   };
 
-  if (sub === 'set') {
-    const sid = sidOf();
-    if (!SID_RE.test(sid)) return fail('home set: no session id. Pass --session <cliSessionId> or run it inside the session (CLAUDE_CODE_SESSION_ID).');
+  /** Make `sid` the home; returns {rec, replaced}. */
+  const setHome = (sid) => {
     const old = readHome(ctx);
     const rec = lookupRecord(ctx, sid);
     writeHome(ctx, { cliSessionId: sid, localId: rec.localId, title: rec.title, setAt: now() });
     log(`home set: ${sid}${old && old.cliSessionId !== sid ? ` (was ${old.cliSessionId})` : ''}`);
-    const replaced = old && old.cliSessionId !== sid ? old : null;
+    return { rec, replaced: old && old.cliSessionId !== sid ? old : null };
+  };
+
+  /**
+   * What `home check` does, as one object: lists the open items and, in the home, takes the pending notices and claims the relay (`text`). Shared by `check`,
+   * `wait --check` and `run`. Returns {mode, obj, lines}; `obj` is the `check --json` object.
+   */
+  const buildCheck = (sid) => {
+    const route = routeFor(ctx, sid, { now: now(), cfg });
+    const its = items(ctx, cfg, now());          // before the takes: a take claims, and the claim would hide its item
+    const texts = [];
+    if (route.mode === 'home') {
+      for (const t of [takeGoLiveReport, takeConnectorReport, takeLocalEntryNotice, deps.takeLinkAsk, deps.takeRestart]) { try { const s = typeof t === 'function' ? t(ctx) : null; if (s) texts.push(s); } catch { /* one source never blocks */ } }
+      // the home is handling this set now: no other session relays it again (the same claim hook.mjs takes before it relays)
+      // both sets: the one as it was before the takes, and the remainder after them (a take removes its item, so the set another session computes next is the remainder)
+      try {
+        const acked = new Set(readAck(ctx).keys);
+        const rest = items(ctx, cfg, now());
+        const sets = [its, rest];
+        for (const s of sets) { const fresh = s.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); }
+      } catch { /* the claim is a courtesy */ }
+    }
+    const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
+    // 0.8.0: a connector-link item carries its sign-in link here (read from accounts/web-adds.json); the link is never part of the key or the fingerprint
+    const links = new Map(); try { for (const l of pendingLinks(ctx, now())) links.set(`connector-link:${l.acct.slice(0, 8)}:${l.name}`, l.link); } catch { /* no links */ }
+    const shown = its.map((i) => (i.kind === 'connector-link' && links.has(i.key) ? { ...i, link: links.get(i.key) } : i));
+    return {
+      mode: route.mode, texts, shown, note,
+      obj: { ok: true, mode: route.mode, fp: fingerprint(its), items: shown, text: texts, ...(note ? { note } : {}) },
+      lines: [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}`)].join('\n'),
+    };
+  };
+
+  /** Acknowledge `given` keys (null = every current item). A key whose item is gone is dropped from the record. Returns {add, keys}. */
+  const ackKeys = (given) => {
+    const live = new Set(items(ctx, cfg, now()).map((i) => i.key));
+    const add = given ?? [...live];
+    const kept = readAck(ctx).keys.filter((k) => live.has(k));      // an acknowledged key whose item is gone is dropped
+    writeAck(ctx, [...kept, ...add], now());
+    log(`home ack: ${add.length} key(s)`);
+    return { add, keys: readAck(ctx).keys };
+  };
+
+  if (sub === 'set') {
+    const sid = sidOf();
+    if (!SID_RE.test(sid)) return fail('home set: no session id. Pass --session <cliSessionId> or run it inside the session (CLAUDE_CODE_SESSION_ID).');
+    const { rec, replaced } = setHome(sid);
     emit({ ok: true, home: readHome(ctx), replaced }, `This is now the session-sync chat${rec.title ? ` ("${rec.title}")` : ''}.${replaced ? ` It replaces ${replaced.title ? `"${replaced.title}"` : replaced.cliSessionId}.` : ''}`);
     return 0;
   }
@@ -102,40 +179,15 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
   }
 
   if (sub === 'check') {
-    const sid = sidOf();
-    const route = routeFor(ctx, sid, { now: now(), cfg });
-    const its = items(ctx, cfg, now());          // before the takes: a take claims, and the claim would hide its item
-    const texts = [];
-    if (route.mode === 'home') {
-      for (const t of [takeGoLiveReport, takeConnectorReport, takeLocalEntryNotice, deps.takeLinkAsk, deps.takeRestart]) { try { const s = typeof t === 'function' ? t(ctx) : null; if (s) texts.push(s); } catch { /* one source never blocks */ } }
-      // the home is handling this set now: no other session relays it again (the same claim hook.mjs takes before it relays)
-      // both sets: the one as it was before the takes, and the remainder after them (a take removes its item, so the set another session computes next is the remainder)
-      try {
-        const acked = new Set(readAck(ctx).keys);
-        const rest = items(ctx, cfg, now());
-        const sets = [its, rest];
-        for (const s of sets) { const fresh = s.filter((i) => !acked.has(i.key)); if (fresh.length) claimRelay(ctx, fingerprint(fresh)); }
-      } catch { /* the claim is a courtesy */ }
-    }
-    const note = route.mode === 'home' ? null : route.mode === 'legacy' ? 'home routing is off (home.routing false): nothing was claimed' : 'this session is not the session-sync chat: nothing was claimed';
-    // 0.8.0: a connector-link item carries its sign-in link here (read from accounts/web-adds.json); the link is never part of the key or the fingerprint
-    const links = new Map(); try { for (const l of pendingLinks(ctx, now())) links.set(`connector-link:${l.acct.slice(0, 8)}:${l.name}`, l.link); } catch { /* no links */ }
-    const shown = its.map((i) => (i.kind === 'connector-link' && links.has(i.key) ? { ...i, link: links.get(i.key) } : i));
-    emit({ ok: true, mode: route.mode, fp: fingerprint(its), items: shown, text: texts, ...(note ? { note } : {}) },
-      [...(note ? [`(${note})`] : []), ...texts, its.length ? `${its.length} item(s):` : 'no items', ...shown.map((i) => `  ${i.kind}  ${i.key}  ${i.summary}${i.needsUser ? '  [needs the user]' : ''}${i.link ? `  link: ${i.link}` : ''}`)].join('\n'));
+    const c = buildCheck(sidOf());
+    emit(c.obj, c.lines);
     return 0;
   }
 
   if (sub === 'ack') {
-    const its = items(ctx, cfg, now());
-    const live = new Set(its.map((i) => i.key));
     const given = flag('keys') !== undefined ? list('keys') : null;
     if (has('--keys') && !given?.length) return fail('home ack: --keys needs a comma-separated list; --all acknowledges every current item.');
-    const add = given ?? [...live];
-    const kept = readAck(ctx).keys.filter((k) => live.has(k));      // an acknowledged key whose item is gone is dropped
-    writeAck(ctx, [...kept, ...add], now());
-    const keys = readAck(ctx).keys;
-    log(`home ack: ${add.length} key(s)`);
+    const { add, keys } = ackKeys(given);
     emit({ ok: true, acked: keys, added: add }, `Acknowledged ${add.length} item(s); ${keys.length} key(s) on record.`);
     return 0;
   }
@@ -158,10 +210,23 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
     const pollSec = Math.min(num(flag('poll-sec') ?? cfg.home?.pollSec, 60), MAX_POLL_SEC);   // the heartbeat window is 3 polls; see route.mjs
     const pollMs = pollSec * 1000;
-    const maxMs = num(flag('max-min') ?? cfg.home?.waitMaxMin, 480) * 60 * 1000;
+    // 0.11.0: only an explicit limit makes a timeout exit (the flag, or a `home.waitMaxMin` that is not the default); otherwise the waiter loops on until its life cap
+    const cfgMax = Number.isInteger(cfg.home?.waitMaxMin) && cfg.home.waitMaxMin !== HOME_DEFAULTS.waitMaxMin ? cfg.home.waitMaxMin : undefined;
+    const bounded = has('--max-min') || cfgMax !== undefined;
+    const limitMs = bounded ? num(flag('max-min') ?? cfgMax, HOME_DEFAULTS.waitMaxMin) * 60 * 1000 : (deps.lifeMs ?? WAIT_LIFE_MS);
     const gapMs = flag('gap-sec') !== undefined ? num(flag('gap-sec'), NEW_GAP_MS / 1000) * 1000 : NEW_GAP_MS;
+    const nap = deps.sleep ?? sleep;
+    const wantCheck = has('--check');
     const started = now();
-    const finish = (obj) => { clearAlive(ctx); log(`home wait: exit ${obj.reason}`); out(JSON.stringify(obj)); return 0; };
+    const finish = (obj) => { clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
+    // --ack before the first poll, whatever the waiter then does (also when it exits already-running): the keys the home handled in its last wake, or `all`
+    if (has('--ack')) {
+      try {
+        const v = flag('ack');
+        if (v === 'all') ackKeys(null);
+        else if (v) { const given = list('ack'); if (given.length) ackKeys(given); }
+      } catch (e) { log(`home wait: --ack failed: ${e?.message || e}`); }
+    }
     const onSignal = () => { clearAlive(ctx); releaseWaitLock(ctx); process.exit(0); };
     process.once('SIGTERM', onSignal); process.once('SIGINT', onSignal);
     let locked = false;
@@ -191,18 +256,57 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
             if (!last || (last.fp !== fp && (age < 0 || age >= gapMs))) {
               writeLastNew(ctx, fp, now());
               claimRelay(ctx, fp);   // the home is handling this set: no other session relays it
-              return finish({ reason: 'new', fp, items: fresh });
+              let check = null;
+              if (wantCheck) { try { check = buildCheck(sid).obj; } catch (e) { log(`home wait: check failed: ${e?.message || e}`); } }   // the exit line then carries what `home check --json` prints
+              return finish({ reason: 'new', fp, items: fresh, ...(check ? { check } : {}) });
             }
           }
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
-        if (now() - started >= maxMs) return finish({ reason: 'timeout' });
-        await sleep(Math.min(pollMs, Math.max(1, maxMs - (now() - started))));
+        // a newer plugin copy: end here so the home's re-arm starts the new code (the skill treats it as a timeout: re-arm at once)
+        try { if (pluginUpdated((deps.installed ?? installedCopies)(ctx), deps.selfVersion ?? PLUGIN_VERSION, now() - started, deps.updateMinRunMs)) return finish({ reason: 'timeout', why: 'plugin-updated' }); } catch { /* no signal */ }
+        if (now() - started >= limitMs) return finish({ reason: 'timeout', ...(bounded ? {} : { why: 'life-cap' }) });
+        await nap(Math.min(pollMs, Math.max(1, limitMs - (now() - started))));
       }
     } finally {
       process.off('SIGTERM', onSignal); process.off('SIGINT', onSignal);
       clearAlive(ctx);
       if (locked) releaseWaitLock(ctx);
     }
+  }
+
+  /**
+   * 0.11.0 `run`: the cold start (first run, after /clear, after a crash) in one call: `set` when this session is not the home, `check`, then the items with
+   * the command for each kind and the re-arm line. It starts nothing: the home chat re-arms with its own background `home wait`, because only that job's exit wakes it.
+   */
+  if (sub === 'run') {
+    const sid = sidOf();
+    if (!SID_RE.test(sid)) return fail('home run: --session <cliSessionId> is required.');
+    let home = readHome(ctx);
+    let replaced = null; let didSet = false;
+    if (!home || home.cliSessionId !== sid) { ({ replaced } = setHome(sid)); home = readHome(ctx); didSet = true; }
+    const c = buildCheck(sid);
+    const acked = new Set(readAck(ctx).keys);
+    const fresh = c.shown.filter((i) => !acked.has(i.key));
+    const table = itemsModule.ITEM_ACTIONS && typeof itemsModule.ITEM_ACTIONS === 'object' ? itemsModule.ITEM_ACTIONS : {};   // added by items.mjs in 0.11.0; absent: no commands, the items still list
+    const actionOf = (i) => {
+      if (typeof i.command === 'string' && i.command) return i.command;
+      const a = table[i.kind];
+      return typeof a === 'string' ? a : a && typeof a === 'object' ? (a.command ?? a.how ?? a.action ?? a.text ?? null) : null;
+    };
+    const running = homeRunning(ctx, home, now());
+    const hb = running ? readAlive(ctx) : null;
+    const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
+    const keys = fresh.map((i) => i.key).join(',');
+    const keyArg = /^[A-Za-z0-9:_.,@=-]+$/.test(keys) ? keys : `"${keys.replace(/"/g, '')}"`;
+    const rearm = running ? null : `node "${cli}" home wait --session ${sid} --check${keys ? ` --ack ${keyArg}` : ''}`;
+    const ackCmd = running && keys ? `node "${cli}" home ack --keys ${keyArg}` : null;
+    const shown = c.shown.map((i) => ({ ...i, action: actionOf(i), handled: acked.has(i.key) }));
+    emit({ ...c.obj, ok: true, set: didSet, replaced, home, items: shown, rearm: { running, pid: hb?.pid ?? null, command: rearm, ack: ackCmd } },
+      [didSet ? `This is now the session-sync chat${home?.title ? ` ("${home.title}")` : ''}.${replaced ? ` It replaces ${replaced.title ? `"${replaced.title}"` : replaced.cliSessionId}.` : ''}` : null,
+        c.lines,
+        ...shown.flatMap((i) => (i.action ? [`    ${i.kind}: ${i.action}`] : [])),
+        running ? `waiter: running (pid ${hb?.pid ?? '?'}), do not start another${ackCmd ? `; when the items are handled: ${ackCmd}` : ''}` : `re-arm: ${rearm}   (run_in_background)`].filter(Boolean).join('\n'));
+    return 0;
   }
 
   return fail(HOME_USAGE);
