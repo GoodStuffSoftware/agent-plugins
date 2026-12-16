@@ -21,7 +21,7 @@
  * caller does not wait and reports `busy`.
  */
 
-import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, rmSync, renameSync, statSync, appendFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, rmSync, renameSync, statSync, appendFileSync, writeFileSync, unlinkSync, openSync, writeSync, closeSync, linkSync } from 'node:fs';
 import { join, dirname, resolve, relative, sep, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -45,6 +45,8 @@ const LOCK_RETRY_MS = 5 * 60 * 1000;    // a copy that was locked is tried again
 const LOG_CAP = 512 * 1024;
 /** A mirror lock older than this is a dead run's, whatever its pid says (a build and swap of one plugin takes seconds). */
 export const MIRROR_LOCK_STALE_MS = 10 * 60 * 1000;
+/** An empty or unreadable lock file older than this is a dead run's. */
+export const MIRROR_LOCK_EMPTY_MS = 30 * 1000;
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const subdirs = (d) => { try { return readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; } };
@@ -360,22 +362,48 @@ export function takeMirrorLock(ctx, o = {}) {
   const alive = o.pidAlive ?? pidAlive;
   try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
   let holder = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd = null;
     try {
-      writeFileSync(file, JSON.stringify({ pid: process.pid, at: now }), { flag: 'wx' });
-      return { ok: true, release: () => releaseLockFile(file) };
+      fd = openSync(file, 'wx');
     } catch (e) {
       if (!lockBusy(e)) return { ok: true, release: () => {} };   // cannot write a lock here: go ahead unlocked
     }
-    try {
-      holder = JSON.parse(readFileSync(file, 'utf8'));
-      const stale = !alive(holder?.pid) || !(now - (holder?.at ?? 0) <= MIRROR_LOCK_STALE_MS);
-      if (!stale) return { ok: false, holder };
-      try { unlinkSync(file); } catch { /* another run took it over first: the next create decides */ }
-    } catch {
-      // being written right now, or gone, or unreadable: an unreadable lock older than the bound is a dead run's
-      try { if (Date.now() - statSync(file).mtimeMs > MIRROR_LOCK_STALE_MS) unlinkSync(file); else return { ok: false, holder: null }; } catch { /* gone: create again */ }
+    if (fd !== null) {
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: now })); closeSync(fd); return { ok: true, release: () => releaseLockFile(file) }; }
+      catch {
+        // created but not filled (disk full and the like): never leave an empty lock for the next caller to read as a 10-minute busy
+        try { closeSync(fd); } catch { /* already closed */ }
+        try { unlinkSync(file); } catch { /* gone */ }
+        return { ok: true, release: () => {} };
+      }
     }
+    let raw = null; let stale = false;
+    try {
+      raw = readFileSync(file, 'utf8');
+      try {
+        holder = JSON.parse(raw);
+        stale = !alive(holder?.pid) || !(now - (holder?.at ?? 0) <= MIRROR_LOCK_STALE_MS);
+      } catch {
+        // empty or unreadable: being written right now, or a dead run's; stale only once it is older than a short bound
+        holder = null;
+        stale = Date.now() - statSync(file).mtimeMs > MIRROR_LOCK_EMPTY_MS;
+      }
+    } catch { continue; }   // gone meanwhile: create again
+    if (!stale) return { ok: false, holder };
+    o.afterJudge?.();   // test seam: another taker may act between our verdict and our takeover
+    // take over by renaming the dead file to a name only this caller uses: one rename of a given file can win, the loser reports busy. A rename that
+    // caught a different file than the one judged (the winner already put a live lock there) is put back and this caller is busy.
+    const mine = `${file}.stale-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+    try { renameSync(file, mine); } catch { return { ok: false, holder }; }
+    let same = false;
+    try { same = readFileSync(mine, 'utf8') === raw; } catch { /* unreadable: treat as not the file judged */ }
+    if (!same) {
+      try { linkSync(mine, file); } catch { /* a newer lock is there already, or no hard links: the live holder's file is gone; its release finds nothing to do */ }
+      try { unlinkSync(mine); } catch { /* leftover */ }
+      return { ok: false, holder: null };
+    }
+    try { unlinkSync(mine); } catch { /* leftover */ }
   }
   return { ok: false, holder };
 }
@@ -620,7 +648,9 @@ export async function pluginsCommand(ctx, args, deps = {}) {
     const dryRun = args.includes('--dry-run');
     const res = runMirror(ctx, { ...common, dryRun });
     const lines = formatMirror(res);
-    const json = { ok: res.failed === 0, command: 'plugins-mirror', ...res };
+    // every row busy: nothing was done, and `ok:true` would say it was (the `plugins restore` convention: code 1, ok false)
+    const allBusy = !dryRun && res.rows.length > 0 && res.rows.every((r) => r.action === 'busy');
+    const json = { ok: res.failed === 0 && !allBusy, command: 'plugins-mirror', ...res, ...(allBusy ? { busy: true } : {}) };
     if (res.selfCopyMirrored && !dryRun) {
       const cli = pickCli(readCliInstalls(home).get('session-sync'), null);
       const after = cli ? await afterSelfMirror(ctx, join(cli.path, 'lib', 'cli.mjs'), deps.after).catch((e) => ({ action: 'failed', error: String(e?.message ?? e) })) : { action: 'no-cli' };
@@ -628,7 +658,7 @@ export async function pluginsCommand(ctx, args, deps = {}) {
       if (after.action === 'restarted') lines.push('session-sync was mirrored: the old background waiter was replaced.');
       else if (after.action === 'failed') lines.push(`session-sync was mirrored; the background waiter could not be replaced (${after.error ?? 'unknown'}); run: accounts ready`);
     }
-    return { code: res.failed ? 1 : 0, json, lines };
+    return { code: res.failed || allBusy ? 1 : 0, json, lines };
   }
   if (sub === 'restore') {
     const name = args[1] && !args[1].startsWith('--') ? args[1] : null;

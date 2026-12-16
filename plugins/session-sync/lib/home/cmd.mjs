@@ -235,6 +235,7 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
     const nap = deps.sleep ?? sleep;
     const wantCheck = has('--check');
     const started = now();
+    const announced = new Set();   // plugin-updated keys this waiter has handled (in-process: survives a failing state write)
     // already-running: the heartbeat belongs to the other waiter (clearAlive is pid-guarded too, but this exit never touches it)
     const finish = (obj) => { if (obj.reason !== 'already-running') clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
     // config.json is read again whenever it changed (a stat per poll), so `comments.relay false`, `comments.batchAheadMin 0` and the like reach a waiter that lives for days
@@ -298,9 +299,12 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
           const nc = newerCopy((deps.installed ?? installedCopies)(ctx), deps.selfVersion ?? PLUGIN_VERSION, now() - started, deps.updateMinRunMs);
           if (nc) {
             const seen = readUpdateSeen(ctx); const key = copyKey(nc);
-            if (!seen.includes(key)) {
-              try { writeUpdateSeen(ctx, [...seen, key], now()); } catch (e) { log(`home wait: could not remember the update: ${e?.message || e}`); }
-              return finish({ reason: 'timeout', why: 'plugin-updated', version: nc.version, cli: cliOfCopy(nc) });
+            if (!seen.includes(key) && !announced.has(key)) {
+              // the memory is what stops a re-arm from ending every 30 minutes: when it cannot be written, keep waiting rather than exit for a copy that would be announced again
+              let saved = true;
+              try { writeUpdateSeen(ctx, [...seen, key], now()); } catch (e) { saved = false; log(`home wait: could not remember the update, not ending for it: ${e?.message || e}`); }
+              announced.add(key);   // this waiter never ends twice for one copy, saved or not
+              if (saved) return finish({ reason: 'timeout', why: 'plugin-updated', version: nc.version, cli: cliOfCopy(nc) });
             }
           }
         } catch { /* no signal */ }

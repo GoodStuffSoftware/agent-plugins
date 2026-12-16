@@ -768,3 +768,13 @@ test('J13 ready without --to skips the step (rcSpawn null, no warning)', async (
   assert.equal(r.rcSpawn, null);
   assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
 });
+
+test('0.11.0 fix C: a busy mirror row (another run holds the lock) is shown as retry and is neither rpm-copy-failed nor a NO-GO by itself', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  const lockFile = join(w.ctx.acc, 'plugin-mirror.lock');
+  put(lockFile, JSON.stringify({ pid: process.pid, at: w.ctx.now() }));
+  const r = await w.run({ to: B });
+  const rpm = r.copies.filter((c) => c.kind === 'desktop');
+  assert.ok(rpm.length === 2 && rpm.every((c) => c.action === 'retry'), JSON.stringify(rpm));
+  assert.ok(!r.reasons.some((x) => x.code === 'rpm-copy-failed'), JSON.stringify(r.reasons));
+});

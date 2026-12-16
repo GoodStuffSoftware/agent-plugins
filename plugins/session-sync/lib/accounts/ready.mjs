@@ -253,13 +253,20 @@ export async function runReady(ctx, o = {}) {
       row.version = cacheNewest.version;
       if (m.backup) row.backup = m.backup;
     } else {
-      row.action = 'failed';
+      row.action = m.action === 'busy' ? 'busy' : 'failed';   // busy: another run holds the mirror lock; not a failure, the next look decides
       row.error = m.action === 'locked' ? `in use: ${m.error}` : m.error;
     }
   }
   const ofTarget = (c) => !c.acct || !known.some((a) => a.toLowerCase().startsWith(String(c.acct).toLowerCase())) || String(target).toLowerCase().startsWith(String(c.acct).toLowerCase());
   for (const c of copies) {
     if (c.kind !== 'desktop' || !cacheNewest) continue;
+    if (c.action === 'busy') {
+      // another run is mirroring this copy: if it already reached the target version it is current, else it is shown as retry and blocks nothing by itself
+      const now = readPlugin(c.path)?.version;
+      if (now && (compareVersions(now, cacheNewest.version) ?? -1) >= 0) { c.action = 'current'; c.version = now; }
+      else c.action = 'retry';   // shown as retry; no rpm-copy-failed and no NO-GO of its own
+      continue;
+    }
     if (c.action === 'failed') why('rpm-copy-failed', `the app's copy under ${c.acct}/${c.org} could not be updated`);
     else if (ofTarget(c) && (compareVersions(c.version, cacheNewest.version) ?? -1) < 0) why('rpm-copy-older', `the app's copy under ${c.acct}/${c.org} is ${c.version || 'unknown'}, the cache has ${cacheNewest.version}`);
   }

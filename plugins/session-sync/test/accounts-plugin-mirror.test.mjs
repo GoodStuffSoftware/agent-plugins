@@ -579,3 +579,43 @@ test('CLI: accounts plugins --json, mirror --dry-run, and config pluginMirror.en
   r = run('config', 'pluginMirror.enabled');
   assert.equal(r.status, 2, 'a value is required');
 });
+
+test('0.11.0 fix C: two takers of one stale lock never both hold it (the takeover is a rename, only one can win)', () => {
+  const w = world(both());
+  const lock = (pid, at) => writeFileSync(mirrorLockFile(w.ctx), JSON.stringify({ pid, at }));
+  lock(99999999, w.ctx.now());
+  // B judged the lock stale; before B acts, A takes it over completely and now holds a live lock
+  let a = null;
+  const b = takeMirrorLock(w.ctx, {
+    pidAlive: (pid) => pid === process.pid,
+    afterJudge: () => { a = takeMirrorLock(w.ctx, { pidAlive: (pid) => pid === process.pid }); },
+  });
+  assert.equal(a.ok, true, 'A took the dead lock');
+  assert.equal(b.ok, false, 'B, which renamed A\'s live lock, reports busy');
+  assert.equal(JSON.parse(readFileSync(mirrorLockFile(w.ctx), 'utf8')).pid, process.pid, 'A\'s lock is back in place');
+  assert.deepEqual(readdirSync(w.ctx.acc).filter((n) => n.includes('.stale-')), [], 'no leftover stale file');
+  a.release();
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+});
+
+test('0.11.0 fix C: an empty lock file is busy while fresh and stale after the short bound', () => {
+  const w = world(both());
+  writeFileSync(mirrorLockFile(w.ctx), '');
+  assert.equal(takeMirrorLock(w.ctx).ok, false, 'fresh empty file: being written right now');
+  const old = new Date(Date.now() - 5 * 60 * 1000);
+  utimesSync(mirrorLockFile(w.ctx), old, old);
+  const t = takeMirrorLock(w.ctx);
+  assert.equal(t.ok, true, 'an empty file past the short bound is a dead run\'s');
+  t.release();
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+});
+
+test('0.11.0 fix C: accounts plugins mirror with every row busy is not ok:true; busy:true and code 1', async () => {
+  const w = world(both());
+  writeFileSync(mirrorLockFile(w.ctx), JSON.stringify({ pid: process.pid, at: w.ctx.now() }));
+  const r = await pluginsCommand(w.ctx, ['mirror'], { home: w.home, settings: pluginMirrorSettings({}), emails: {} });
+  assert.ok(r.json.rows.length > 0 && r.json.rows.every((x) => x.action === 'busy'));
+  assert.equal(r.json.busy, true);
+  assert.equal(r.json.ok, false);
+  assert.equal(r.code, 1);
+});

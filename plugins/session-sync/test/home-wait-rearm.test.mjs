@@ -349,3 +349,11 @@ test('home run: prints "running" and no re-arm when a waiter is alive; no items:
   delete process.env.CLAUDE_CODE_SESSION_ID; delete process.env.CLAUDE_SESSION_ID;
   try { assert.equal((await runHome(w2, 'run', [])).code, 2, 'the session id is required'); } catch (e) { throw e; } finally { for (const [k, v] of [['CLAUDE_CODE_SESSION_ID', saved.a], ['CLAUDE_SESSION_ID', saved.b]]) if (v !== undefined) process.env[k] = v; }
 });
+
+test('plugin-updated: when the seen-list cannot be written the waiter keeps waiting and never exits for that copy', async () => {
+  const w = world();
+  mkdirSync(join(w.ctx.acc, 'home-update.json'), { recursive: true });   // a folder where the file belongs: every write fails
+  const copy = { kind: 'cache', path: CACHE_COPY, version: '0.12.0' };
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '120'], { deps: { selfVersion: '0.11.0', installed: () => [copy] } });
+  assert.deepEqual(r.line, { reason: 'timeout' }, 'no plugin-updated exit');
+});
