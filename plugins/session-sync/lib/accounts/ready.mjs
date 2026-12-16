@@ -261,11 +261,11 @@ export async function runReady(ctx, o = {}) {
   for (const c of copies) {
     if (c.kind !== 'desktop' || !cacheNewest) continue;
     if (c.action === 'busy') {
-      // another run is mirroring this copy: if it already reached the target version it is current, else it is shown as retry and blocks nothing by itself
+      // another run is mirroring this copy: if it already reached the target version it is current, else it is shown as retry and the older-copy check still applies
       const now = readPlugin(c.path)?.version;
       if (now && (compareVersions(now, cacheNewest.version) ?? -1) >= 0) { c.action = 'current'; c.version = now; }
-      else c.action = 'retry';   // shown as retry; no rpm-copy-failed and no NO-GO of its own
-      continue;
+      if (c.action === 'current') continue;
+      c.action = 'retry';   // shown as retry; never rpm-copy-failed, but still behind: the rpm-copy-older check below decides
     }
     if (c.action === 'failed') why('rpm-copy-failed', `the app's copy under ${c.acct}/${c.org} could not be updated`);
     else if (ofTarget(c) && (compareVersions(c.version, cacheNewest.version) ?? -1) < 0) why('rpm-copy-older', `the app's copy under ${c.acct}/${c.org} is ${c.version || 'unknown'}, the cache has ${cacheNewest.version}`);

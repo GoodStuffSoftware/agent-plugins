@@ -769,7 +769,7 @@ test('J13 ready without --to skips the step (rcSpawn null, no warning)', async (
   assert.ok(!r.warnings.some((x) => x.code === 'rc-spawn-pending'));
 });
 
-test('0.11.0 fix C: a busy mirror row (another run holds the lock) is shown as retry and is neither rpm-copy-failed nor a NO-GO by itself', async () => {
+test('0.11.0 fix C: a busy mirror row (another run holds the lock) is shown as retry, is never rpm-copy-failed, and a target copy still behind is NO-GO rpm-copy-older', async () => {
   const w = world({ waiterVersion: '0.5.17' });
   const lockFile = join(w.ctx.acc, 'plugin-mirror.lock');
   put(lockFile, JSON.stringify({ pid: process.pid, at: w.ctx.now() }));
@@ -777,4 +777,17 @@ test('0.11.0 fix C: a busy mirror row (another run holds the lock) is shown as r
   const rpm = r.copies.filter((c) => c.kind === 'desktop');
   assert.ok(rpm.length === 2 && rpm.every((c) => c.action === 'retry'), JSON.stringify(rpm));
   assert.ok(!r.reasons.some((x) => x.code === 'rpm-copy-failed'), JSON.stringify(r.reasons));
+  assert.ok(r.reasons.some((x) => x.code === 'rpm-copy-older'), JSON.stringify(r.reasons));
+  assert.equal(r.verdict, 'NO-GO');
+});
+
+test('0.11.0 fix C: a busy copy that another run already brought to the target version is current, with no rpm-copy-older and no rpm-copy-failed', async () => {
+  const w = world({ waiterVersion: '0.5.17' });
+  put(join(w.ctx.acc, 'plugin-mirror.lock'), JSON.stringify({ pid: process.pid, at: w.ctx.now() }));
+  // the other run finishes the copies while this one is told the lock is held
+  const pidAlive = () => { for (const root of Object.values(w.rpm)) plugin(root, '0.5.17'); return true; };
+  const r = await w.run({ to: B, deps: { mirror: { lock: { pidAlive } } } });
+  const rpm = r.copies.filter((c) => c.kind === 'desktop');
+  assert.ok(rpm.length === 2 && rpm.every((c) => c.action === 'current' && c.version === '0.5.17'), JSON.stringify(rpm));
+  assert.ok(!r.reasons.some((x) => x.code === 'rpm-copy-failed' || x.code === 'rpm-copy-older'), JSON.stringify(r.reasons));
 });
