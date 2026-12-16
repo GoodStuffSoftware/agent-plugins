@@ -164,7 +164,7 @@ export function digestLines(rep, o = {}) {
   const out = [`Switch: ${rep.from ?? '?'} -> ${rep.to ?? '?'}, ${hhmm(rep.sw)}.`];
   const used = o.used ?? { known: false };
   const reasons = o.evidence?.reasons ?? [];
-  const sess = !used.known ? 'not known' : reasons.length && used.names?.length ? `check: ${nameList(o.evidence?.suspects?.length ? o.evidence.suspects : used.names)}` : 'ok';
+  const sess = !used.known ? 'not known' : reasons.length && (used.names?.length || o.evidence?.suspects?.length) ? `check: ${nameList(o.evidence?.suspects?.length ? o.evidence.suspects : used.names)}` : 'ok';
   const par = !s.restore?.known ? 'unknown' : s.restore.parity ? 'level' : `${s.restore.missing?.length ?? 0} to add`;
   out.push(`Connectors: this session ${sess}; restore parity ${par}.`);
   const needs = [
@@ -200,9 +200,11 @@ export function nextSteps(rep, o = {}) {
   const s = rep.steps ?? {};
   const out = [];
   const ev = o.evidence;
-  if (ev?.reasons?.length && o.used?.known && o.used.names?.length) {
-    out.push({ kind: 'connector-check', why: `this session uses ${nameList(o.used.names)}; reasons: ${nameList(ev.reasons)}`,
-      how: reconnectInstruction({ expected: o.used.names, partial: ev.reasons.includes('partial-set'), local: o.local ?? [], sid: o.sid ?? '', cli: o.cli, suspects: ev.suspects ?? [], reasons: ev.reasons, chronic: ev.chronic ?? [] }) });
+  // a session that uses only a plugin server (no connector name) is still told when the gate names that server as a suspect
+  if (ev?.reasons?.length && o.used?.known && (o.used.names?.length || ev.suspects?.length)) {
+    const names = o.used.names?.length ? o.used.names : ev.suspects;
+    out.push({ kind: 'connector-check', why: `this session uses ${nameList(names)}; reasons: ${nameList(ev.reasons)}`,
+      how: reconnectInstruction({ expected: names, partial: ev.reasons.includes('partial-set'), local: o.local ?? [], sid: o.sid ?? '', cli: o.cli, suspects: ev.suspects ?? [], reasons: ev.reasons, chronic: ev.chronic ?? [] }) });
   }
   if (s.restore?.known && s.restore.parity === false) out.push({ kind: 'restore-connectors', why: `${s.restore.missing?.length ?? 0} connector(s) to add: ${nameList(s.restore.missing)}`, how: 'hand off to the restore-connectors skill (accounts connectors --restore-plan)' });
   if (s.artifacts?.pending > 0) out.push({ kind: 'share-artifacts', why: `${s.artifacts.pending} artifact(s) pending`, how: 'hand off to the share-artifacts skill' });
