@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0 - 2026-12-16
+
+### Changed
+
+* **session-sync:** the connector check after an account switch now asks a chat only when the plugin can see a reason. A chat is told when its saved connector ids are old, the account's connector list is incomplete, a server it uses failed to connect after the switch, or a local entry it uses changed. Otherwise the chat is left alone and the skip is recorded. Connectors that were already failing before the switch are named as "leave alone", so the chat no longer spends a round trip on them. Set `connectorParity.reconnectGate always` to ask every chat as in 0.10.2.
+* **session-sync:** the home chat waits in one background command instead of five round trips. `home wait` no longer exits on a plain timeout (it runs for up to 7 days, or until `--max-min`), exits when a newer copy of the plugin is installed so an old waiter does not linger, and can acknowledge items (`--ack`) and return the check (`--check`) in the same call.
+* **session-sync:** quiet comment watches back off further and are swept together. An artifact that never had a comment is now checked every 4 hours at most (was 1 hour), and watches due within 15 minutes of each other are swept in one wake. The first comment on a never-commented artifact can wait up to 4 hours; `config comments.quietMaxPollMin 60` restores the old pace.
+* **session-sync:** `accounts ready` fixes the one blocker it can fix itself. When the only reason for NO-GO is that a session is behind, it runs the rectify step and re-checks. `--no-fix` turns this off.
+* **session-sync:** the accounts skill loads faster. The link, undo and Remote Control steps moved to reference files that load only when needed.
+
+### Added
+
+* **session-sync:** `accounts after-switch --apply` does the unattended part of a switch and prints a short digest. It mirrors plugins when needed, lists what is left as numbered steps, and marks the switch done only when nothing needing a session is left. It respects `connectorParity.reconnectAfterSwitch false`.
+* **session-sync:** `home run` starts the home chat from cold (first run, after `/clear`, after a crash) and prints the open items, one command per kind and the exact line to re-arm the waiter.
+* **session-sync:** `accounts ready --checkpoint` returns the send calls ready to issue, one per planned chat, so the sender copies them instead of building them. The message text is unchanged.
+* **session-sync:** the settings `connectorParity.reconnectGate` (`evidence` or `always`), `comments.quietMaxPollMin` (default 240) and `comments.batchAheadMin` (default 15, `0` turns batching off).
+
 ## 0.10.2 - 2026-12-16
 
 ### Fixed
