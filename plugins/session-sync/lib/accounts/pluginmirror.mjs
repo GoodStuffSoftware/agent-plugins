@@ -17,14 +17,16 @@
  * OLDER is touched; never a downgrade, never an equal or newer copy, never manifest.json or any app config. The new copy is built in a
  * temp sibling and verified before it replaces the old one by renames; a copy a running process holds (EBUSY, EPERM, EACCES) is left
  * whole and retried later. `.in_use` and any other app-owned dotfile are carried over. The replaced copy is kept (the last one per plugin
- * per account) under `<acc>/plugin-backups/`.
+ * per account) under `<acc>/plugin-backups/`. One build-and-swap at a time, across processes (0.11.0): `<acc>/plugin-mirror.lock` (takeMirrorLock); a second
+ * caller does not wait and reports `busy`.
  */
 
-import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, rmSync, renameSync, statSync, appendFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, mkdirSync, cpSync, rmSync, renameSync, statSync, appendFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve, relative, sep, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-import { accPath, readJson, writeJsonAtomic } from './state.mjs';
+import { accPath, readJson, writeJsonAtomic, lockBusy, releaseLockFile } from './state.mjs';
+import { pidAlive } from '../lock.mjs';
 import { compareVersions } from './version.mjs';
 import { readSets } from './connsets.mjs';
 import { loadConfig, PLUGIN_MIRROR_DEFAULTS, pluginMirrorSettings } from '../config.mjs';
@@ -41,6 +43,8 @@ const LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 const MIN_GAP_MS = 60 * 1000;           // the waiter looks at most this often
 const LOCK_RETRY_MS = 5 * 60 * 1000;    // a copy that was locked is tried again after this
 const LOG_CAP = 512 * 1024;
+/** A mirror lock older than this is a dead run's, whatever its pid says (a build and swap of one plugin takes seconds). */
+export const MIRROR_LOCK_STALE_MS = 10 * 60 * 1000;
 
 const id8 = (s) => (s ? String(s).slice(0, 8) : null);
 const subdirs = (d) => { try { return readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; } };
@@ -339,12 +343,61 @@ export function logMirror(ctx, entry) {
   } catch { /* a log must never stop a mirror */ }
 }
 
+export const mirrorLockFile = (ctx) => accPath(ctx, 'plugin-mirror.lock');
+
+/**
+ * 0.11.0: one build-and-swap at a time across processes. The waiter's mirror tick and `accounts after-switch --apply` (and `accounts plugins mirror`,
+ * `accounts ready`) use the same `.session-sync-new-<id>` and `.session-sync-old-<id>` folders; `buildCopy` clears the first and a swap moves the second, so
+ * two overlapping runs could discard each other's temp or aside copy. The lock is `accounts/plugin-mirror.lock`, created exclusively (`wx`: the OS lets one
+ * creator win) with `{pid, at}`, taken over when its owner is gone or it is older than MIRROR_LOCK_STALE_MS, and released in `finally`. It is never waited
+ * for: the second caller gets `{ok:false, holder}` and reports `busy`; the next waiter tick tries again. A folder that cannot hold a lock at all (any other
+ * error code) runs unlocked: a mirror that cannot lock is no worse off than before 0.11.0.
+ * @returns {{ok:true, release:Function}|{ok:false, holder:object|null}}
+ */
+export function takeMirrorLock(ctx, o = {}) {
+  const file = mirrorLockFile(ctx);
+  const now = o.now ?? ctx.now();
+  const alive = o.pidAlive ?? pidAlive;
+  try { mkdirSync(dirname(file), { recursive: true }); } catch { /* the create below reports it */ }
+  let holder = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, JSON.stringify({ pid: process.pid, at: now }), { flag: 'wx' });
+      return { ok: true, release: () => releaseLockFile(file) };
+    } catch (e) {
+      if (!lockBusy(e)) return { ok: true, release: () => {} };   // cannot write a lock here: go ahead unlocked
+    }
+    try {
+      holder = JSON.parse(readFileSync(file, 'utf8'));
+      const stale = !alive(holder?.pid) || !(now - (holder?.at ?? 0) <= MIRROR_LOCK_STALE_MS);
+      if (!stale) return { ok: false, holder };
+      try { unlinkSync(file); } catch { /* another run took it over first: the next create decides */ }
+    } catch {
+      // being written right now, or gone, or unreadable: an unreadable lock older than the bound is a dead run's
+      try { if (Date.now() - statSync(file).mtimeMs > MIRROR_LOCK_STALE_MS) unlinkSync(file); else return { ok: false, holder: null }; } catch { /* gone: create again */ }
+    }
+  }
+  return { ok: false, holder };
+}
+
 /**
  * Put the plugin tree `srcDir` in place of the rpm copy `row.dir`: temp sibling, verify, swap by rename, keep the old copy as the plugin's backup.
- * `rename` is a test seam. Returns {action:'mirrored'|'locked'|'failed', ...}; the old copy is whole in every other outcome.
+ * `rename` is a test seam. Returns {action:'mirrored'|'locked'|'failed'|'busy', ...}; the old copy is whole in every other outcome.
+ * `busy` (0.11.0): another run holds the mirror lock, or the copy is no longer the version this run planned from (another run mirrored it first: building over
+ * it again would replace the real backup with the new copy). Nothing was touched.
  */
 function swapIn(ctx, row, srcDir, version, rpmRoot, deps, extraMeta = {}) {
   if (!insideDir(rpmRoot, row.dir)) return { action: 'failed', error: `refusing to write outside ${rpmRoot}` };
+  const lock = takeMirrorLock(ctx, deps.lock);
+  if (!lock.ok) return { action: 'busy', error: `another mirror run holds the lock${lock.holder?.pid ? ` (pid ${lock.holder.pid})` : ''}` };
+  try {
+    const now = row.version ? pluginJson(row.dir)?.version : null;
+    if (row.version && now && String(now) !== String(row.version)) return { action: 'busy', error: `the app copy changed to ${now} since it was read (another run mirrored it)` };
+    return swapInLocked(ctx, row, srcDir, version, rpmRoot, deps, extraMeta);
+  } finally { lock.release(); }
+}
+
+function swapInLocked(ctx, row, srcDir, version, rpmRoot, deps, extraMeta) {
   const rename = deps.rename ?? renameSync;
   const parent = dirname(row.dir);
   const tmp = join(parent, `.session-sync-new-${row.id}`);
@@ -402,11 +455,11 @@ const runsInside = (row, selfRoot) => { const r = relative(resolve(row.dir), res
 /**
  * Mirror every `behind` rpm copy from its CLI install.
  * o: { home, settings, emails, dryRun, skipSelf (the waiter: leave the copy this process runs from), only:{acct, plugin}, deps:{rename, selfRoot}, lockedUntil: Map }
- * @returns {{enabled:boolean, rows:object[], mirrored:number, locked:number, failed:number, selfCopyMirrored:boolean}}
+ * @returns {{enabled:boolean, rows:object[], mirrored:number, locked:number, failed:number, busy:number, selfCopyMirrored:boolean}}
  */
 export function runMirror(ctx, o = {}) {
   const settings = o.settings ?? pluginMirrorSettings(loadConfig());
-  const out = { enabled: settings.enabled, dryRun: !!o.dryRun, rows: [], mirrored: 0, locked: 0, failed: 0, selfCopyMirrored: false };
+  const out = { enabled: settings.enabled, dryRun: !!o.dryRun, rows: [], mirrored: 0, locked: 0, failed: 0, busy: 0, selfCopyMirrored: false };
   if (!settings.enabled) return out;
   const plan = planPlugins(ctx, { ...o, settings });
   const rpmRoot = join(ctx.userData ?? '', 'rpm');
@@ -430,7 +483,8 @@ export function runMirror(ctx, o = {}) {
         if (holds[key]) { delete holds[key]; writeJsonAtomic(holdsFile(ctx), holds); }   // the CLI install moved on: a restore no longer holds this copy back
         if (p.plugin === 'session-sync') out.selfCopyMirrored = true;
         o.lockedUntil?.delete(key);
-      } else if (r.action === 'locked') { out.locked++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); } else { out.failed++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); }   // a failed copy waits too: no full copy and verify every minute
+      } else if (r.action === 'busy') { out.busy++; continue; }   // another run is on it: no retry delay, no log line; the next look decides
+      else if (r.action === 'locked') { out.locked++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); } else { out.failed++; o.lockedUntil?.set(key, now + LOCK_RETRY_MS); }   // a failed copy waits too: no full copy and verify every minute
       logMirror(ctx, { event: r.action, acct: p.acct, org: p.org, plugin: p.plugin, from: p.rpmVersion, to: p.cliVersion, match: p.match, ...(r.error ? { error: r.error } : {}), ...(r.backupError ? { backupError: r.backupError } : {}) });
     }
   }
@@ -526,7 +580,7 @@ export function formatMirror(res) {
   if (!res.rows.length) return ['Every app copy is current (nothing to mirror).'];
   const lines = [];
   for (const r of res.rows) {
-    const what = { 'would-mirror': 'would mirror', mirrored: 'mirrored', locked: 'in use, left whole (retry later)', failed: 'failed', waiting: 'waiting to retry', 'skipped-self': 'left for `accounts plugins mirror` (this process runs from it)' }[r.action] ?? r.action;
+    const what = { 'would-mirror': 'would mirror', mirrored: 'mirrored', locked: 'in use, left whole (retry later)', busy: 'busy (another mirror run is on it; nothing touched, try again in a minute)', failed: 'failed', waiting: 'waiting to retry', 'skipped-self': 'left for `accounts plugins mirror` (this process runs from it)' }[r.action] ?? r.action;
     lines.push(`${r.plugin} in ${id8(r.acct)}: ${r.from ?? '?'} -> ${r.to ?? '?'}: ${what}${r.error ? ` (${r.error})` : ''}${r.backupError ? ` (backup not kept: ${r.backupError})` : ''}`);
   }
   return lines;
@@ -581,7 +635,7 @@ export async function pluginsCommand(ctx, args, deps = {}) {
     if (!name) return { code: 3, json: { ok: false, command: 'plugins-restore', reason: 'usage' }, lines: ['Usage: accounts plugins restore <plugin> [--account <id>]'] };
     const res = restorePlugin(ctx, name, { account: flagValue(args, '--account'), home, deps: deps.swap });
     const lines = res.rows.length ? res.rows.map((r) => `${r.plugin} in ${id8(r.acct)}: ${r.action}${r.error ? ` (${r.error})` : ''}${r.action === 'restored' ? `, ${r.from ?? '?'} -> ${r.to ?? '?'}; held until the CLI install is newer` : ''}`) : [`No saved copy of ${name} to restore.`];
-    return { code: res.rows.some((r) => r.action === 'failed' || r.action === 'locked') ? 1 : 0, json: { ok: !res.rows.some((r) => r.action === 'failed' || r.action === 'locked'), command: 'plugins-restore', ...res }, lines };
+    return { code: res.rows.some((r) => r.action === 'failed' || r.action === 'locked' || r.action === 'busy') ? 1 : 0, json: { ok: !res.rows.some((r) => r.action === 'failed' || r.action === 'locked' || r.action === 'busy'), command: 'plugins-restore', ...res }, lines };
   }
   if (sub !== 'list') return { code: 3, json: { ok: false, command: 'plugins', reason: 'usage' }, lines: ['Usage: accounts plugins [--json] | mirror [--dry-run] | restore <plugin> [--account <id>]'] };
   const plan = planPlugins(ctx, common);

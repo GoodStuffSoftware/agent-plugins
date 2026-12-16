@@ -20,6 +20,7 @@ import { makeLogDir, sandboxRoot, writeLog, ccdLine, failedToConnect, noise } fr
 import { enqueue } from '../lib/artifacts.mjs';
 
 const A = uuid('a', 1); const B = uuid('b', 1); const OB = uuid('2', 2);
+const NO_RECORD_SID = uuid('9', 9);   // a session id no record holds: the hook skips it (filtered), so the check counts as evaluated
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const iso = (ms) => new Date(ms).toISOString();
@@ -269,7 +270,10 @@ function cw({ parity = true, switchedAgo = 20 * MIN, config = {} } = {}) {
   // the session id of the agent running these tests must never reach the child: no --session means no session
   const run = w.run.bind(w);
   w.run = (args, env = {}, o) => run(args, { CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '', ...env }, o);
-  w.apply = (...a) => w.run(['accounts', 'after-switch', '--apply', ...a]);
+  // 0.11.0 fix A: a run with no session id is never auto-marked done (its own check was not evaluated), so the helpers pass an id the store does not know
+  // (the hook skips such a session: source 'filtered'); the tests of the no-id case call w.run directly
+  const withSid = (a) => (a.includes('--session') ? a : [...a, '--session', NO_RECORD_SID]);
+  w.apply = (...a) => w.run(['accounts', 'after-switch', '--apply', ...withSid(a)]);
   w.json = (...a) => { const r = w.apply('--json', ...a); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
   w.done = () => existsSync(afterSwitchDoneFile(w.acc, w.sw));
   return w;
@@ -571,7 +575,7 @@ test('sessionEvidence uses the hook\'s own pre-filters: a session that started a
   assert.notEqual((await ev(inWindow)).source, 'filtered', 'started within the window: asked');
   // nothing is listed for a filtered session, whatever the log shows
   assert.deepEqual(nextSteps(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: l }), []);
-  assert.equal(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: l })[1], 'Connectors: this session ok; restore parity level.');
+  assert.equal(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: l })[1], 'Connectors: this session not checked (the hook skips this session); restore parity level.');
 });
 
 test('the hook and sessionEvidence share one start filter (reconnectStartFilter)', () => {
@@ -633,6 +637,48 @@ test('digest: a failed mirror is shown; a mirror that fixed everything still sho
   assert.ok(fixed.includes('Plugins: 1 copy(ies) mirrored.'), fixed.join('\n'));
   assert.match(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] } })[1], /this session not checked;/);
   assert.match(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: { reasons: [], suspects: [], chronic: [] } })[1], /this session ok;/);
+});
+
+test('digest: a session the hook skips (filtered) or whose evidence could not be read (unknown) never reads ok', () => {
+  const used = { known: true, names: ['Gmail'] };
+  assert.match(digestLines(cleanRep(), { used, evidence: { reasons: [], suspects: [], chronic: [], source: 'filtered', filter: 'started-later' } })[1], /this session not checked \(the hook skips this session\);/);
+  // unknown with a connector the session uses: the check is listed, named
+  assert.match(digestLines(cleanRep(), { used, evidence: { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' } })[1], /this session check: Gmail;/);
+  // unknown and no connector to name: not ok either
+  const none = { known: true, names: [] };
+  const l = digestLines(cleanRep(), { used: none, evidence: { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' } })[1];
+  assert.match(l, /this session unknown \(the evidence could not be read\);/);
+  assert.doesNotMatch(l, /\bok\b/);
+  // a reason with nothing the session uses is still ok (nothing of this session's is at risk)
+  assert.match(digestLines(cleanRep(), { used: none, evidence: { reasons: ['partial-set'], suspects: [], chronic: [], source: 'scan' } })[1], /this session ok;/);
+});
+
+test('--apply with no session id: the evidence is not evaluated, so the switch is not marked done and the text says why; with an id it is', () => {
+  const w = cw();
+  const r = w.run(['accounts', 'after-switch', '--apply']);   // w.run adds no session id (cw blanks the environment's)
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /not marked done: no session id was given/);
+  assert.doesNotMatch(r.stdout, /^marked done/m);
+  assert.equal(w.done(), false, 'no marker written without an evaluated session');
+  const j = JSON.parse(w.run(['accounts', 'after-switch', '--apply', '--json']).stdout);
+  assert.equal(j.hold, 'no-session');
+  assert.equal(j.markedDone, false);
+  assert.equal(j.done, false);
+  const withId = w.json();
+  assert.equal(withId.hold, null);
+  assert.equal(withId.markedDone, true);
+  assert.equal(w.done(), true);
+});
+
+test('--apply while another run holds the mirror lock: the copy is skipped, mirror.busy is set, the digest says so, and nothing is marked failed', async () => {
+  const rep = withSteps({ plugins: { accounts: 1, behind: ['a in 1'], mirror: true, gaps: [] } });
+  const ap = await applyAfterSwitch({ now: () => Date.now(), acc: join(sandboxRoot(), 'none') }, rep, { cfg: { pluginMirror: { enabled: true } }, mirror: () => ({ rows: [{ plugin: 'a', acct: 'a'.repeat(8), action: 'busy' }], failed: 0, busy: 1 }) });
+  assert.equal(ap.mirror.ran, true);
+  assert.equal(ap.mirror.busy, true);
+  assert.equal(ap.mirror.ok, true);
+  const d = digestLines(rep, { apply: ap });
+  assert.ok(d.some((l) => /^Plugins: .*mirror busy \(another run is mirroring/.test(l)), d.join('\n'));
+  assert.ok(!d.some((l) => /mirror failed/.test(l)));
 });
 
 test('connector-check for a session that uses only a plugin server: the suspect is named as a suspect, never as a connector this account should have', () => {

@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, rmSync, existsSync, statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { reconnectCheck, reconnectInstruction, reconnectFollowUp } from '../lib/accounts/connrestore.mjs';
-import { scanSwitchLog, logEvidence, parseLogLine, usedServerNames, evidenceCacheFile, PRE_WINDOW_MS } from '../lib/accounts/reconnect-gate.mjs';
+import { scanSwitchLog, logEvidence, parseLogLine, usedServerNames, evidenceCacheFile, previousSwitchMs, PRE_WINDOW_MS, CACHE_OLD_MAX_AGE_MS } from '../lib/accounts/reconnect-gate.mjs';
 import { readReconnectMarker } from '../lib/accounts/restore-due.mjs';
 import { makeRoot, uuid, addFolder, putRecord } from './fixtures/store.mjs';
 import { makeLogDir, logDirIn, sandboxRoot, writeLog, appendLog, ccdLine, failedToConnect, retryFailed, reconnectFailed, agentReconnectError, agentReconnectOk, partialSet, noise } from './fixtures/applog.mjs';
@@ -245,6 +245,69 @@ test('local-entry: a plugin-managed local entry the session uses, added or adopt
   assert.match(d.text, /Suspect connectors for this session: myserver \(local-entry\)\./);
 });
 
+test('local-entry: the record\'s own addedAt fires it at the switch even after a later pass rewrote the row as ok; an entry added before the switch does not', async () => {
+  const w = world();
+  const rec = (addedAt) => ({ v: 1, entries: { myserver: { url: 'https://local.example.test/mcp', origin: 'added', addedAt } }, lastEnsureAt: w.sw, last: { at: w.sw + 20 * MIN, listedAt: w.sw + 20 * MIN, error: null, entries: [{ name: 'myserver', url: 'https://local.example.test/mcp', action: 'ok', state: 'loaded' }] }, attempts: {}, denied: [] });
+  const tr = w.transcript('uses-local2', ['mcp__claude_ai_Gmail__search', 'mcp__myserver__tool']);
+  writeFileSync(join(w.ctx.acc, 'local-entries.json'), JSON.stringify(rec(w.sw - 2 * HOUR)));
+  const old = await w.check(w.session(1, w.sw - 120 * MIN), { transcript: tr });
+  assert.deepEqual([old.act, old.reason], [false, 'no-evidence'], 'added two hours before the switch');
+  writeFileSync(join(w.ctx.acc, 'local-entries.json'), JSON.stringify(rec(w.sw + 4 * MIN)));
+  const d = await w.check(w.session(2, w.sw - 120 * MIN), { transcript: tr });
+  assert.deepEqual([d.act, d.reasons], [true, ['local-entry']], 'the row says ok now, the entry\'s own addedAt says it came with the switch');
+  writeFileSync(join(w.ctx.acc, 'local-entries.json'), JSON.stringify(rec(w.sw - MIN)));
+  const gap = await w.check(w.session(3, w.sw - 120 * MIN), { transcript: tr });
+  assert.deepEqual([gap.act, gap.reasons], [true, ['local-entry']], 'added in the detection gap before the recorded switch time still counts');
+});
+
+test('switch boundary: a failure logged after the sign-in but before the waiter detected it counts as after (partial-set, server-failed), and never as chronic', async () => {
+  const w = world();
+  // 1 minute before the detected switch time, inside GAP_MS (3 minutes)
+  writeLog(w.logDir, w.clean([partialSet(w.sw - MIN), failedToConnect(w.sw - MIN, DISCORD)]));
+  const discord = w.transcript('uses-discord-b', ['mcp__claude_ai_Gmail__search', 'mcp__plugin_discord_discord__reply']);
+  const d = await w.check(w.session(1, w.sw - 120 * MIN), { transcript: discord });
+  assert.deepEqual([d.act, d.reasons], [true, ['partial-set', 'server-failed']]);
+  assert.deepEqual(d.chronic ?? [], []);
+  // the same failure again later (a retry): it was "after" both times, so still not chronic
+  const w2 = world();
+  writeLog(w2.logDir, w2.clean([failedToConnect(w2.sw - MIN, DISCORD), failedToConnect(w2.sw + 5 * MIN, DISCORD)]));
+  const s = scanSwitchLog(w2.ctx, { sw: w2.sw, logDir: w2.logDir });
+  assert.deepEqual([s.failedAfter, s.failedBefore, s.chronic], [[DISCORD], [], []]);
+  // outside the gap (4 minutes before) it is a failure from before the switch, as before
+  const w3 = world();
+  writeLog(w3.logDir, w3.clean([failedToConnect(w3.sw - 4 * MIN, DISCORD), failedToConnect(w3.sw + 5 * MIN, DISCORD)]));
+  const s3 = scanSwitchLog(w3.ctx, { sw: w3.sw, logDir: w3.logDir });
+  assert.deepEqual([s3.failedBefore, s3.chronic], [[DISCORD], [DISCORD]]);
+});
+
+test('switch boundary: the look-back moves with it, and a log that reaches back only to the gap is not complete', () => {
+  const w = world({ log: false });
+  writeLog(w.logDir, [failedToConnect(w.sw - 24 * HOUR - 4 * MIN, 'too-old'), failedToConnect(w.sw - 24 * HOUR - 2 * MIN, 'edge'), ccdLine(w.sw + MIN)]);
+  const s = scanSwitchLog(w.ctx, { sw: w.sw, logDir: w.logDir });
+  assert.deepEqual(s.failedBefore, ['edge'], 'the window is 24 h before the (slack-shifted) boundary, not before the detection time');
+  writeLog(w.logDir, [noise(w.sw - 2 * MIN), ccdLine(w.sw + MIN)]);   // starts inside the gap: nothing proves what happened before the boundary
+  assert.equal(scanSwitchLog(w.ctx, { sw: w.sw, logDir: w.logDir }).complete, false);
+});
+
+test('look-back stops short of the previous switch: its own sign-in noise is not "before", a server failing between the two switches still is', async () => {
+  const w = world();   // switch history: A at sw - 600 min, B at sw
+  const prev = w.sw - 600 * MIN;
+  assert.equal(previousSwitchMs(w.ctx.acc, w.sw), prev);
+  assert.equal(previousSwitchMs(w.ctx.acc, prev), null);
+  writeLog(w.logDir, [failedToConnect(prev - 30 * MIN, 'older'), failedToConnect(prev + 2 * MIN, 'noise-1'), failedToConnect(prev + 5 * MIN, 'noise-2'), failedToConnect(w.sw - 5 * HOUR, 'between'),
+    ...[ 'older', 'noise-1', 'noise-2', 'between' ].map((n) => failedToConnect(w.sw + 3 * MIN, n)), ccdLine(w.sw + 4 * MIN)]);
+  const cut = scanSwitchLog(w.ctx, { sw: w.sw, prevSw: prev, logDir: w.logDir });
+  assert.deepEqual(cut.failedBefore, ['between']);
+  assert.deepEqual(cut.chronic, ['between']);
+  assert.deepEqual(cut.failedAfter, ['between', 'noise-1', 'noise-2', 'older']);
+  const uncut = scanSwitchLog(w.ctx, { sw: w.sw, logDir: w.logDir });
+  assert.deepEqual(uncut.chronic, ['between', 'noise-1', 'noise-2', 'older'], 'without the previous switch the 24 h window reaches into it');
+  // through the gate: the gate finds the previous switch itself, so a server that failed only at each switch is a fresh failure for this one
+  const noiseOnly = w.transcript('uses-noise', ['mcp__claude_ai_Gmail__search', 'mcp__noise-1__tool']);
+  const d = await w.check(w.session(1, w.sw - 120 * MIN), { transcript: noiseOnly });
+  assert.deepEqual([d.act, d.reasons], [true, ['server-failed']]);
+});
+
 test('gate always -> 0.10.2 behaviour (told with no reason), the chronic list still in the text, no suspects line', async () => {
   const w = world();
   writeLog(w.logDir, w.clean([failedToConnect(w.sw - 30 * MIN, DISCORD), failedToConnect(w.sw + 3 * MIN, DISCORD)]));
@@ -310,10 +373,15 @@ test('evidence cache: the second session reads the cache, no rescan within 5 min
   assert.deepEqual(later.failedAfter, [DISCORD]);
   // a cache of another switch is never used
   assert.equal(logEvidence(w.ctx, { ...o, sw: w.sw - HOUR, now: w.now + 7 * MIN }).source, 'scan');
-  // an old switch (over an hour) keeps its cache for good
+  // an old switch (over an hour) keeps its cache for 30 minutes, not for good: a failure logged later must show up in a later session's check
   const old = logEvidence(w.ctx, { sw: w.sw - 3 * HOUR, now: w.now + 7 * MIN, logDir: w.logDir });
   assert.equal(old.source, 'scan');
-  assert.equal(logEvidence(w.ctx, { sw: w.sw - 3 * HOUR, now: w.now + 60 * MIN, logDir: w.logDir }).source, 'cache');
+  assert.equal(logEvidence(w.ctx, { sw: w.sw - 3 * HOUR, now: w.now + 7 * MIN + 20 * MIN, logDir: w.logDir }).source, 'cache');
+  assert.equal(CACHE_OLD_MAX_AGE_MS, 30 * MIN);
+  appendLog(w.logDir, [failedToConnect(w.now + 8 * MIN, 'late-server')]);
+  const rescanned = logEvidence(w.ctx, { sw: w.sw - 3 * HOUR, now: w.now + 7 * MIN + 31 * MIN, logDir: w.logDir });
+  assert.equal(rescanned.source, 'scan', 'past the bound the cache is not trusted');
+  assert.ok(rescanned.failedAfter.includes('late-server'));
 });
 
 test('a corrupt cache is ignored (rescan), never trusted', () => {

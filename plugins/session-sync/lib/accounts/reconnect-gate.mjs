@@ -9,16 +9,17 @@
  *   partial-set     the active set is not settled, or main.log has `ensureAllConfiguredConnected failed` at or after the switch
  *   server-failed   main.log has a connect failure after the switch for a plugin or local server this session's transcript uses, that did not also fail in the
  *                   24 h before the switch
- *   local-entry     a plugin-managed local entry the session uses was added or adopted since the switch (see localEntryReason)
+ *   local-entry     a plugin-managed local entry the session uses was added or adopted at the switch or later (see localEntryReason)
  *   unknown         the log cannot be read, has no `[CCD]` line since the switch, does not reach back to the switch, the transcript or the record snapshot is not
  *                   found, or any evidence step throws. Fail open: the session is told.
  *
- * `chronic` = servers that failed both in the 24 h before the switch and after it (Discord's plugin server fails at every app start): not a reason, and the
- * instruction tells the session to leave them alone.
+ * "The switch" is the waiter's detection time minus GAP_MS (connsets.mjs): the detection comes after the sign-in, so a failure logged in that gap is "after".
+ * `chronic` = servers that failed both in the 24 h before the switch (starting SETTLE_MS after the previous switch if that is later) and after it (Discord's plugin server fails at every app
+ * start): not a reason, and the instruction tells the session to leave them alone.
  *
  * One log scan per switch: the result is cached in accounts/reconnect-evidence.json ({v, sw, scannedAt, partial, failedAfter, chronic, ccdLines}); later sessions
- * read the cache and rescan only when it is older than 5 minutes and the switch is younger than an hour. The scan reads the tail of main.log backwards, at most
- * MAX_PASS_BYTES (2 MB) in total, and stops at the first line older than the look-back (24 h before the switch). It reads main1.log too when main.log ends before
+ * read the cache and rescan when it is older than 5 minutes (30 minutes once the switch is over an hour old). The scan reads the tail of main.log backwards, at most
+ * MAX_PASS_BYTES (2 MB) in total, and stops at the first line older than the look-back (24 h before the switch, or SETTLE_MS after the previous switch if that is later). It reads main1.log too when main.log ends before
  * that point (the log was rotated since), inside the same byte budget. No token, header or message text is read: only the timestamps and the server names of the
  * lines that match one of the patterns below.
  */
@@ -26,16 +27,20 @@
 import { openSync, readSync, closeSync, fstatSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath } from './state.mjs';
-import { appLogDir, localLogTime, MAX_PASS_BYTES, readSets, entriesOf, connectorKey } from './connsets.mjs';
+import { appLogDir, localLogTime, MAX_PASS_BYTES, GAP_MS, SETTLE_MS, readSets, entriesOf, connectorKey } from './connsets.mjs';
 import { usedToolIds, sanitizeName } from './connuse.mjs';
 import { readRecord as readLocalRecord } from './localentries.mjs';
 import { expectedFor, usedExpected } from './connrestore.mjs';
 
 /** How far before the switch a failure still counts as "failing before" (chronic). */
 export const PRE_WINDOW_MS = 24 * 3600 * 1000;
-/** A cached scan is reused for this long; and for good once the switch is older than CACHE_SWITCH_MAX_MS. */
+/**
+ * A cached scan is reused for this long; once the switch is older than CACHE_SWITCH_MAX_MS (the sign-in churn is over, so a rescan every 5 minutes buys
+ * little) it is reused for CACHE_OLD_MAX_AGE_MS instead. Never longer: a failure logged later must show up in a later session's check.
+ */
 export const CACHE_MAX_AGE_MS = 5 * 60 * 1000;
 export const CACHE_SWITCH_MAX_MS = 60 * 60 * 1000;
+export const CACHE_OLD_MAX_AGE_MS = 30 * 60 * 1000;
 /** The most chronic and suspect names kept and printed. */
 export const MAX_NAMES = 10;
 const MAX_STORED = 50;
@@ -113,7 +118,11 @@ export function scanSwitchLog(ctx, o = {}) {
     if (!Number.isFinite(sw)) return { ok: false, why: 'no-switch' };
     const dir = o.logDir !== undefined ? o.logDir : appLogDir(ctx);
     if (!dir) return { ok: false, why: 'no-log-dir' };
-    const lo = sw - PRE_WINDOW_MS;
+    // `sw` is the waiter's DETECTION of the sign-in, up to GAP_MS after it (connsets.mjs): a failure logged in that gap already belongs to the new account.
+    // The "after" boundary and the 24 h look-back both move back by it. The look-back also starts after the previous switch's own sign-in churn (o.prevSw plus
+    // SETTLE_MS), so a server that failed at each of two switches in a day (the sign-in's own noise) is not "chronic" for the second one.
+    const boundary = sw - GAP_MS;
+    const lo = Math.max(boundary - PRE_WINDOW_MS, Number.isFinite(o.prevSw) && o.prevSw < sw ? Math.min(o.prevSw + SETTLE_MS, boundary) : -Infinity);
     const after = new Set(); const before = new Set();
     let partial = false; let ccdLines = 0; let oldest = null;
     const visit = (line) => {
@@ -124,7 +133,7 @@ export function scanSwitchLog(ctx, o = {}) {
       if (t === null) return true;   // a wall time in the skipped hour of a clock change: never guessed
       if (t < lo) { if (oldest === null || t < oldest) oldest = t; return false; }
       if (oldest === null || t < oldest) oldest = t;
-      const isAfter = t >= sw;
+      const isAfter = t >= boundary;
       if (isAfter && p.ccd) ccdLines++;
       if (p.kind === 'failed') (isAfter ? after : before).add(p.server);
       else if (p.kind === 'partial' && isAfter) partial = true;
@@ -140,8 +149,21 @@ export function scanSwitchLog(ctx, o = {}) {
     if (!any) return { ok: false, why: 'no-log' };
     const failedAfter = [...after].sort();
     const chronic = failedAfter.filter((n) => before.has(n));
-    return { ok: true, complete: oldest !== null && oldest <= sw, partial, failedAfter, failedBefore: [...before].sort(), chronic, ccdLines, bytes };
+    return { ok: true, complete: oldest !== null && oldest <= boundary, partial, failedAfter, failedBefore: [...before].sort(), chronic, ccdLines, bytes };
   } catch (e) { return { ok: false, why: `error: ${String(e?.message ?? e).slice(0, 80)}` }; }
+}
+
+/** The sign-in recorded just before the switch `sw` in switch-history.json (ms), or null (none, or the file cannot be read). Read only. */
+export function previousSwitchMs(acc, sw) {
+  try {
+    const raw = JSON.parse(readFileSync(join(acc, 'switch-history.json'), 'utf8'));
+    let prev = null;
+    for (const e of Array.isArray(raw) ? raw : []) {
+      const ms = typeof e?.at === 'number' ? e.at : Date.parse(e?.at);
+      if (Number.isFinite(ms) && ms < sw && (prev === null || ms > prev)) prev = ms;
+    }
+    return prev;
+  } catch { return null; }
 }
 
 /* ------------------------------------------------------------------ the per-switch cache */
@@ -152,7 +174,7 @@ export function readEvidenceCache(ctx, sw, now) {
     const c = JSON.parse(readFileSync(evidenceCacheFile(ctx), 'utf8'));
     if (!c || c.v !== 1 || c.sw !== sw || !Number.isFinite(c.scannedAt) || !Array.isArray(c.failedAfter) || !Array.isArray(c.chronic)) return null;
     const age = now - c.scannedAt;
-    const fresh = (age >= 0 && age < CACHE_MAX_AGE_MS) || now - sw >= CACHE_SWITCH_MAX_MS;
+    const fresh = age >= 0 && age < (now - sw >= CACHE_SWITCH_MAX_MS ? CACHE_OLD_MAX_AGE_MS : CACHE_MAX_AGE_MS);
     return fresh ? c : null;
   } catch { return null; }
 }
@@ -227,7 +249,7 @@ export async function reconnectEvidence(ctx, o = {}) {
 
   // 1. the app's log: a partial-set announcement, a failed server this session uses, and the chronic list
   try {
-    const ev = logEvidence(ctx, { sw: o.sw, now, logDir: o.logDir, zone: o.zone, maxBytes: o.maxBytes });
+    const ev = logEvidence(ctx, { sw: o.sw, prevSw: o.prevSw ?? previousSwitchMs(ctx.acc, o.sw), now, logDir: o.logDir, zone: o.zone, maxBytes: o.maxBytes });
     source = ev.ok ? ev.source : 'none';
     if (!ev.ok || ev.ccdLines === 0) add('unknown');
     else {
@@ -261,7 +283,7 @@ export async function reconnectEvidence(ctx, o = {}) {
     }
   } catch { add('unknown'); }
 
-  // 4. a plugin-managed local entry the session uses changed at this switch
+  // 4. a plugin-managed local entry the session uses was added or adopted at this switch
   try { for (const n of localEntryReason(ctx, ids, o.sw)) add('local-entry', [n]); } catch { add('unknown'); }
 
   if (!reasons.length && incomplete) add('unknown');   // the log does not reach back to the switch: it cannot say that nothing failed since
@@ -269,18 +291,20 @@ export async function reconnectEvidence(ctx, o = {}) {
 }
 
 /**
- * Names of local entries (localentries.mjs record) the session uses that the plugin added or adopted since the switch, and that are loaded for this account
- * (not held). The record's `last.at` is re-stamped every 5 minutes while nothing changes, so the time alone says nothing: the row's own action must be
- * 'added' or 'adopted' (state 'loaded'), which only the pass that changed the entry writes.
+ * Names of local entries (localentries.mjs record) the session uses that the plugin added or adopted at or after the switch (same slack as the log scan), and
+ * that are loaded for this account (not held). The record's own `addedAt` (stamped by the pass that adds or adopts the entry, never re-stamped) says when. The
+ * row in `last.entries` is no evidence: the next pass rewrites it as 'ok', and `last.at` is re-stamped every 5 minutes while nothing changes. A record from before
+ * 0.11.0 has no `addedAt`: the row's own action ('added' or 'adopted', state 'loaded') still counts for the few minutes it survives.
  */
 function localEntryReason(ctx, ids, sw) {
   if (!ids) return [];
   const rec = readLocalRecord(ctx);
-  if (!(rec.last?.at >= sw)) return [];
+  const boundary = sw - GAP_MS;
   const out = [];
   for (const [name, e] of Object.entries(rec.entries)) {
     if (e.held || !serverUsed(ids, name)) continue;
-    const row = rec.last.entries.find((r) => r.name === name);
+    if (e.addedAt >= boundary) { out.push(name); continue; }
+    const row = rec.last?.at >= boundary ? rec.last.entries.find((r) => r.name === name) : null;
     if (row && row.state === 'loaded' && (row.action === 'added' || row.action === 'adopted')) out.push(name);
   }
   return out;

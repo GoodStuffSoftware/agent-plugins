@@ -165,7 +165,12 @@ export function digestLines(rep, o = {}) {
   const used = o.used ?? { known: false };
   const reasons = o.evidence?.reasons ?? [];
   // evidence null (no session id, or the check is switched off) means nothing was evaluated: "not checked", never "ok"
-  const sess = !used.known ? 'not known' : !o.evidence || o.evidence.source === 'disabled' ? 'not checked' : reasons.length && (used.names?.length || o.evidence?.suspects?.length) ? `check: ${nameList(o.evidence?.suspects?.length ? o.evidence.suspects : used.names)}` : 'ok';
+  // 'filtered' = the hook's own pre-filters skip this session; reasons only 'unknown' = the evidence could not be read: neither is "ok"
+  const named = o.evidence?.suspects?.length ? o.evidence.suspects : used.names;
+  const sess = !used.known ? 'not known' : !o.evidence || o.evidence.source === 'disabled' ? 'not checked'
+    : o.evidence.source === 'filtered' ? 'not checked (the hook skips this session)'
+      : reasons.length && named?.length ? `check: ${nameList(named)}`
+        : reasons.includes('unknown') ? 'unknown (the evidence could not be read)' : 'ok';
   const par = !s.restore?.known ? 'unknown' : s.restore.parity ? 'level' : `${s.restore.missing?.length ?? 0} to add`;
   out.push(`Connectors: this session ${sess}; restore parity ${par}.`);
   const needs = [
@@ -177,11 +182,13 @@ export function digestLines(rep, o = {}) {
   out.push(`Needs you: ${needs.length ? nameList(needs, 4) : 'nothing'}.`);
   const behind = o.apply?.mirror?.after ?? s.plugins?.behind ?? [];
   const gaps = s.plugins?.gaps ?? [];
+  const mbusy = !!o.apply?.mirror?.ran && !!o.apply.mirror.busy;
   const mfail = !!o.apply?.mirror?.ran && !o.apply.mirror.ok;
   const mdone = !!o.apply?.mirror?.ran && !!o.apply.mirror.ok && (o.apply.mirror.plugins?.length ?? 0) > 0;
-  if (gaps.length || behind.length || mfail || mdone) {
+  if (gaps.length || behind.length || mfail || mdone || mbusy) {
     const bits = [];
     if (o.apply?.mirror?.ran && o.apply.mirror.ok) bits.push(`${o.apply.mirror.plugins?.length ?? 0} copy(ies) mirrored`);
+    if (mbusy) bits.push('mirror busy (another run is mirroring; run --apply again in a minute)');
     if (mfail) bits.push('mirror failed (the waiter retries; or run accounts plugins mirror)');
     if (behind.length) bits.push(`${behind.length} copy(ies) behind${s.plugins?.mirror === false ? ' (mirror off)' : ''}`);
     if (gaps.length) bits.push(`${gaps.length} plugin gap(s): ${nameList(gaps.map((g) => g.plugin), 3)}`);
@@ -221,13 +228,15 @@ export function nextSteps(rep, o = {}) {
 export const OPEN_KINDS = Object.freeze(['connector-check', 'restore-connectors', 'share-artifacts']);
 
 /**
- * `--apply`: the one unattended step, the plugin mirror the waiter already runs every minute (same runMirror: lock, backup, verify; skipSelf), when the report
+ * `--apply`: the one unattended step, the plugin mirror the waiter already runs every minute (same runMirror: mirror lock, backup, verify; skipSelf), when the report
  * shows copies behind and `pluginMirror.enabled`. Nothing else runs: no rc-sweep, no app call. Re-reads the plugins step afterwards.
  * o: { cfg, mirror (test seam, default runMirror), home }. Mutates rep.steps.plugins. Never throws.
- * @returns {Promise<{mirror:{ran:boolean, ok:boolean, plugins:string[], after:string[]}}>}
+ * The mirror takes `accounts/plugin-mirror.lock` (pluginmirror.mjs takeMirrorLock): when the waiter's tick or another command holds it, that copy is skipped and
+ * `mirror.busy` says so (the digest shows it; a second `--apply` a minute later finishes the job).
+ * @returns {Promise<{mirror:{ran:boolean, ok:boolean, busy:boolean, plugins:string[], after:string[]}}>}
  */
 export async function applyAfterSwitch(ctx, rep, o = {}) {
-  const mirror = { ran: false, ok: true, plugins: [], after: rep?.steps?.plugins?.behind ?? [] };
+  const mirror = { ran: false, ok: true, busy: false, plugins: [], after: rep?.steps?.plugins?.behind ?? [] };
   try {
     const p = rep?.steps?.plugins;
     const enabled = (o.cfg ?? loadConfig()).pluginMirror?.enabled !== false;
@@ -237,6 +246,7 @@ export async function applyAfterSwitch(ctx, rep, o = {}) {
       const r = run(ctx, { skipSelf: true, ...(o.home ? { home: o.home } : {}) });
       mirror.plugins = (r.rows ?? []).filter((x) => x.action === 'mirrored').map((x) => `${x.plugin} in ${id8(x.acct)}`);
       mirror.ok = !(r.failed > 0);
+      mirror.busy = (r.busy ?? 0) > 0 || (r.rows ?? []).some((x) => x.action === 'busy');
       rep.steps.plugins = pluginsStep(ctx);
       mirror.after = rep.steps.plugins.behind ?? [];
     }

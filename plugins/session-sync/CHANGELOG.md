@@ -12,6 +12,7 @@
 
 ### Added
 
+* **session-sync:** the plugin mirror takes a lock, so the waiter and `accounts after-switch --apply` never build the same plugin copy at once. The second one skips that copy and says `busy`. `--apply` also no longer marks a switch done when no session id was given, and its digest no longer says "ok" for a chat the hook skips or whose evidence could not be read.
 * **session-sync:** `accounts after-switch --apply` does the unattended part of a switch and prints a short digest. It mirrors plugins when needed, lists what is left as numbered steps, and marks the switch done only when nothing needing a session is left. It respects `connectorParity.reconnectAfterSwitch false`.
 * **session-sync:** `home run` starts the home chat from cold (first run, after `/clear`, after a crash) and prints the open items, one command per kind and the exact line to re-arm the waiter.
 * **session-sync:** `accounts ready --checkpoint` returns the send calls ready to issue, one per planned chat, so the sender copies them instead of building them. The message text is unchanged.

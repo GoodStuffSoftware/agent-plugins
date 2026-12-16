@@ -138,7 +138,7 @@ export function parseMcpList(text) {
 export function readRecord(ctx) {
   const r = readJson(recordFile(ctx), null);
   const entries = {};
-  if (r && typeof r.entries === 'object' && r.entries) for (const [k, v] of Object.entries(r.entries)) if (v && typeof v === 'object') entries[k] = { url: String(v.url ?? ''), origin: v.origin === 'adopted' ? 'adopted' : 'added', auth: v.auth ?? null, held: !!v.held };
+  if (r && typeof r.entries === 'object' && r.entries) for (const [k, v] of Object.entries(r.entries)) if (v && typeof v === 'object') entries[k] = { url: String(v.url ?? ''), origin: v.origin === 'adopted' ? 'adopted' : 'added', auth: v.auth ?? null, held: !!v.held, addedAt: Number(v.addedAt) || 0 };
   const lastRows = Array.isArray(r?.last?.entries) ? r.last.entries.filter((x) => x && typeof x.name === 'string').map((x) => ({ name: x.name, url: String(x.url ?? ''), action: String(x.action ?? ''), state: String(x.state ?? ''), auth: x.auth ?? null, note: x.note ?? null })) : [];
   const attempts = {};
   if (r && typeof r.attempts === 'object' && r.attempts) for (const [k, v] of Object.entries(r.attempts)) if (Number.isFinite(Number(v))) attempts[k] = Number(v);
@@ -260,14 +260,14 @@ export async function applyLocalEntries(ctx, o = {}) {
     const found = list?.get(e.name);
     if (list) {
       if (found && found.url && normUrl(found.url) === normUrl(e.url)) {
-        if (!rec.entries[e.name]) { row.action = o.dryRun ? 'would-adopt' : 'adopted'; if (!o.dryRun) rec.entries[e.name] = { url: e.url, origin: 'adopted', auth: null, held: false }; }
+        if (!rec.entries[e.name]) { row.action = o.dryRun ? 'would-adopt' : 'adopted'; if (!o.dryRun) rec.entries[e.name] = { url: e.url, origin: 'adopted', auth: null, held: false, addedAt: now }; }
         row.auth = found.status;
       } else if (found) { row.action = 'conflict'; row.state = 'conflict'; row.note = `a server named "${e.name}" already exists with ${found.url ? 'a different URL' : 'another kind of definition'}; left alone`; }
       else if (rec.denied.includes(e.name) && rec.entries[e.name]) { row.note = 'not listed: assumed hidden by its own deny mark'; }
       else if (o.dryRun) { row.action = 'would-add'; row.state = 'missing'; }
       else {
         const r = await run(['mcp', 'add', '--transport', 'http', '--scope', 'user', e.name, e.url]);
-        if (r.ok || /already exists/i.test(r.stderr)) { row.action = 'added'; rec.entries[e.name] = { url: e.url, origin: 'added', auth: 'needs-auth', held: false }; row.auth = 'needs-auth'; }
+        if (r.ok || /already exists/i.test(r.stderr)) { row.action = 'added'; rec.entries[e.name] = { url: e.url, origin: 'added', auth: 'needs-auth', held: false, addedAt: now }; row.auth = 'needs-auth'; }
         else { row.action = 'add-failed'; row.state = 'missing'; row.note = (r.error ?? r.stderr ?? 'claude mcp add failed').slice(0, 160); }
       }
       if (rec.entries[e.name] && row.auth) rec.entries[e.name].auth = row.auth;

@@ -23,12 +23,12 @@ The plugin cannot read live status rows, which only the app tools return. It can
 | `stale-snapshot` | the session's record holds an old uuid of a connector it uses, or lacks a used connector the active set has |
 | `partial-set` | the active set is not settled, or `main.log` has `ensureAllConfiguredConnected failed` at or after the switch |
 | `server-failed` | `main.log` has a connect failure after the switch for a plugin or local server the transcript uses, and it did not also fail in the 24 hours before |
-| `local-entry` | a plugin-managed local entry the session uses changed state at this switch |
+| `local-entry` | a plugin-managed local entry the session uses was added or adopted at the switch (the entry's own `addedAt`) |
 | `unknown` | the log cannot be read, has no `[CCD]` line since the switch, the transcript is not found, or a step throws (fail open) |
 
 With no reason the session gets no message and a skip marker `no-evidence`.
 
-Servers that failed both before and after the switch are the chronic list (at most 10 names). A session that is told also gets "leave these alone, they were failing before the switch", so Discord no longer costs a round trip. The log scan runs once per switch and is cached in `accounts/reconnect-evidence.json`.
+Servers that failed both before and after the switch are the chronic list (at most 10 names). A session that is told also gets "leave these alone, they were failing before the switch", so Discord no longer costs a round trip. "The switch" is the waiter's detection time minus 3 minutes (`GAP_MS`): the waiter notices a sign-in after it happens, so a failure logged in that gap counts as after the switch. The 24 hour look-back moves with it and starts 10 minutes after the previous switch, so a server that fails only at each sign-in is not chronic. The log scan runs once per switch and is cached in `accounts/reconnect-evidence.json` for 5 minutes (30 minutes once the switch is over an hour old).
 
 ## Rejected options
 

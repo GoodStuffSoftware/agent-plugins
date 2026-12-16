@@ -1221,7 +1221,8 @@ async function afterSwitchCommand(ctx, args) {
 /**
  * 0.11.0: `accounts after-switch --apply [--session <cliId>] [--json]`. The live report, then the one unattended step (the plugin mirror the waiter already runs:
  * same lock, backup and verify; no rc-sweep), the reconnect evidence for the session, the `next` list and the digest. The switch is marked done only when `next`
- * holds no connector-check, restore-connectors or share-artifacts entry and no step returned an error. The digest is digestLines (one source for text, JSON, home item).
+ * holds no connector-check, restore-connectors or share-artifacts entry, no step returned an error, the report is final with a known restore parity, and the
+ * session's own check was evaluated (a session id was given). The digest is digestLines (one source for text, JSON, home item).
  */
 async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark = false, sessionSteps = [] }) {
   const cfg = loadConfig();
@@ -1232,7 +1233,8 @@ async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, ma
   const next = nextSteps(rep, { used: usedConnectors, evidence, sid, local });
   const digest = digestLines(rep, { used: usedConnectors, evidence, apply });
   // an early report (the connector sets may not have settled) or an unknown restore parity (no captured set to compare) is not a finished check: never auto-marked done
-  const hold = !rep ? null : rep.stage !== 'final' ? 'early' : rep.steps?.restore?.known !== true ? 'restore-unknown' : null;
+  // no (valid) session id: evidence is null, this session's connector check was not evaluated, and marking the switch done would suppress the hook's own check for it
+  const hold = !rep ? null : rep.stage !== 'final' ? 'early' : rep.steps?.restore?.known !== true ? 'restore-unknown' : !evidence ? 'no-session' : null;
   const open = next.some((n) => OPEN_KINDS.includes(n.kind)) || reportHasError(rep) || !!hold;
   const markedDone = !!rep && !open && !doneBefore && !mark;
   if (markedDone) markAfterSwitchDone(ctx.acc, rep.sw);
@@ -1242,7 +1244,7 @@ async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, ma
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   else if (mark) lines.push('marked done: no more nudges for this switch');
   else if (markedDone) lines.push('marked done: no more nudges for this switch');
-  else if (hold && rep) lines.push(hold === 'early' ? 'not marked done: the report is still early (the connector sets may not have settled); run accounts after-switch --apply again in a few minutes' : 'not marked done: the restore parity is not known yet (no captured connector set to compare); run accounts after-switch --apply again later, or --done when handled');
+  else if (hold && rep) lines.push(hold === 'early' ? 'not marked done: the report is still early (the connector sets may not have settled); run accounts after-switch --apply again in a few minutes' : hold === 'no-session' ? 'not marked done: no session id was given (--session <cliId>, or run it from a Claude Code session), so this session\'s connector check was not evaluated; run accounts after-switch --apply --session <id>, or --done when handled' : 'not marked done: the restore parity is not known yet (no captured connector set to compare); run accounts after-switch --apply again later, or --done when handled');
   else if (rep) lines.push('run accounts after-switch --done when these are handled');
   emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, apply, hold, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, markedDone: markedDone || mark }, lines);
   return 0;
