@@ -8,31 +8,32 @@
  * `wait` starts no child process: it loops, writes a heartbeat each poll and exits with one JSON line. `run` (the cold start) starts nothing either:
  * only the completion of the home chat's own background `home wait` wakes it, so a waiter spawned from here would wake nobody.
  *
- * 0.11.0 `wait`: no timeout exit unless `--max-min` (or a non-default `home.waitMaxMin`) asks for one (a 7-day life cap ends it instead); exits `timeout` with
- * `why: "plugin-updated"` when a newer copy of the plugin is installed; `--ack <keys|all>` acknowledges before the first poll; `--check` adds the `home check`
- * object to a `new` exit. The exit line keeps its shape: `{"reason":"new|moved|timeout|already-running", ...}`, new fields only add.
+ * 0.11.0 `wait`: no timeout exit unless `--max-min` (or a `home.waitMaxMin` other than the default 480) asks for one (a 7-day life cap ends it instead); exits
+ * `timeout` with `why: "plugin-updated"`, `version` and `cli` (the newest copy's cli.mjs, to re-arm from) when a newer copy of the plugin is installed, at most once per
+ * copy (home-update.json), so a re-arm from a stale root does not exit every 30 minutes; `--ack <keys|all>` acknowledges before the first poll (in the home only);
+ * `--check` adds the `home check` object to a `new` exit; `config.json` is re-read when it changes, so a running waiter follows `comments.*`, `connectorParity.*`
+ * and the like (`home.pollSec` and `home.waitMaxMin` apply at the next start). The exit line keeps its shape: `{"reason":"new|moved|timeout|already-running", ...}`, new fields only add.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listFolders } from '../accounts/folders.mjs';
 import { cacheCopies, rpmCopies } from '../accounts/ready.mjs';
 import { compareVersions, PLUGIN_VERSION } from '../accounts/version.mjs';
-import { HOME_DEFAULTS } from '../config.mjs';
+import { HOME_DEFAULTS, loadConfig, CONFIG_FILE } from '../config.mjs';
 import { recordForCliSession } from '../accounts/rcrestore.mjs';
 import { signedInNow } from '../accounts/appstate.mjs';
 import { takeGoLiveReport } from '../accounts/golive.mjs';
 import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
-import { collectItems, fingerprint } from './items.mjs';
-import * as itemsModule from './items.mjs';
+import { collectItems, fingerprint, ITEM_ACTIONS } from './items.mjs';
 import { pendingLinks } from '../accounts/cliprofiles.mjs';
 import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
-import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
+import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, readUpdateSeen, writeUpdateSeen, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
 
-export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min <n>] [--gap-sec 60] [--ack k1,k2|all] [--check] | run --session <cliId>   (add --json for one JSON object)';
+export const HOME_USAGE = 'usage: home set [--session <cliId>] | show | clear | check [--session <cliId>] | ack [--keys k1,k2 | --all] | report --session <cliId> [--needs-auth "a,b"] [--failed "c"] [--missing "d"] (quote each value; a flag may repeat) | wait --session <cliId> [--poll-sec 60] [--max-min <n>] [--gap-sec 60] [--ack k1,k2|all] [--check] | run --session <cliId> [--cli <path to the newest cli.mjs>]   (add --json for one JSON object)';
 
 /** Least time between two `home wait` exits with reason `new` (a different item set inside it waits for the gap to pass). */
 export const NEW_GAP_MS = 60 * 1000;
@@ -47,16 +48,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** The versions installed now: this copy as it is on disk, the CLI cache's copies and the desktop app's. Never throws. */
 export function installedCopies(ctx) {
   const out = [];
-  try { out.push({ kind: 'self', version: String(JSON.parse(readFileSync(join(SELF_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version ?? '') }); } catch { /* unreadable: no signal */ }
+  try { out.push({ kind: 'self', path: SELF_ROOT, version: String(JSON.parse(readFileSync(join(SELF_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version ?? '') }); } catch { /* unreadable: no signal */ }
   try { out.push(...cacheCopies(homedir())); } catch { /* none */ }
   try { out.push(...rpmCopies(ctx)); } catch { /* none */ }
   return out;
 }
 /** True when a newer version than `selfVersion` is installed: this copy's own files changed (at once), or another copy is newer and the waiter ran at least `minRunMs`. Pure. */
 export function pluginUpdated(copies, selfVersion, ranMs, minRunMs = UPDATE_MIN_RUN_MS) {
-  if (!selfVersion) return false;
-  return copies.some((c) => compareVersions(c.version, selfVersion) === 1 && (c.kind === 'self' || ranMs >= minRunMs));
+  return newerCopy(copies, selfVersion, ranMs, minRunMs) !== null;
 }
+/** The newest copy that is ahead of `selfVersion` and may end a waiter now (see pluginUpdated), or null; on an equal version this copy, then the CLI cache, then a desktop copy. Pure. */
+export function newerCopy(copies, selfVersion, ranMs, minRunMs = UPDATE_MIN_RUN_MS) {
+  if (!selfVersion) return null;
+  const rank = (c) => (c.kind === 'self' ? 0 : c.kind === 'cache' ? 1 : 2);
+  let best = null;
+  for (const c of copies) {
+    if (compareVersions(c.version, selfVersion) !== 1 || !(c.kind === 'self' || ranMs >= minRunMs)) continue;
+    const cmp = best ? compareVersions(c.version, best.version) : 1;
+    if (cmp === 1 || (cmp === 0 && rank(c) < rank(best))) best = c;
+  }
+  return best;
+}
+/** What a copy is remembered by once a waiter exited for it. */
+export const copyKey = (c) => `${c.path ?? c.kind}@${c.version}`;
+/** The cli.mjs of a copy (this copy's own when it has no path). */
+export const cliOfCopy = (c) => (c?.path ? join(c.path, 'lib', 'cli.mjs') : fileURLToPath(new URL('../cli.mjs', import.meta.url)));
 const NAME_BAD = /^https?:|:\/\/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function activeOf(ctx) { try { const a = signedInNow(ctx); return typeof a === 'string' ? a.toLowerCase() : null; } catch { return null; } }
@@ -78,7 +94,8 @@ export function lookupRecord(ctx, cliSessionId) {
  * `deps` (optional, from cli.mjs, which owns the link question and the restart notice): { takeLinkAsk(ctx) -> text|null, takeRestart(ctx) -> text|null }.
  * They are the same claims, counters and toast as the home's SessionStart, so a running home handles both through `check`.
  */
-export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (s) => console.log(s), deps = {} }) {
+export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, out = (s) => console.log(s), deps = {} }) {
+  let cfg = cfg0;   // a long `wait` re-reads config.json when it changes (below)
   const has = (f) => args.includes(f);
   const flag = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--') ? args[i + 1] : undefined; };
   const json = has('--json');
@@ -218,9 +235,21 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const nap = deps.sleep ?? sleep;
     const wantCheck = has('--check');
     const started = now();
-    const finish = (obj) => { clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
-    // --ack before the first poll, whatever the waiter then does (also when it exits already-running): the keys the home handled in its last wake, or `all`
-    if (has('--ack')) {
+    // already-running: the heartbeat belongs to the other waiter (clearAlive is pid-guarded too, but this exit never touches it)
+    const finish = (obj) => { if (obj.reason !== 'already-running') clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
+    // config.json is read again whenever it changed (a stat per poll), so `comments.relay false`, `comments.batchAheadMin 0` and the like reach a waiter that lives for days
+    const cfgFile = deps.configFile ?? CONFIG_FILE;
+    const cfgStamp = () => { try { const s = statSync(cfgFile); return `${s.mtimeMs}:${s.size}`; } catch { return ''; } };
+    let cfgSeen = cfgStamp();
+    const refreshCfg = () => {
+      const st = cfgStamp();
+      if (st === cfgSeen) return;
+      cfgSeen = st;
+      try { cfg = (deps.loadConfig ?? loadConfig)(); log('home wait: config changed, reloaded'); } catch (e) { log(`home wait: config reload failed: ${e?.message || e}`); }   // the old settings stay
+    };
+    // --ack before the first poll, whatever the waiter then does (also when it exits already-running): the keys the home handled in its last wake, or `all`.
+    // Only in the home: a session that is not the home (it exits `moved` below) must not acknowledge the home's items.
+    if (has('--ack') && readHome(ctx)?.cliSessionId === sid) {
       try {
         const v = flag('ack');
         if (v === 'all') ackKeys(null);
@@ -244,6 +273,7 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
           } else touchWaitLock(ctx, now());
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
         writeAlive(ctx, sid, now(), pollSec);
+        refreshCfg();
         try {
           const acked = new Set(readAck(ctx).keys);
           const fresh = items(ctx, cfg, now()).filter((i) => !acked.has(i.key));
@@ -262,8 +292,18 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
             }
           }
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
-        // a newer plugin copy: end here so the home's re-arm starts the new code (the skill treats it as a timeout: re-arm at once)
-        try { if (pluginUpdated((deps.installed ?? installedCopies)(ctx), deps.selfVersion ?? PLUGIN_VERSION, now() - started, deps.updateMinRunMs)) return finish({ reason: 'timeout', why: 'plugin-updated' }); } catch { /* no signal */ }
+        // a newer plugin copy: end here, once per copy, so the home's re-arm can start the new code from the `cli` named in the line. A copy already announced is not announced
+        // again: a re-arm from the old root (or a copy of another account that is legitimately ahead) would otherwise end this waiter every 30 minutes
+        try {
+          const nc = newerCopy((deps.installed ?? installedCopies)(ctx), deps.selfVersion ?? PLUGIN_VERSION, now() - started, deps.updateMinRunMs);
+          if (nc) {
+            const seen = readUpdateSeen(ctx); const key = copyKey(nc);
+            if (!seen.includes(key)) {
+              try { writeUpdateSeen(ctx, [...seen, key], now()); } catch (e) { log(`home wait: could not remember the update: ${e?.message || e}`); }
+              return finish({ reason: 'timeout', why: 'plugin-updated', version: nc.version, cli: cliOfCopy(nc) });
+            }
+          }
+        } catch { /* no signal */ }
         if (now() - started >= limitMs) return finish({ reason: 'timeout', ...(bounded ? {} : { why: 'life-cap' }) });
         await nap(Math.min(pollMs, Math.max(1, limitMs - (now() - started))));
       }
@@ -282,29 +322,39 @@ export async function homeCommand(sub, args, { ctx, cfg, log = () => {}, out = (
     const sid = sidOf();
     if (!SID_RE.test(sid)) return fail('home run: --session <cliSessionId> is required.');
     let home = readHome(ctx);
-    let replaced = null; let didSet = false;
-    if (!home || home.cliSessionId !== sid) { ({ replaced } = setHome(sid)); home = readHome(ctx); didSet = true; }
+    let replaced = null; let didSet = false; let replacedState = null;
+    if (!home || home.cliSessionId !== sid) {
+      // taking over from another chat is allowed (the cold start after a crash needs it) but never silent: the output says whether that chat was live and had a waiter
+      if (home) { try { replacedState = { live: homeLive(ctx, home, { fresh: true }), running: homeRunning(ctx, home, now()) }; } catch { replacedState = null; } }
+      ({ replaced } = setHome(sid)); home = readHome(ctx); didSet = true;
+    }
     const c = buildCheck(sid);
     const acked = new Set(readAck(ctx).keys);
     const fresh = c.shown.filter((i) => !acked.has(i.key));
-    const table = itemsModule.ITEM_ACTIONS && typeof itemsModule.ITEM_ACTIONS === 'object' ? itemsModule.ITEM_ACTIONS : {};   // added by items.mjs in 0.11.0; absent: no commands, the items still list
+    // the cli to run and re-arm from: `--cli <path>` (the `cli` of a plugin-updated exit), else the newest installed copy when one is ahead of this one, else this copy
+    const cli = (() => {
+      const given = flag('cli');
+      if (given && /cli\.mjs$/i.test(given) && existsSync(given)) return given;
+      try { const nc = newerCopy((deps.installed ?? installedCopies)(ctx), deps.selfVersion ?? PLUGIN_VERSION, Infinity); if (nc && existsSync(cliOfCopy(nc))) return cliOfCopy(nc); } catch { /* this copy */ }
+      return fileURLToPath(new URL('../cli.mjs', import.meta.url));
+    })();
     const actionOf = (i) => {
       if (typeof i.command === 'string' && i.command) return i.command;
-      const a = table[i.kind];
+      const a = ITEM_ACTIONS[i.kind];
       if (typeof a === 'string') return a;
       if (!a || typeof a !== 'object') return null;
       return typeof a.command === 'string' && a.command ? `node "${cli}" ${a.command.replace(/<sid>/g, sid)}` : (a.how ?? a.action ?? a.text ?? null);   // ITEM_ACTIONS: {command (a cli.mjs subcommand, or null), how}
     };
     const running = homeRunning(ctx, home, now());
     const hb = running ? readAlive(ctx) : null;
-    const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
     const keys = fresh.map((i) => i.key).join(',');
     const keyArg = /^[A-Za-z0-9:_.,@=-]+$/.test(keys) ? keys : `"${keys.replace(/"/g, '')}"`;
     const rearm = running ? null : `node "${cli}" home wait --session ${sid} --check${keys ? ` --ack ${keyArg}` : ''}`;
     const ackCmd = running && keys ? `node "${cli}" home ack --keys ${keyArg}` : null;
     const shown = c.shown.map((i) => ({ ...i, action: actionOf(i), handled: acked.has(i.key) }));
-    emit({ ...c.obj, ok: true, set: didSet, replaced, home, items: shown, rearm: { running, pid: hb?.pid ?? null, command: rearm, ack: ackCmd } },
-      [didSet ? `This is now the session-sync chat${home?.title ? ` ("${home.title}")` : ''}.${replaced ? ` It replaces ${replaced.title ? `"${replaced.title}"` : replaced.cliSessionId}.` : ''}` : null,
+    const replacedNote = replaced ? ` It replaces ${replaced.title ? `"${replaced.title}"` : replaced.cliSessionId}${replacedState?.live ? ', which is still live' : ''}${replacedState?.running ? ' and has a waiter running (that waiter exits as moved)' : ''}.` : '';
+    emit({ ...c.obj, ok: true, set: didSet, replaced, ...(replacedState ? { replacedState } : {}), home, items: shown, rearm: { running, pid: hb?.pid ?? null, command: rearm, ack: ackCmd, cli } },
+      [didSet ? `This is now the session-sync chat${home?.title ? ` ("${home.title}")` : ''}.${replacedNote}` : null,
         c.lines,
         ...shown.flatMap((i) => (i.action ? [`    ${i.kind}: ${i.action}`] : [])),
         running ? `waiter: running (pid ${hb?.pid ?? '?'}), do not start another${ackCmd ? `; when the items are handled: ${ackCmd}` : ''}` : `re-arm: ${rearm}   (run_in_background)`].filter(Boolean).join('\n'));

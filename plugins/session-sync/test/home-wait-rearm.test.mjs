@@ -9,9 +9,12 @@ import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { homeCommand, pluginUpdated, installedCopies, WAIT_LIFE_MS, UPDATE_MIN_RUN_MS } from '../lib/home/cmd.mjs';
-import { readHome, writeHome, readAck, readAlive } from '../lib/home/state.mjs';
+import { homeCommand, pluginUpdated, newerCopy, cliOfCopy, installedCopies, WAIT_LIFE_MS, UPDATE_MIN_RUN_MS } from '../lib/home/cmd.mjs';
+import { readHome, writeHome, readAck, readAlive, readUpdateSeen } from '../lib/home/state.mjs';
+import { addWatch, writeRegistry, readRegistry } from '../lib/home/comments.mjs';
+import { saveConfig, CONFIG_FILE } from '../lib/config.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
@@ -106,28 +109,97 @@ test('--max-min 1: exits timeout as before, and so does a non-default home.waitM
   assert.deepEqual(r.line, { reason: 'timeout' });
   assert.equal(w.clock.now - t0, MIN);
   assert.equal(r.sleeps.length, 6);
+  const w480 = world();
+  const e = await runHome(w480, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '480']);
+  assert.deepEqual(e.line, { reason: 'timeout' }, 'an explicit --max-min 480 is a limit (only the configured default 480 means none)');
+  assert.equal(w480.clock.now - 1_800_000_000_000, 480 * MIN);
   const w2 = world();
   const c = await runHome(w2, 'wait', ['--session', SID, '--poll-sec', '600'], { cfg: { ...CFG, home: { ...CFG.home, waitMaxMin: 30 } } });
   assert.deepEqual(c.line, { reason: 'timeout' });
   assert.equal(w2.clock.now - 1_800_000_000_000, 30 * MIN, 'a configured limit still ends the wait');
 });
 
+const CACHE_COPY = join(tmpdir(), 'ss-fixture-cache', 'session-sync', '0.12.0');
 test('plugin-updated: exits timeout with why plugin-updated', async () => {
   // this copy changed on disk: at once
   const w = world();
   const a = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { selfVersion: '0.11.0', installed: () => [{ kind: 'self', version: '0.12.0' }] } });
-  assert.deepEqual(a.line, { reason: 'timeout', why: 'plugin-updated' });
+  assert.equal(a.line.reason, 'timeout');
+  assert.equal(a.line.why, 'plugin-updated');
+  assert.equal(a.line.version, '0.12.0', 'the exit line names the newer version');
+  assert.match(a.line.cli, /cli\.mjs$/, 'and the cli to re-arm from (this copy for a changed own file)');
   assert.equal(a.sleeps.length, 0);
   // another copy is newer: only after the minimum run, so a re-arm from an old copy does not exit again at once
   const w2 = world();
-  const b = await runHome(w2, 'wait', ['--session', SID, '--poll-sec', '600'], { deps: { selfVersion: '0.11.0', installed: () => [{ kind: 'cache', version: '0.12.0' }] } });
-  assert.deepEqual(b.line, { reason: 'timeout', why: 'plugin-updated' });
+  const b = await runHome(w2, 'wait', ['--session', SID, '--poll-sec', '600'], { deps: { selfVersion: '0.11.0', installed: () => [{ kind: 'cache', path: CACHE_COPY, version: '0.12.0' }] } });
+  assert.deepEqual(b.line, { reason: 'timeout', why: 'plugin-updated', version: '0.12.0', cli: join(CACHE_COPY, 'lib', 'cli.mjs') });
   assert.ok(w2.clock.now - 1_800_000_000_000 >= UPDATE_MIN_RUN_MS && w2.clock.now - 1_800_000_000_000 < UPDATE_MIN_RUN_MS + 11 * MIN);
   // an equal or older copy is no update
   const w3 = world();
   const c = await runHome(w3, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '60'], { deps: { selfVersion: '0.11.0', installed: () => [{ kind: 'self', version: '0.11.0' }, { kind: 'cache', version: '0.10.2' }] } });
   assert.deepEqual(c.line, { reason: 'timeout' });
 });
+
+test('plugin-updated exits at most once per newer copy: a second wait against the same copy keeps waiting, a still newer copy exits again', async () => {
+  const w = world();
+  const copy = { kind: 'cache', path: CACHE_COPY, version: '0.12.0' };
+  const deps = { selfVersion: '0.11.0', installed: () => [copy] };
+  const first = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600'], { deps });
+  assert.equal(first.line.why, 'plugin-updated');
+  assert.deepEqual(readUpdateSeen(w.ctx), [`${CACHE_COPY}@0.12.0`], 'remembered by path and version');
+  // the re-arm came from the same stale root: the same copy is ahead again, and the waiter keeps waiting this time
+  const t1 = w.clock.now;
+  const second = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '120'], { deps });
+  assert.deepEqual(second.line, { reason: 'timeout' }, 'no second plugin-updated exit for the same copy');
+  assert.equal(w.clock.now - t1, 120 * MIN, 'it ran its whole limit');
+  // an unrelated copy that is also ahead (another account\'s app copy) is a different key
+  const desk = { kind: 'desktop', path: join(tmpdir(), 'ss-fixture-rpm', 'a', 'o', 'session-sync'), version: '0.12.0' };
+  const third = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '120'], { deps: { ...deps, installed: () => [copy, desk] } });
+  assert.deepEqual(third.line, { reason: 'timeout' }, 'same version, the cache copy still wins the tie: the same key');
+  // a newer version is announced once more
+  const fourth = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600'], { deps: { ...deps, installed: () => [copy, { ...copy, version: '0.12.1' }] } });
+  assert.equal(fourth.line.why, 'plugin-updated');
+  assert.equal(fourth.line.version, '0.12.1');
+  assert.equal(readUpdateSeen(w.ctx).length, 2);
+});
+
+test('newerCopy: the highest version wins, a tie goes to this copy, then the cache, then the desktop copy; cliOfCopy points at lib/cli.mjs', () => {
+  const copies = [{ kind: 'desktop', path: '/d', version: '0.12.0' }, { kind: 'cache', path: '/c', version: '0.12.0' }, { kind: 'cache', path: '/old', version: '0.11.5' }];
+  assert.equal(newerCopy(copies, '0.11.0', UPDATE_MIN_RUN_MS).path, '/c');
+  assert.equal(newerCopy(copies, '0.11.0', 0), null, 'another copy: not before the minimum run');
+  assert.equal(newerCopy([...copies, { kind: 'self', path: '/s', version: '0.12.0' }], '0.11.0', 0).path, '/s', 'this copy changed on disk: at once, and first in a tie');
+  assert.equal(newerCopy([{ kind: 'cache', path: '/c', version: '0.12.0' }], null, 1e12), null);
+  assert.equal(cliOfCopy({ path: join('x', 'y') }), join('x', 'y', 'lib', 'cli.mjs'));
+});
+
+test('config.json is reloaded when it changes: comments.relay turned on reaches a running waiter; an unchanged file is not read again', async () => {
+  const w = world();
+  const reg = readRegistry(w.ctx);
+  addWatch(reg, { id: 'JkViLsWhDDhVg5HVK2q3Dt', cliId: SID, now: w.clock.now });
+  writeRegistry(w.ctx, reg);
+  const relayOff = { ...CFG, comments: { relay: false } };
+  let loads = 0; let polls = 0;
+  const sleep = async (ms) => { polls++; w.clock.advance(ms); if (polls === 3) saveConfig({ comments: { relay: true } }); };
+  try {
+    unlinkQuiet(CONFIG_FILE);
+    const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60', '--max-min', '60'], { cfg: relayOff, deps: { sleep, loadConfig: () => { loads++; return { ...CFG, comments: { relay: true } }; } } });
+    assert.equal(r.line.reason, 'new', 'the entry is due and relay is now on');
+    assert.deepEqual(r.line.items.map((i) => i.kind), ['comments-due']);
+    assert.equal(polls, 3, 'relay was off for three polls, then the changed file was read on the next one');
+    assert.equal(loads, 1, 'read once, for the one change');
+  } finally { unlinkQuiet(CONFIG_FILE); }
+  // a reload that throws keeps the old settings and the wait goes on
+  const w2 = world();
+  const reg2 = readRegistry(w2.ctx);
+  addWatch(reg2, { id: 'JkViLsWhDDhVg5HVK2q3Dt', cliId: SID, now: w2.clock.now });
+  writeRegistry(w2.ctx, reg2);
+  let n = 0;
+  try {
+    const r2 = await runHome(w2, 'wait', ['--session', SID, '--poll-sec', '60', '--max-min', '10'], { cfg: relayOff, deps: { sleep: async (ms) => { n++; w2.clock.advance(ms); if (n === 2) saveConfig({ comments: { relay: true } }); }, loadConfig: () => { throw new Error('unreadable'); } } });
+    assert.deepEqual(r2.line, { reason: 'timeout' }, 'the failed reload left relay off');
+  } finally { unlinkQuiet(CONFIG_FILE); }
+});
+const unlinkQuiet = (p) => { try { unlinkSync(p); } catch { /* none */ } };
 
 test('pluginUpdated and installedCopies: newer only, no version no signal, never throws', () => {
   assert.equal(pluginUpdated([{ kind: 'self', version: '0.11.1' }], '0.11.0', 0), true);
@@ -164,7 +236,7 @@ test('--ack keys acks before the first poll, so the item does not wake the waite
   assert.equal(r4.line.reason, 'new', '--ack with no keys acks nothing');
 });
 
-test('--ack also runs when the waiter then exits already-running or moved', () => {
+test('--ack runs when the waiter then exits already-running, and not at all in a session that is not the home (moved)', () => {
   const w = cworld({ accounts: 1, config: { accountLink: 'off', home: { routing: true } } });
   const run = (args) => { const r = w.run(['home', ...args], NO_ENV); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout.trim().split('\n').pop()); };
   assert.equal(w.run(['home', 'set', '--session', SID], NO_ENV).status, 0);
@@ -173,8 +245,12 @@ test('--ack also runs when the waiter then exits already-running or moved', () =
   writeFileSync(join(w.acc, 'home-alive.json'), JSON.stringify({ cliSessionId: SID, pid: process.pid, at: Date.now(), pollSec: 60 }));
   assert.deepEqual(run(['wait', '--session', SID, '--poll-sec', '0.1', '--max-min', '1', '--ack', GOLIVE_KEY]), { reason: 'already-running', pid: process.pid });
   assert.deepEqual(JSON.parse(readFileSync(join(w.acc, 'home-ack.json'), 'utf8')).keys, [GOLIVE_KEY], 'acked although it exited already-running');
+  assert.equal(JSON.parse(readFileSync(join(w.acc, 'home-alive.json'), 'utf8')).pid, process.pid, 'the live waiter\'s heartbeat is left alone');
   unlinkSync(join(w.acc, 'home-alive.json'));
+  unlinkSync(join(w.acc, 'home-ack.json'));
   assert.equal(run(['wait', '--session', OTHER, '--poll-sec', '0.1', '--max-min', '1', '--ack', 'all']).reason, 'moved');
+  assert.equal(existsSync(join(w.acc, 'home-ack.json')), false, 'a session that is not the home acknowledges nothing');
+  assert.equal(readAck(w.ctx ?? { acc: w.acc, now: () => Date.now() }).keys.length, 0);
 });
 
 test('--check: the new exit carries the check object and takes the same claims as home check', async () => {
@@ -230,6 +306,27 @@ test('home run: sets the home, prints the items and the re-arm line; starts no p
   // the module starts nothing: no child_process import
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'home', 'cmd.mjs'), 'utf8');
   assert.equal(/child_process|\bspawn\(|\bexec\(|\bfork\(/.test(src), false);
+});
+
+test('home run: says when it replaces a live home that has a waiter, and re-arms from the newest installed copy or --cli', async () => {
+  const w = world({ home: false });
+  writeHome(w.ctx, { cliSessionId: OTHER, localId: null, title: 'Old home', setAt: w.clock.now });
+  writeFileSync(join(w.acc, 'home-alive.json'), JSON.stringify({ cliSessionId: OTHER, pid: process.pid, at: w.clock.now, pollSec: 60 }));
+  const newest = join(w.root, 'newest');
+  mkdirSync(join(newest, 'lib'), { recursive: true });
+  writeFileSync(join(newest, 'lib', 'cli.mjs'), '');
+  const r = await runHome(w, 'run', ['--session', SID], { deps: { selfVersion: '0.11.0', installed: () => [{ kind: 'cache', path: newest, version: '0.12.0' }] } });
+  assert.match(r.text, /It replaces "Old home"( which is still live| and|,)/, 'never silent');
+  assert.match(r.text, /has a waiter running \(that waiter exits as moved\)/);
+  assert.match(r.text, new RegExp(`node ".*newest.lib.cli\\.mjs" home wait --session `), 'the re-arm line comes from the newest copy');
+  const w2 = world();
+  const given = join(w2.root, 'given'); mkdirSync(join(given, 'lib'), { recursive: true }); writeFileSync(join(given, 'lib', 'cli.mjs'), '');
+  const j = await runHome(w2, 'run', ['--session', SID, '--cli', join(given, 'lib', 'cli.mjs'), '--json'], { deps: { selfVersion: '0.11.0', installed: () => [] } });
+  assert.equal(j.line.rearm.cli, join(given, 'lib', 'cli.mjs'));
+  assert.ok(j.line.rearm.command.includes(join(given, 'lib', 'cli.mjs')));
+  const bad = await runHome(world(), 'run', ['--session', SID, '--cli', join(w2.root, 'nope', 'cli.mjs'), '--json']);
+  assert.match(bad.line.rearm.cli, /lib.cli\.mjs$/);
+  assert.equal(bad.line.rearm.cli.includes('nope'), false, 'a --cli that does not exist is ignored');
 });
 
 test('home run: prints "running" and no re-arm when a waiter is alive; no items: a re-arm without --ack', async () => {

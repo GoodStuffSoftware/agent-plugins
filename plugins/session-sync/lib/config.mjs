@@ -172,7 +172,10 @@ export function commentsSettings(cfg = {}) {
 
 /**
  * The home chat (0.6.0, lib/home/*): `routing` (default true; false = legacy, every session is told what is waiting as before), `pollSec` (default 60,
- * 1-600: how often `home wait` looks; the waiter counts as running for 3 polls, at least 3 minutes) and `waitMaxMin` (default 480, 1-1440: how long one `home wait` runs). A bad value falls back to the default.
+ * 1-600: how often `home wait` looks; the waiter counts as running for 3 polls, at least 3 minutes) and `waitMaxMin` (1-1440; default 480). Since 0.11.0 the default 480
+ * means NO timeout exit: a `home wait` runs until something new appears, up to its 7-day life cap. Any other value in range (or `--max-min <n>`) makes it exit `timeout` after
+ * that many minutes; for exactly 480 minutes pass `--max-min 480` (a configured 480 cannot be told from the default). A running waiter re-reads this file when it changes,
+ * except `pollSec` and `waitMaxMin`, which apply at its next start. A bad value falls back to the default.
  */
 export const HOME_DEFAULTS = Object.freeze({ routing: true, pollSec: 60, waitMaxMin: 480 });
 export function homeSettings(cfg = {}) {
