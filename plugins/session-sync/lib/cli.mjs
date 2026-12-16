@@ -1165,19 +1165,15 @@ async function cliProfileCommand(ctx, args) {
   return 2;
 }
 
-/**
- * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
- * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
- * --done marks the switch done: no more nudges for it.
- */
-/**
- * 0.5.30: the connectors the calling session USES (its own transcript's tool_use names, connuse.mjs), by the names the sets know them by. The session id comes
- * from `--session <cliSessionId>` (the nudge passes it) or the CLAUDE_CODE_SESSION_ID / CLAUDE_SESSION_ID environment variable; no id or no transcript: known false.
- */
+/** 0.11.0: the cli session id from `--session <id>` or the CLAUDE_CODE_SESSION_ID / CLAUDE_SESSION_ID environment variable (lower case; "" when there is none). */
 function sessionIdOf(args, env = process.env) {
   const i = args.indexOf('--session');
   return String((i >= 0 ? args[i + 1] : env.CLAUDE_CODE_SESSION_ID ?? env.CLAUDE_SESSION_ID) ?? '').toLowerCase();
 }
+/**
+ * 0.5.30: the connectors the calling session USES (its own transcript's tool_use names, connuse.mjs), by the names the sets know them by. The session id comes
+ * from `--session <cliSessionId>` (the nudge passes it) or the CLAUDE_CODE_SESSION_ID / CLAUDE_SESSION_ID environment variable; no id or no transcript: known false.
+ */
 function sessionUsedConnectors(ctx, args, env = process.env) {
   const sid = sessionIdOf(args, env);
   const none = { known: false, session: null, names: [] };
@@ -1191,6 +1187,11 @@ function sessionUsedConnectors(ctx, args, env = process.env) {
   } catch { return none; }
 }
 
+/**
+ * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
+ * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
+ * --done marks the switch done: no more nudges for it. `--apply` (0.11.0): afterSwitchApply below.
+ */
 async function afterSwitchCommand(ctx, args) {
   const usedConnectors = sessionUsedConnectors(ctx, args);
   const rep = await buildReport(ctx, { live: true, busUrls: loadConfig().connectorParity.busUrls });
@@ -1207,7 +1208,7 @@ async function afterSwitchCommand(ctx, args) {
     ...(s.artifacts?.pending > 0 ? ['The artifact queue has pending entries: hand off to the share-artifacts skill.'] : []),
     'When done, run `accounts after-switch --done` to mark this switch done.',
   ];
-  if (args.includes('--apply')) return afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore });
+  if (args.includes('--apply')) return afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark, sessionSteps });
   const lines = [...formatReport(rep)];
   lines.push(usedConnectors.known ? `this session uses: ${usedConnectors.names.length ? usedConnectors.names.join(', ') : 'no connector'}` : 'this session\'s used connectors are not known (no session id or transcript): name no missing connector');
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
@@ -1222,7 +1223,7 @@ async function afterSwitchCommand(ctx, args) {
  * same lock, backup and verify; no rc-sweep), the reconnect evidence for the session, the `next` list and the digest. The switch is marked done only when `next`
  * holds no connector-check, restore-connectors or share-artifacts entry and no step returned an error. The digest is digestLines (one source for text, JSON, home item).
  */
-async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore }) {
+async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark = false, sessionSteps = [] }) {
   const cfg = loadConfig();
   const sid = sessionIdOf(args);
   const apply = rep ? await applyAfterSwitch(ctx, rep, { cfg }) : { mirror: { ran: false, ok: true, plugins: [], after: [] } };
@@ -1230,16 +1231,20 @@ async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore }) 
   let local = []; try { local = Object.keys(readLocalRecord(ctx).entries); } catch { /* none known */ }
   const next = nextSteps(rep, { used: usedConnectors, evidence, sid, local });
   const digest = digestLines(rep, { used: usedConnectors, evidence, apply });
-  const open = next.some((n) => OPEN_KINDS.includes(n.kind)) || reportHasError(rep);
-  const markedDone = !!rep && !open && !doneBefore;
+  // an early report (the connector sets may not have settled) or an unknown restore parity (no captured set to compare) is not a finished check: never auto-marked done
+  const hold = !rep ? null : rep.stage !== 'final' ? 'early' : rep.steps?.restore?.known !== true ? 'restore-unknown' : null;
+  const open = next.some((n) => OPEN_KINDS.includes(n.kind)) || reportHasError(rep) || !!hold;
+  const markedDone = !!rep && !open && !doneBefore && !mark;
   if (markedDone) markAfterSwitchDone(ctx.acc, rep.sw);
-  const done = !!doneBefore || markedDone;
+  const done = !!doneBefore || mark || markedDone;   // `--done` (the caller's own word) was written before this ran
   const lines = [...digest];
   next.forEach((n, i) => lines.push(`${i + 1}. [${n.kind}] ${n.why}${n.how ? `\n   ${n.how.split('\n').join('\n   ')}` : ''}`));
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
+  else if (mark) lines.push('marked done: no more nudges for this switch');
   else if (markedDone) lines.push('marked done: no more nudges for this switch');
+  else if (hold && rep) lines.push(hold === 'early' ? 'not marked done: the report is still early (the connector sets may not have settled); run accounts after-switch --apply again in a few minutes' : 'not marked done: the restore parity is not known yet (no captured connector set to compare); run accounts after-switch --apply again later, or --done when handled');
   else if (rep) lines.push('run accounts after-switch --done when these are handled');
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, usedConnectors, apply, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, markedDone }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, apply, hold, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, markedDone: markedDone || mark }, lines);
   return 0;
 }
 
@@ -1843,7 +1848,7 @@ if (cmd === 'config') {
     const lo = key === 'comments.batchAheadMin' ? 0 : 1;
     const max = key === 'comments.batchAheadMin' ? 240 : 1440;
     const n = Number(value);
-    if (value === '' || !Number.isInteger(n) || n < lo || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from ${lo} to ${max}.`); process.exit(2); }
+    if (String(value).trim() === '' || !Number.isInteger(n) || n < lo || n > max) { console.error(`"${value}" is not a valid ${key}: use a whole number from ${lo} to ${max}.`); process.exit(2); }
     saveConfig({ comments: { [key.slice(9)]: n } });
     log(`config: ${key} -> ${n}`);
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));

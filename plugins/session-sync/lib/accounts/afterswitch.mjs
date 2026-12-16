@@ -13,7 +13,7 @@
  */
 
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
-import { newestSwitchMs, afterSwitchDoneAt } from './restore-due.mjs';
+import { newestSwitchMs, afterSwitchDoneAt, reconnectStartFilter } from './restore-due.mjs';
 import { restorePlan, readSets, readStaleMarker, SETTLE_MS } from './connsets.mjs';
 import { readRecord as readLocal } from './localentries.mjs';
 import { readSweepDone } from './rclinks.mjs';
@@ -23,7 +23,7 @@ import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mj
 import { signedInNow } from './appstate.mjs';
 import { loadConfig } from '../config.mjs';
 import { planPlugins } from './pluginmirror.mjs';
-import { reconnectInstruction, expectedFor, usedExpected } from './connrestore.mjs';
+import { reconnectInstruction, expectedFor, usedExpected, RECONNECT_WINDOW_MS } from './connrestore.mjs';
 
 export const postSwitchFile = (ctx) => accPath(ctx, 'post-switch.json');
 /** The final report waits this long past the sign-in's settle time (the connector set of a new sign-in lands in steps). */
@@ -164,7 +164,8 @@ export function digestLines(rep, o = {}) {
   const out = [`Switch: ${rep.from ?? '?'} -> ${rep.to ?? '?'}, ${hhmm(rep.sw)}.`];
   const used = o.used ?? { known: false };
   const reasons = o.evidence?.reasons ?? [];
-  const sess = !used.known ? 'not known' : reasons.length && (used.names?.length || o.evidence?.suspects?.length) ? `check: ${nameList(o.evidence?.suspects?.length ? o.evidence.suspects : used.names)}` : 'ok';
+  // evidence null (no session id, or the check is switched off) means nothing was evaluated: "not checked", never "ok"
+  const sess = !used.known ? 'not known' : !o.evidence || o.evidence.source === 'disabled' ? 'not checked' : reasons.length && (used.names?.length || o.evidence?.suspects?.length) ? `check: ${nameList(o.evidence?.suspects?.length ? o.evidence.suspects : used.names)}` : 'ok';
   const par = !s.restore?.known ? 'unknown' : s.restore.parity ? 'level' : `${s.restore.missing?.length ?? 0} to add`;
   out.push(`Connectors: this session ${sess}; restore parity ${par}.`);
   const needs = [
@@ -176,9 +177,12 @@ export function digestLines(rep, o = {}) {
   out.push(`Needs you: ${needs.length ? nameList(needs, 4) : 'nothing'}.`);
   const behind = o.apply?.mirror?.after ?? s.plugins?.behind ?? [];
   const gaps = s.plugins?.gaps ?? [];
-  if (gaps.length || behind.length) {
+  const mfail = !!o.apply?.mirror?.ran && !o.apply.mirror.ok;
+  const mdone = !!o.apply?.mirror?.ran && !!o.apply.mirror.ok && (o.apply.mirror.plugins?.length ?? 0) > 0;
+  if (gaps.length || behind.length || mfail || mdone) {
     const bits = [];
     if (o.apply?.mirror?.ran && o.apply.mirror.ok) bits.push(`${o.apply.mirror.plugins?.length ?? 0} copy(ies) mirrored`);
+    if (mfail) bits.push('mirror failed (the waiter retries; or run accounts plugins mirror)');
     if (behind.length) bits.push(`${behind.length} copy(ies) behind${s.plugins?.mirror === false ? ' (mirror off)' : ''}`);
     if (gaps.length) bits.push(`${gaps.length} plugin gap(s): ${nameList(gaps.map((g) => g.plugin), 3)}`);
     out.push(`Plugins: ${bits.join('; ')}.`);
@@ -204,7 +208,7 @@ export function nextSteps(rep, o = {}) {
   if (ev?.reasons?.length && o.used?.known && (o.used.names?.length || ev.suspects?.length)) {
     const names = o.used.names?.length ? o.used.names : ev.suspects;
     out.push({ kind: 'connector-check', why: `this session uses ${nameList(names)}; reasons: ${nameList(ev.reasons)}`,
-      how: reconnectInstruction({ expected: names, partial: ev.reasons.includes('partial-set'), local: o.local ?? [], sid: o.sid ?? '', cli: o.cli, suspects: ev.suspects ?? [], reasons: ev.reasons, chronic: ev.chronic ?? [] }) });
+      how: reconnectInstruction({ expected: o.used.names ?? [], partial: ev.reasons.includes('partial-set'), local: o.local ?? [], sid: o.sid ?? '', cli: o.cli, suspects: ev.suspects ?? [], reasons: ev.reasons, chronic: ev.chronic ?? [] }) });
   }
   if (s.restore?.known && s.restore.parity === false) out.push({ kind: 'restore-connectors', why: `${s.restore.missing?.length ?? 0} connector(s) to add: ${nameList(s.restore.missing)}`, how: 'hand off to the restore-connectors skill (accounts connectors --restore-plan)' });
   if (s.artifacts?.pending > 0) out.push({ kind: 'share-artifacts', why: `${s.artifacts.pending} artifact(s) pending`, how: 'hand off to the share-artifacts skill' });
@@ -243,18 +247,25 @@ export async function applyAfterSwitch(ctx, rep, o = {}) {
 /**
  * The reconnect evidence for the calling session, from the same gate the hook uses (reconnect-gate.mjs), for `--session`. null without a session id.
  * `connectorParity.reconnectGate: 'always'` lists the check whenever the session uses a connector. Never throws: a failure is the reason `unknown` (fail open).
+ * It asks only the sessions the hook would ask (0.11.0): no reasons (source `disabled`) when `connectorParity.enabled` or `reconnectAfterSwitch` is false, and none
+ * (source `filtered`, `filter` = the reason) for a session the hook's own pre-filters skip (reconnectStartFilter: record found and interactive, started before the
+ * switch or within RECONNECT_WINDOW_MS after it).
  * o: { sid (cli session id), cfg, now, logDir (tests) }.
  */
 export async function sessionEvidence(ctx, o = {}) {
   const sid = String(o.sid ?? '').toLowerCase();
   if (!/^[0-9a-f-]{36}$/.test(sid)) return null;
   const cfg = o.cfg ?? loadConfig();
+  const cp = cfg.connectorParity;
+  if (cp?.enabled === false || cp?.reconnectAfterSwitch === false) return { reasons: [], suspects: [], chronic: [], source: 'disabled' };
   try {
     const sw = newestSwitchMs(ctx.acc);
     const active = String(signedInNow(ctx) ?? '').toLowerCase();
     if (!sw || !active) return { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' };
-    const { recordForCliSession, findTranscript, defaultProjects } = await import('./rcrestore.mjs');
+    const { recordForCliSession, findTranscript, defaultProjects, interactiveSession } = await import('./rcrestore.mjs');
     const found = recordForCliSession(ctx, active, sid);
+    const pre = reconnectStartFilter(found, !!found && interactiveSession(found.rec), sw, RECONNECT_WINDOW_MS);
+    if (!pre.ok) return { reasons: [], suspects: [], chronic: [], source: 'filtered', filter: pre.reason };
     const transcript = o.transcript ?? (found ? findTranscript(o.projects ?? defaultProjects(), found.rec) : null);
     const exp = expectedFor(ctx, active, undefined);
     const used = exp.names.length ? await usedExpected(ctx, exp, transcript, found?.rec) : [];

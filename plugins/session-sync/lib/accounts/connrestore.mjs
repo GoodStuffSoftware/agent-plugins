@@ -27,7 +27,7 @@ import { accPath } from './state.mjs';
 import { withSetsLock, readSets, writeSets, readWaivers, diffSets, connectorKey, connectorIndex, entriesOf, restoreInfo, normRestore, resolveWaiverAccount } from './connsets.mjs';
 import { usedToolIds, usedNames } from './connuse.mjs';
 import { switchHistory } from './rclinks.mjs';
-import { dueKey, writeRestoreQuiet, newestSwitchMs, writeReconnectMarker, readReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
+import { dueKey, writeRestoreQuiet, newestSwitchMs, reconnectStartFilter, writeReconnectMarker, readReconnectMarker, pruneReconnectMarkers } from './restore-due.mjs';
 import { CLAIM_MS, QUEUE_DIR, takeClaim, readShareState, emailOf, activeAccount } from '../artifacts.mjs';
 
 /** A session the app does not list as interactive is not asked again for this long (the artifacts rule). */
@@ -368,16 +368,14 @@ export async function reconnectCheck(o = {}) {
   if (!sh.current || sh.at !== sw) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now + RECONNECT_RETRY_MS, now); return { act: false, reason: 'switch-unrecorded' }; }   // the app's account is not the newest entry: try again once it is recorded
   const { recordForCliSession, interactiveSession } = await import('./rcrestore.mjs');
   const found = recordForCliSession(ctx, active, sid);
-  if (!found || !interactiveSession(found.rec)) {
+  const pre = reconnectStartFilter(found, !!found && interactiveSession(found.rec), sw, RECONNECT_WINDOW_MS);   // 0.11.0: one filter, shared with `accounts after-switch --apply`
+  if (!pre.ok && pre.reason === 'not-interactive') {
     // not found: retry every 5 minutes while a new session's record may still appear (the window), then for good
     const late = now > sw + RECONNECT_WINDOW_MS + RECONNECT_RETRY_MS;
     writeReconnectMarker(ctx.acc, sid, sw, 'skip', late ? null : now + RECONNECT_RETRY_MS, now);
     return { act: false, reason: 'not-interactive' };
   }
-  const c = found.rec.createdAt;
-  const started = typeof c === 'number' ? c : Date.parse(c ?? '');
-  if (!Number.isFinite(started)) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'start-unknown' }; }
-  if (started > sw + RECONNECT_WINDOW_MS) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: 'started-later' }; }
+  if (!pre.ok) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', null, now); return { act: false, reason: pre.reason }; }
   pruneReconnectMarkers(ctx.acc);
   // 0.5.26: the list is computed BEFORE the marker is written (0.5.24 wrote "asked" first and a short-lived gate then left the comparison out for good).
   // With no list yet the marker says so (nolist) and is re-asked once the list exists; it holds 5 minutes at a time, and for good an hour after the switch.

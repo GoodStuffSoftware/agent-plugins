@@ -26,7 +26,7 @@ import { accPath, loadState } from '../accounts/state.mjs';
 import { listFolders, accountsOf, groupOf, pendingPairs } from '../accounts/folders.mjs';
 import { lockfilePresent } from '../accounts/appstate.mjs';
 import { afterSwitchOpen } from '../accounts/restore-due.mjs';
-import { restorePeek, pluginCli } from '../accounts/connrestore.mjs';
+import { restorePeek } from '../accounts/connrestore.mjs';
 import { readPostSwitch, digestLines } from '../accounts/afterswitch.mjs';
 import { peekConnectorReport } from '../accounts/connectors.mjs';
 import { peekLocalEntryNotice } from '../accounts/localentries.mjs';
@@ -55,7 +55,7 @@ export const ITEM_ACTIONS = Object.freeze({
   'go-live': { command: null, skill: null, app: false, user: true, how: 'tell the user in one line (the text from `home check` has the wording)' },
   'link-ask': { command: 'accounts answer yes|no', skill: null, app: false, user: true, how: 'ask the user; answer only when they say so' },
   restart: { command: null, skill: null, app: false, user: true, how: 'tell the user in one line: Claude needs one restart' },
-  'session-report': { command: 'home report --session <sid>', skill: 'restore-connectors', app: true, user: false, how: 'repair the named connectors in reconnect mode; hard stops go to the user' },
+  'session-report': { command: null, skill: 'restore-connectors', app: true, user: false, how: 'repair the named connectors in reconnect mode; hard stops go to the user' },
   'comments-due': { command: 'comments list', skill: null, app: true, user: false, how: 'run the comment sweep; say nothing unless a send failed' },
 });
 
@@ -95,10 +95,10 @@ export function collectItems(ctx, o = {}) {
   if (parity) safe(() => {
     const sw = afterSwitchOpen(ctx.acc, now);
     if (!sw) return;
-    // 0.11.0: the summary is the digest (afterswitch.mjs digestLines) of the waiter's report for this switch; the command is the one `--apply` line
+    // 0.11.0: the summary is the digest (afterswitch.mjs digestLines) of the waiter's report for this switch; the command lives only in ITEM_ACTIONS (it needs the home's session id, which `home run` fills in)
     let summary = 'the post-switch check has not been run';
     try { const rep = readPostSwitch(ctx); if (rep && rep.sw === sw) summary = digestLines(rep).join(' '); } catch { /* the plain line */ }
-    add('after-switch', `after-switch:${sw}`, summary, false, { command: `node "${pluginCli()}" accounts after-switch --apply` });
+    add('after-switch', `after-switch:${sw}`, summary, false);
   });
   safe(() => {
     for (const e of peekArtifacts({ dir: join(S, 'artifact-queue'), stateDir: S, cfg, active, now })) {

@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, rmSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { digestLines, nextSteps, applyAfterSwitch, sessionEvidence, reportHasError, OPEN_KINDS, afterSwitchStep, readPostSwitch } from '../lib/accounts/afterswitch.mjs';
-import { reconnectSkippedCount, afterSwitchDoneFile, afterSwitchDoneAt } from '../lib/accounts/restore-due.mjs';
+import { reconnectStartFilter, reconnectSkippedCount, afterSwitchDoneFile, afterSwitchDoneAt } from '../lib/accounts/restore-due.mjs';
 import { collectItems, ITEM_ACTIONS } from '../lib/home/items.mjs';
 import { makeRoot, uuid, addFolder, putRecord, putTranscript } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds, A as CA, B as CB, OB as COB } from './fixtures/cliworld.mjs';
@@ -227,7 +227,7 @@ function evWorld({ log = true } = {}) {
   putRecord(folder.path, 1, { createdAt: iso(sw - 120 * MIN), remoteMcpServersConfig: [{ name: C2.name, url: C2.url, uuid: uuid('f', 2) }, { name: C1.name, url: C1.url, uuid: uuid('f', 1) }] });
   const tp = join(r.root, 'used.jsonl');
   writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: ['mcp__claude_ai_Gmail__search', 'mcp__plugin_discord_discord__reply'].map((name, i) => ({ type: 'tool_use', id: `t${i}`, name, input: {} })) } }) + '\n');
-  return { r, ctx: r.ctx, now, sw, logDir, sid: uuid('d', 1), transcript: tp, ev: (o = {}) => sessionEvidence(r.ctx, { sid: uuid('d', 1), cfg: {}, now, logDir, transcript: tp, ...o }) };
+  return { r, ctx: r.ctx, now, sw, logDir, folder, sid: uuid('d', 1), transcript: tp, ev: (o = {}) => sessionEvidence(r.ctx, { sid: uuid('d', 1), cfg: {}, now, logDir, transcript: tp, ...o }) };
 }
 
 test('sessionEvidence: no session id (or a malformed one) is null, so no connector-check can be listed', async () => {
@@ -258,8 +258,8 @@ test('sessionEvidence: gate always lists the check with the reason "always" when
 /* ------------------------------------------------------------------ the CLI, in a fixture home */
 
 /** A fixture home with two accounts, B signed in, a switch `switchedAgo` ago and B's connector set equal to A's (parity level) unless `parity` is false. */
-function cw({ parity = true, switchedAgo = 20 * MIN } = {}) {
-  const w = cworld({ config: { accountLink: 'off' }, accounts: 2, records: 1 });
+function cw({ parity = true, switchedAgo = 20 * MIN, config = {} } = {}) {
+  const w = cworld({ config: { accountLink: 'off', ...config }, accounts: 2, records: 1 });
   w.setApp({ running: true, signedIn: CB });
   mkdirSync(w.acc, { recursive: true });
   w.sw = Date.now() - switchedAgo;
@@ -315,6 +315,7 @@ test('parity false: next has restore-connectors, the switch is not marked done, 
   assert.match(j.next[0].why, /Drive/);
   assert.equal(j.markedDone, false);
   assert.equal(j.done, false);
+  assert.ok(j.sessionSteps.length >= 2, 'the 0.10.2 sessionSteps stay in the --apply JSON');
   assert.equal(w.done(), false);
   const r = w.apply();
   assert.match(r.stdout, /Connectors: this session not known; restore parity 1 to add\./);
@@ -385,6 +386,7 @@ test('connector-check only with evidence for --session: no --session, a clean lo
 test('--apply with the log folder off (the preload default) and a session: the reason is unknown and the check is listed (fail open)', () => {
   const w = cw();
   const sid = uuid('d', 3);
+  putRecord(w.fB.path, 3, { createdAt: iso(w.sw - 120 * MIN), remoteMcpServersConfig: [{ name: C1.name, url: C1.url, uuid: uuid('f', 1) }] });   // a record the hook would ask
   putTranscript(join(w.home, '.claude', 'projects'), 3, [`mcp__${uuid('f', 1)}__search`]);
   const j = w.json('--session', sid);
   assert.deepEqual(j.evidence.reasons, ['unknown']);
@@ -434,7 +436,6 @@ test('ready --no-fix reaches runReady as noFix: a behind-target copy is reported
   assert.ok(j.reasons.some((x) => x.code === 'behind-target'), JSON.stringify(j.reasons));
   assert.equal(j.autoRectify.reason, 'no-fix');
   assert.equal(j.autoRectify.ran, false);
-  assert.match(readFileSync(new URL('../lib/cli.mjs', import.meta.url), 'utf8'), /noFix: has\('--no-fix'\)/);
 });
 
 /* ------------------------------------------------------------------ config setters */
@@ -458,7 +459,7 @@ test('config comments.quietMaxPollMin (1 to 1440) and comments.batchAheadMin (0 
   assert.equal(shown().quietMaxPollMin, 240);
   assert.equal(shown().batchAheadMin, 15);
   for (const bad of ['0', '1441', '2.5', 'x', '']) assert.equal(w.run(['config', 'comments.quietMaxPollMin', bad]).status, 2, `quiet ${bad}`);
-  for (const bad of ['-1', '241', '2.5', 'x', '']) assert.equal(w.run(['config', 'comments.batchAheadMin', bad]).status, 2, `batch ${bad}`);
+  for (const bad of ['-1', '241', '2.5', 'x', '', ' ']) assert.equal(w.run(['config', 'comments.batchAheadMin', bad]).status, 2, `batch ${bad}`);
   const q = w.run(['config', 'comments.quietMaxPollMin', '600']);
   assert.equal(q.status, 0, q.stderr);
   assert.equal(JSON.parse(q.stdout)['comments.quietMaxPollMin'], 600);
@@ -507,14 +508,140 @@ test('the home after-switch item: summary is the digest of the waiter\'s report 
   const item = itemOf();
   assert.equal(item.summary, digestLines(rep).join(' '), 'one source: the digest');
   assert.match(item.summary, /restore parity 1 to add/);
-  assert.match(item.command, /accounts after-switch --apply$/);
+  assert.equal('command' in item, false, 'the command lives only in ITEM_ACTIONS: `home run` fills in the cli path and the home session id');
   assert.equal(item.key, `after-switch:${sw}`);
   // every kind of item has an action entry (the home skill's table is checked against these keys)
   const kinds = ['after-switch', 'artifacts', 'comments-due', 'connector-link', 'go-live', 'link-ask', 'local-entry', 'restart', 'restore-connectors', 'session-report', 'task-connectors'];
   assert.deepEqual(Object.keys(ITEM_ACTIONS).sort(), kinds);
   assert.ok(Object.isFrozen(ITEM_ACTIONS));
   assert.match(ITEM_ACTIONS['after-switch'].command, /^accounts after-switch --apply --session <sid>$/);
+  assert.equal(ITEM_ACTIONS['session-report'].command, null, 'the report is the reporting session\'s own command: `home run` has none to print for the home');
   for (const [k, v] of Object.entries(ITEM_ACTIONS)) assert.ok(v.how && typeof v.app === 'boolean' && typeof v.user === 'boolean', k);
+});
+
+/* ------------------------------------------------------------------ review fixes (L2 fix round) */
+
+test('connectorParity.reconnectAfterSwitch false (or enabled false): sessionEvidence returns no reasons even with a failing server in the log; the digest says not checked', async () => {
+  const w = evWorld();
+  writeLog(w.logDir, [noise(w.sw - 2 * HOUR), ccdLine(w.sw + MIN), failedToConnect(w.sw + 5 * MIN, DISCORD)]);
+  const later = w.now + 11 * MIN;
+  for (const cp of [{ reconnectAfterSwitch: false }, { enabled: false }]) {
+    const off = await w.ev({ cfg: { connectorParity: cp }, now: later });
+    assert.deepEqual(off.reasons, [], JSON.stringify(cp));
+    assert.equal(off.source, 'disabled');
+    const rep = cleanRep();
+    assert.deepEqual(nextSteps(rep, { used: { known: true, names: ['Gmail'] }, evidence: off }), []);
+    assert.match(digestLines(rep, { used: { known: true, names: ['Gmail'] }, evidence: off })[1], /this session not checked;/);
+  }
+  const on = await w.ev({ now: later });   // the control: the same log with the setting on
+  assert.ok(on.reasons.includes('server-failed'), JSON.stringify(on));
+});
+
+test('--apply with connectorParity.reconnectAfterSwitch false and a failing plugin server in the log: no connector-check, the switch is marked done', () => {
+  const w = cw({ config: { connectorParity: { reconnectAfterSwitch: false } } });
+  const sid = uuid('d', 2);
+  putRecord(w.fB.path, 2, { createdAt: iso(w.sw - 120 * MIN), remoteMcpServersConfig: [{ name: C1.name, url: C1.url, uuid: uuid('f', 1) }] });
+  putTranscript(join(w.home, '.claude', 'projects'), 2, [`mcp__${uuid('f', 1)}__search`, 'mcp__plugin_discord_discord__reply']);
+  const logDir = makeLogDir('apply-off');
+  writeLog(logDir, [noise(w.sw - 2 * HOUR), ccdLine(w.sw + MIN), failedToConnect(w.sw + 5 * MIN, DISCORD)]);
+  const r = w.run(['accounts', 'after-switch', '--apply', '--json', '--session', sid], { SESSION_SYNC_APP_LOG_DIR: logDir });
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  assert.deepEqual(j.evidence.reasons, []);
+  assert.deepEqual(j.next, []);
+  assert.equal(j.markedDone, true);
+  assert.ok(w.done());
+  assert.match(j.digest[1], /this session not checked;/);
+});
+
+test('sessionEvidence uses the hook\'s own pre-filters: a session that started after the window, or has no record for the active account, is not asked', async () => {
+  const w = evWorld();
+  writeLog(w.logDir, [noise(w.sw - 2 * HOUR), ccdLine(w.sw + MIN), failedToConnect(w.sw + 5 * MIN, DISCORD)]);
+  const later = w.now + 11 * MIN;
+  const late = uuid('d', 2); const early = uuid('d', 3); const inWindow = uuid('d', 4); const none = uuid('d', 9);
+  putRecord(w.folder.path, 2, { createdAt: iso(w.sw + 20 * MIN) });   // 10 minutes past RECONNECT_WINDOW_MS
+  putRecord(w.folder.path, 3, { createdAt: iso(w.sw - 600 * MIN) });
+  putRecord(w.folder.path, 4, { createdAt: iso(w.sw + 5 * MIN) });
+  const ev = (sid) => sessionEvidence(w.ctx, { sid, cfg: {}, now: later, logDir: w.logDir, transcript: w.transcript });
+  const l = await ev(late);
+  assert.deepEqual([l.reasons, l.source, l.filter], [[], 'filtered', 'started-later']);
+  const n = await ev(none);
+  assert.deepEqual([n.reasons, n.source, n.filter], [[], 'filtered', 'not-interactive'], 'no record in the active account: the hook calls that not-interactive');
+  assert.notEqual((await ev(early)).source, 'filtered', 'started before the switch: asked');
+  assert.notEqual((await ev(inWindow)).source, 'filtered', 'started within the window: asked');
+  // nothing is listed for a filtered session, whatever the log shows
+  assert.deepEqual(nextSteps(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: l }), []);
+  assert.equal(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: l })[1], 'Connectors: this session ok; restore parity level.');
+});
+
+test('the hook and sessionEvidence share one start filter (reconnectStartFilter)', () => {
+  const sw = 1_000_000; const W = 600_000;
+  const f = (created, interactive = true, found = true) => reconnectStartFilter(found ? { rec: { createdAt: created } } : null, interactive, sw, W);
+  assert.deepEqual(f(sw - 5), { ok: true, started: sw - 5 });
+  assert.equal(f(sw + W).ok, true, 'exactly at the window edge is still asked');
+  assert.equal(f(sw + W + 1).reason, 'started-later');
+  assert.equal(f(iso(sw + 1)).ok, true, 'an iso string is read too');
+  assert.equal(f('nonsense').reason, 'start-unknown');
+  assert.equal(f(sw, false).reason, 'not-interactive');
+  assert.equal(f(sw, true, false).reason, 'not-interactive');
+});
+
+test('--apply for a switch only 5 minutes old (report early): not marked done even with nothing open; says why; a later run marks it', () => {
+  const w = cw({ switchedAgo: 5 * MIN });
+  const j = w.json();
+  assert.equal(j.report.stage, 'early');
+  assert.deepEqual(j.next, []);
+  assert.equal(j.hold, 'early');
+  assert.equal(j.markedDone, false);
+  assert.equal(j.done, false);
+  assert.equal(w.done(), false);
+  assert.match(w.apply().stdout, /not marked done: the report is still early/);
+  const settled = cw({ switchedAgo: 20 * MIN });
+  assert.equal(settled.json().hold, null);
+  assert.ok(settled.done());
+});
+
+test('--apply when the restore parity is unknown (no other account has a captured set): not marked done, the text says so', () => {
+  const w = cw();
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [CB]: entry([{ ...C1, uuid: uuid('f', 1) }], { org: COB }) } }));
+  const j = w.json();
+  assert.equal(j.report.steps.restore.known, false);
+  assert.deepEqual(j.next, [], 'unknown parity adds no restore-connectors entry');
+  assert.equal(j.hold, 'restore-unknown');
+  assert.equal(j.markedDone, false);
+  assert.equal(w.done(), false);
+  assert.match(j.digest[1], /restore parity unknown\./);
+  assert.match(w.apply().stdout, /not marked done: the restore parity is not known yet/);
+});
+
+test('--apply --done: the caller\'s own mark counts (done true, markedDone true, no "run --done" hint), also with an open entry', () => {
+  const w = cw({ parity: false });
+  const j = w.json('--done');
+  assert.deepEqual(j.next.map((n) => n.kind), ['restore-connectors'], 'the entry is still listed');
+  assert.equal(j.done, true);
+  assert.equal(j.markedDone, true);
+  assert.ok(w.done());
+  assert.match(w.run(['accounts', 'after-switch', '--apply', '--done']).stdout, /already marked done|marked done/);
+  assert.doesNotMatch(w.run(['accounts', 'after-switch', '--apply', '--done']).stdout, /run accounts after-switch --done when these are handled/);
+});
+
+test('digest: a failed mirror is shown; a mirror that fixed everything still shows what it mirrored; without evidence a known session reads not checked', () => {
+  const rep = withSteps({ plugins: { accounts: 1, behind: ['a in 1'], mirror: true, gaps: [] } });
+  const failed = digestLines(rep, { apply: { mirror: { ran: true, ok: false, plugins: [], after: ['a in 1'], error: 'rename failed' } } });
+  assert.ok(failed.some((l) => /^Plugins: mirror failed/.test(l) || /mirror failed/.test(l)), failed.join('\n'));
+  const fixed = digestLines(cleanRep(), { apply: { mirror: { ran: true, ok: true, plugins: ['a in 1'], after: [] } } });
+  assert.ok(fixed.includes('Plugins: 1 copy(ies) mirrored.'), fixed.join('\n'));
+  assert.match(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] } })[1], /this session not checked;/);
+  assert.match(digestLines(cleanRep(), { used: { known: true, names: ['Gmail'] }, evidence: { reasons: [], suspects: [], chronic: [] } })[1], /this session ok;/);
+});
+
+test('connector-check for a session that uses only a plugin server: the suspect is named as a suspect, never as a connector this account should have', () => {
+  const n = nextSteps(cleanRep(), { used: { known: true, names: [] }, evidence: { reasons: ['server-failed'], suspects: [DISCORD], chronic: [] }, sid: uuid('d', 1) });
+  assert.deepEqual(n.map((x) => x.kind), ['connector-check']);
+  assert.match(n[0].why, /plugin:discord:discord/);
+  assert.match(n[0].how, /Suspect connectors for this session: plugin:discord:discord/);
+  assert.doesNotMatch(n[0].how, /should have: plugin:discord/);
+  assert.doesNotMatch(n[0].how, /discord[^\n]*one click on this session/);
 });
 
 /* ------------------------------------------------------------------ hygiene */

@@ -54,6 +54,21 @@ export function newestSwitchMs(acc) {
   } catch { return 0; }
 }
 
+/**
+ * 0.11.0: the hook's own pre-filters for the post-switch connector check, in one place (connrestore.mjs reconnectCheck and afterswitch.mjs sessionEvidence both call it):
+ * the session's record must be found and interactive, and it must have started before the switch or within `windowMs` after it. Pure.
+ * found: recordForCliSession's result or null; interactive: whether that record is an interactive session (the caller decides: it needs rcrestore.mjs).
+ * @returns {{ok:true, started:number}|{ok:false, reason:'not-interactive'|'start-unknown'|'started-later'}}
+ */
+export function reconnectStartFilter(found, interactive, sw, windowMs) {
+  if (!found || !interactive) return { ok: false, reason: 'not-interactive' };
+  const c = found.rec?.createdAt;
+  const started = typeof c === 'number' ? c : Date.parse(c ?? '');
+  if (!Number.isFinite(started)) return { ok: false, reason: 'start-unknown' };
+  if (started > sw + windowMs) return { ok: false, reason: 'started-later' };
+  return { ok: true, started };
+}
+
 /** True when this session has nothing to be asked for the newest switch (no switch recorded, or a marker already says asked / not due). Never throws; any doubt is "not quiet". */
 export function reconnectQuiet(acc, sid, now = Date.now()) {
   try {
