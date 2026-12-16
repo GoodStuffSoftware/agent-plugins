@@ -49,7 +49,7 @@ function world({ switchedAgo = 60 * MIN } = {}) {
   // 0.5.30: only connectors the session's own transcript calls are named; the default transcript calls both
   w.transcript = join(r.root, 'used-both.jsonl');
   writeFileSync(w.transcript, assistantLine(['mcp__claude_ai_Gmail__search', 'mcp__claude_ai_Drive__list']));
-  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: {}, active: B, sessionKey: sid, now: w.now, transcript: w.transcript, ...o });
+  w.check = (sid, o = {}) => reconnectCheck({ ctx: r.ctx, cfg: { connectorParity: { reconnectGate: 'always' } }, active: B, sessionKey: sid, now: w.now, transcript: w.transcript, ...o });
   return w;
 }
 
@@ -224,7 +224,7 @@ test('combined: when the restore wake is due too, the hook sends one instruction
 });
 
 test('hook: a due session gets one additionalContext once; the second prompt prints nothing; config off prints nothing; slash prompt prints nothing', () => {
-  const w = cworld({ config: { accountLink: 'off' }, accounts: 2, records: 1 });
+  const w = cworld({ config: { accountLink: 'off', connectorParity: { reconnectGate: 'always' } }, accounts: 2, records: 1 });
   const now = Date.now();
   const sw = now - 30 * MIN;
   const home = w.home;

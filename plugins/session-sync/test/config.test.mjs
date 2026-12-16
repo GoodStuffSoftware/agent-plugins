@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS } from '../lib/config.mjs';
+import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS, commentsSettings, COMMENTS_DEFAULTS } from '../lib/config.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
 test.after(() => cleanupWorlds());
@@ -157,4 +157,25 @@ test('cli: config connectorParity.enabled needs a value (leaving it out must not
   assert.equal(w.run(['config', 'connectorParity.enabled', 'maybe']).status, 2, 'not a boolean word');
   assert.equal(readFileSync(file, 'utf8'), before, 'a refused call changes nothing');
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).connectorParity, undefined);
+});
+
+/* ------------------------------------------------------------------ 0.11.0: reconnectGate and the quiet comment keys */
+
+test('connectorParity.reconnectGate: evidence by default; always is accepted (any case); anything else falls back', () => {
+  assert.equal(connectorParitySettings({}).reconnectGate, 'evidence');
+  assert.equal(connectorParitySettings({ connectorParity: { reconnectGate: 'always' } }).reconnectGate, 'always');
+  assert.equal(connectorParitySettings({ connectorParity: { reconnectGate: ' Always ' } }).reconnectGate, 'always');
+  for (const bad of ['never', '', 5, null, true]) assert.equal(connectorParitySettings({ connectorParity: { reconnectGate: bad } }).reconnectGate, 'evidence', String(bad));
+});
+
+test('comments.quietMaxPollMin and batchAheadMin: defaults 240 and 15, range checks, quiet ceiling never below maxPollMin', () => {
+  assert.deepEqual(commentsSettings({}), { relay: true, pollMin: 10, maxPollMin: 60, quietMaxPollMin: 240, batchAheadMin: 15 });
+  assert.deepEqual({ ...COMMENTS_DEFAULTS }, { relay: true, pollMin: 10, maxPollMin: 60, quietMaxPollMin: 240, batchAheadMin: 15 });
+  assert.equal(commentsSettings({ comments: { quietMaxPollMin: 600 } }).quietMaxPollMin, 600);
+  assert.equal(commentsSettings({ comments: { quietMaxPollMin: 30 } }).quietMaxPollMin, 60, 'never below maxPollMin');
+  assert.equal(commentsSettings({ comments: { maxPollMin: 300 } }).quietMaxPollMin, 300);
+  for (const bad of [0, 1441, 1.5, 'x', null]) assert.equal(commentsSettings({ comments: { quietMaxPollMin: bad } }).quietMaxPollMin, 240, `quiet ${bad}`);
+  assert.equal(commentsSettings({ comments: { batchAheadMin: 0 } }).batchAheadMin, 0, '0 turns batching off');
+  assert.equal(commentsSettings({ comments: { batchAheadMin: 240 } }).batchAheadMin, 240);
+  for (const bad of [-1, 241, 2.5, '5', null]) assert.equal(commentsSettings({ comments: { batchAheadMin: bad } }).batchAheadMin, 15, `batch ${bad}`);
 });

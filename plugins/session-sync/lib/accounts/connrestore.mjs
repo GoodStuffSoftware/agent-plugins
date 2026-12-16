@@ -355,7 +355,9 @@ export async function reconnectCheck(o = {}) {
       writeReconnectMarker(ctx.acc, sid, sw, 'asked', null, now, false);
       let local = [];
       if (o.silent) { try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* none known */ } }
-      return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: used, partial: exp.partial, silent: !!o.silent, local, sid }) };
+      // 0.11.0: the second ask is never gated (the session was told once already); the chronic list only keeps it away from servers failing since before the switch
+      const g = await gateOf(ctx, o, { sid, active, sw, now, sets: o.sets, rec: prec, exp: { ...exp, names: used }, used, transcript: await transcriptOf(ctx, active, sid, o) });
+      return { act: true, reason: 'asked-again', text: reconnectFollowUp({ expected: used, partial: exp.partial, silent: !!o.silent, local, sid, chronic: g.chronic }) };
     }
     writeReconnectMarker(ctx.acc, sid, sw, 'asked', now > sw + NOLIST_GIVE_UP_MS ? null : now + RECONNECT_RETRY_MS, now, false, { nolist: true });
     return { act: false, reason: 'no-list-yet' };
@@ -381,16 +383,35 @@ export async function reconnectCheck(o = {}) {
   // With no list yet the marker says so (nolist) and is re-asked once the list exists; it holds 5 minutes at a time, and for good an hour after the switch.
   const exp = expectedFor(ctx, active, o.sets);
   const nolist = exp.names.length === 0;
+  const transcript = o.transcript ?? await transcriptOf(ctx, active, sid, { ...o, found });
+  let used = [];
   if (!nolist) {
     // 0.5.30: only the connectors this session's own transcript calls count; a session that uses none of the missing ones is told nothing (re-checked every 5 minutes for the first hour)
-    const used = await usedExpected(ctx, exp, o.transcript ?? await transcriptOf(ctx, active, sid, { ...o, found }), found.rec);
+    used = await usedExpected(ctx, exp, transcript, found.rec);
     if (!used.length) { writeReconnectMarker(ctx.acc, sid, sw, 'skip', now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now); return { act: false, reason: 'none-used' }; }
     exp.names = used;
+  }
+  // 0.11.0 (ADR 0002): the last filter. The session is told only when the plugin can see a reason (reconnect-gate.mjs); `reconnectGate: 'always'` keeps the
+  // 0.10.2 behaviour. No list yet (nolist) is always told: the follow-up asks again once the list exists. The chronic list is used in every mode.
+  const always = String(cp?.reconnectGate ?? '').trim().toLowerCase() === 'always';
+  const gate = await gateOf(ctx, o, { sid, active, sw, now, sets: o.sets, rec: found.rec, exp, used, transcript });
+  if (!nolist && !always && !gate.reasons.length) {
+    writeReconnectMarker(ctx.acc, sid, sw, 'skip', now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now, false, { reason: 'no-evidence' });
+    return { act: false, reason: 'no-evidence' };
   }
   if (!writeReconnectMarker(ctx.acc, sid, sw, 'asked', nolist && now <= sw + NOLIST_GIVE_UP_MS ? now + RECONNECT_RETRY_MS : null, now, true, nolist ? { nolist: true } : null)) return { act: false, reason: 'already-asked' };
   let local = [];
   try { local = Object.keys((await import('./localentries.mjs')).readRecord(ctx).entries); } catch { /* no local entries known: the rule is left out */ }
-  return { act: true, reason: 'asked', text: reconnectInstruction({ expected: exp.names, partial: exp.partial, local, silent: !!o.silent, sid }) };
+  const gated = !nolist && !always;
+  return { act: true, reason: 'asked', text: reconnectInstruction({ expected: exp.names, partial: exp.partial, local, silent: !!o.silent, sid, suspects: gated ? gate.suspects : [], reasons: gated ? gate.reasons : [], chronic: gate.chronic }), ...(gated ? { reasons: gate.reasons } : {}) };
+}
+
+/** The evidence gate for one session (reconnect-gate.mjs, loaded on use). Never throws: a failure is the reason `unknown`. p: reconnectEvidence's options minus the test options, which come from `o`. */
+async function gateOf(ctx, o, p) {
+  try {
+    const { reconnectEvidence } = await import('./reconnect-gate.mjs');
+    return await reconnectEvidence(ctx, { ...p, logDir: o.logDir, zone: o.zone, maxBytes: o.maxBytes });
+  } catch { return { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' }; }
 }
 
 /** After this long past the switch a session that was told "no list" is not asked again. */
@@ -435,12 +456,28 @@ export async function usedExpected(ctx, exp, transcript, rec) {
 /** The plugin's own CLI, as the running copy knows it (a hook text names it so the session can report to the plugin). */
 export const pluginCli = () => fileURLToPath(new URL('../cli.mjs', import.meta.url));
 
+const lineNames = (a) => [...new Set((a ?? []).map((x) => String(x ?? '').trim()).filter(Boolean))].slice(0, 10);
+
+/**
+ * 0.11.0 (ADR 0002): the line the evidence gate adds to the instruction. `suspects` = the connectors behind the reasons, `reasons` = their codes,
+ * `chronic` = servers failing since before the switch (left alone). '' when there is nothing to say. Names come from the plugin's own record and log
+ * parser (plain text only), never from a transcript.
+ */
+function gateLine({ suspects = [], reasons = [], chronic = [] } = {}) {
+  const sus = lineNames(suspects); const why = lineNames(reasons); const chr = lineNames(chronic);
+  const parts = [];
+  if (sus.length) parts.push(`Suspect connectors for this session: ${sus.join(', ')}${why.length ? ` (${why.join(', ')})` : ''}.`);
+  else if (why.length) parts.push(`Reason for this check: ${why.join(', ')}.`);
+  if (chr.length) parts.push(`Leave these alone, they were failing before the switch (do not reconnect them): ${chr.join(', ')}.`);
+  return parts.join(' ');
+}
+
 /**
  * 0.6.0: the instruction for a session that is NOT the session-sync chat (home.routing on). Nothing is asked of the user and nothing is said to
  * them: the session re-dials its own failed connectors and tells the plugin (`home report`) what it could not fix; the plugin and the home chat
  * take it from there. `used` = the connectors this session itself uses that its account should have (empty: no list yet, nothing to report).
  */
-function silentReconnect({ used = [], local = [], sid = '', cli } = {}) {
+function silentReconnect({ used = [], local = [], sid = '', cli, suspects = [], reasons = [], chronic = [] } = {}) {
   const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
   const names = [...new Set(used.filter(Boolean))].slice(0, 30);
   const sidArg = /^[0-9a-f-]{36}$/i.test(sid) ? sid : '<this session id>';
@@ -448,6 +485,8 @@ function silentReconnect({ used = [], local = [], sid = '', cli } = {}) {
     'Session-sync connector check for THIS session. Do it silently and say nothing to the user about connectors or session-sync.',
     `Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, call session_connectors_status, and call reconnect_session_connector once for each row with status "failed" and kind "connector" or "plugin".${loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : ''} Never call set_session_connector_enabled.`,
   ];
+  const gl = gateLine({ suspects, reasons, chronic });
+  if (gl) lines.push(gl);
   if (names.length) {
     lines.push(`Afterwards, if any of these connectors, which this session uses, is still failed, needs_auth or missing from this session: ${names.join(', ')}, run \`node "${cli ?? pluginCli()}" home report --session ${sidArg} --needs-auth <names> --failed <names> --missing <names>\` with the matching names (leave out a flag with no names). Quote the value of each flag, because names can have spaces: several names in one flag are separated by commas inside the quotes, for example --needs-auth "Google Drive,Gmail" --failed "Notion".`);
   }
@@ -460,8 +499,9 @@ function silentReconnect({ used = [], local = [], sid = '', cli } = {}) {
  * `local` = the plugin-managed local entries (localentries.mjs record keys): reconnect_session_connector refuses user-scope rows, so a failed row of
  * kind "user" with one of these names is re-dialed with one ToolSearch whose query holds the name (the session harness connects a failed server again).
  */
-export function reconnectInstruction({ expected = [], local = [], partial = false, silent = false, sid = '', cli } = {}) {
-  if (silent) return silentReconnect({ used: expected, local, sid, cli });
+export function reconnectInstruction({ expected = [], local = [], partial = false, silent = false, sid = '', cli, suspects = [], reasons = [], chronic = [] } = {}) {
+  if (silent) return silentReconnect({ used: expected, local, sid, cli, suspects, reasons, chronic });
+  const gl = gateLine({ suspects, reasons, chronic });
   const loc = [...new Set(local.filter(Boolean))].slice(0, 10);
   const locRule = loc.length ? ` For a failed row of kind "user" named ${loc.join(', ')}, run one ToolSearch whose query contains that name (silent too; reconnect_session_connector refuses user rows). Other failed user rows are not yours.` : '';
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
@@ -469,18 +509,21 @@ export function reconnectInstruction({ expected = [], local = [], partial = fals
     'session-sync: the app just switched accounts, so this session may hold the old account\'s connector ids or a partial connector set. Before anything else, check its connectors once:',
     `1. Load the tools with ToolSearch \`select:${TOOLS_LINE}\`, then call session_connectors_status.`,
     '2. For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, and do not mention those rows to the user.' + locRule + ' Ignore failed rows of any other kind. Never call set_session_connector_enabled. Do not touch needs_auth rows except to name them.',
+    ...(gl ? [gl] : []),
     expected.length ? `3. Compare with the connectors this session itself uses that this account should have${partial ? ' (a partial list so far: the app has not finished loading this account\'s connectors, so more may be expected later)' : ''}: ${names}. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). A missing one means this session needs one click in the sidebar, or a new session.` : '3. (The account\'s expected connector list is not known yet, so skip the comparison; you will be asked once more when it is.)',
     `Tell the user at most one line, and only for needs_auth rows (name them and say "type /mcp to sign in") or one of the connectors listed in step 3 missing from this session ("one click on this session in the sidebar, or a new session"); ${expected.length ? 'name a needs_auth row only when it is in that list' : 'with no list, name a needs_auth row only when this session itself has used that connector (tools named mcp__<name>__* here, or a call to it earlier in this conversation)'}; never name a connector this session does not use; otherwise say nothing about the check. Then carry on with the user's request.`,
   ].join('\n');
 }
 
 /** The second, shorter instruction for a session that was told "the list is not known": the list exists now, so only the comparison is left (no status call needed beyond the one it already made). */
-export function reconnectFollowUp({ expected = [], partial = false, silent = false, local = [], sid = '', cli } = {}) {
-  if (silent) return silentReconnect({ used: expected, local, sid, cli });
+export function reconnectFollowUp({ expected = [], partial = false, silent = false, local = [], sid = '', cli, suspects = [], reasons = [], chronic = [] } = {}) {
+  if (silent) return silentReconnect({ used: expected, local, sid, cli, suspects, reasons, chronic });
+  const gl = gateLine({ suspects, reasons, chronic });
   const names = expected.slice(0, 30).join(', ') + (expected.length > 30 ? `, and ${expected.length - 30} more` : '');
   return [
     `session-sync: follow-up to the connector check at the switch (the expected list was not known then). The connectors this session uses that this account should have${partial ? ' (a partial list so far, more may be expected later)' : ''}: ${names}.`,
     'Call session_connectors_status again (load it with ToolSearch if needed), and compare. One counts as present when a row has its name or this session already has tools named mcp__<name>__* (some work without a row). For each row with status "failed" and kind "connector" or "plugin", call reconnect_session_connector with its name, silently. Never call set_session_connector_enabled.',
+    ...(gl ? [gl] : []),
     'Tell the user at most one line, and only for needs_auth rows whose name is in that list (name them and say "type /mcp to sign in") or a connector from that list missing from this session ("one click on this session in the sidebar, or a new session"); never name one that is not in the list; otherwise say nothing. Then carry on with the user\'s request.',
   ].join('\n');
 }
