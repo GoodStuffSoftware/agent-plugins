@@ -211,7 +211,7 @@ export function applySweep(e, threads, now, cfg = {}, { failed = false, active =
   }
   const first = !e.baselined && Object.keys(e.seen ?? {}).length === 0;   // a failed read sets lastSweepAt but is no baseline
   const changed = diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
-  e.seen = threads; e.baselined = true; e.fail = null; if (changed.length) e.touchedAt = now;
+  e.seen = threads; e.baselined = true; e.fail = null; e.touchedAt = now;   // a good read keeps the entry alive, changed or not; a failed read does not
   e.lastSweepAt = now;
   e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, s.maxPollMin);
   return changed;
@@ -219,7 +219,7 @@ export function applySweep(e, threads, now, cfg = {}, { failed = false, active =
 
 /**
  * Prune a registry. `state(session)` says 'live' | 'archived' | 'gone' | 'unknown' (default: unknown, nothing dropped on that account). Drops sessions that are
- * archived, or gone and older than GONE_GRACE_MS, entries with no session left, and entries untouched for 7 days. Returns {dropped: ids}.
+ * archived, or gone and older than GONE_GRACE_MS, entries with no session left, and entries untouched for 7 days (a good read touches an entry, a failed read does not). Returns {dropped: ids}.
  */
 export function pruneRegistry(reg, now, state = () => 'unknown') {
   const dropped = [];
