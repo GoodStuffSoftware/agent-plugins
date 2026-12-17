@@ -349,7 +349,7 @@ In 0.11.0 `ready` also fixes the one blocker it can: when the only NO-GO reason 
 
 ### Fixer hold (0.12.0)
 
-If you run a separate auto-fixer that keeps its findings in `~/.claude/findings-store`, `accounts ready` asks it to stop claiming work while you switch. It writes `fixer-hold.json` there (`by: "session-sync"`, `reason: "account-switch"`, `until` = now + `fixerHold.minutes`), and every run refreshes `until`. The output says `Fixer hold: set until HH:MM <zone>`, or why it was skipped. When the post-switch check passes and the switch is marked done (`accounts after-switch --apply` or `--done`), the hold is deleted, but only if session-sync set it. With no `findings-store` folder nothing happens and the folder is never created.
+If you run a separate auto-fixer that keeps its findings in `~/.claude/findings-store`, `accounts ready` asks it to stop claiming work while you switch. It writes `fixer-hold.json` there (`by: "session-sync"`, `reason: "account-switch"`, `until` = now + `fixerHold.minutes`), and every run refreshes `until`. The output says `Fixer hold: set until HH:MM <zone>`, or why it was skipped. When the post-switch check passes and the switch is marked done (`accounts after-switch --apply` or `--done`), the hold is deleted, but only if session-sync set it. With no `findings-store` folder nothing happens and the folder is never created. It also ends at its `until` time. A `ready` run after the switch was already marked done sets a new hold that only expiry or `after-switch --done` lifts, so pass `--no-hold` for that run.
 
 | Setting | Default | Meaning |
 |---|---|---|

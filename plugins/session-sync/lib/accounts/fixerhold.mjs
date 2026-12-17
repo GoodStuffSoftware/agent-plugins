@@ -23,7 +23,7 @@ export const HOLD_REASON = 'account-switch';
 const homeOf = (o = {}) => o.home ?? o.ctx?.home ?? homedir();
 export const holdDir = (o = {}) => join(homeOf(o), '.claude', 'findings-store');
 export const holdFile = (o = {}) => join(holdDir(o), 'fixer-hold.json');
-const msg = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 120);
+const msg = (e) => String(e?.code ?? e?.message ?? e).split('\n')[0].replace(/['"]?[A-Za-z]:[\\/][^'"\s]*['"]?|['"]?\/[^'"\s]+['"]?/g, '<path>').slice(0, 120);   // no path in a note: the digest holds names and counts only
 const nowMs = (o = {}) => (typeof o.now === 'function' ? o.now() : typeof o.now === 'number' ? o.now : (o.ctx?.now ? o.ctx.now() : Date.now()));
 
 const installed = (o) => { try { return statSync(holdDir(o)).isDirectory(); } catch { return false; } };

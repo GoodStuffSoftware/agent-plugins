@@ -1189,11 +1189,6 @@ function sessionUsedConnectors(ctx, args, env = process.env) {
 }
 
 /**
- * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
- * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
- * --done marks the switch done: no more nudges for it. `--apply` (0.11.0): afterSwitchApply below.
- */
-/**
  * 0.12.0: the one helper behind every write of the after-switch "done" mark (`--done`, and an `--apply` that marks done): write the mark, then lift the fixer
  * hold this plugin set. A hold someone else set is left alone. Never throws; returns the clear result ({state: cleared|left|none|error}).
  */
@@ -1202,6 +1197,11 @@ function markDoneAndReleaseHold(ctx, sw) {
   return clearHoldAfterDone({ ctx });
 }
 
+/**
+ * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
+ * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
+ * --done marks the switch done: no more nudges for it. `--apply` (0.11.0): afterSwitchApply below.
+ */
 async function afterSwitchCommand(ctx, args) {
   const usedConnectors = sessionUsedConnectors(ctx, args);
   const rep = await buildReport(ctx, { live: true, busUrls: loadConfig().connectorParity.busUrls });
@@ -1693,7 +1693,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--no-hold] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
