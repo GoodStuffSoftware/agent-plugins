@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 - 2026-12-17
+
+### Added
+
+* **session-sync:** `accounts ready` now asks a separate auto-fixer to stop claiming work while you switch accounts. It prints `Fixer hold: set until HH:MM <zone>` (or why it was skipped), and `--json` carries a `fixerHold` field. The hold ends when the post-switch check passes: `accounts after-switch --apply` or `--done` marks the switch done and lifts it, and the digest says `fixer hold: cleared`. A hold someone else set is left alone. Nothing happens when the fixer is not installed.
+* **session-sync:** the settings `fixerHold.enabled` (default on; `config fixerHold.enabled false` turns it off) and `fixerHold.minutes` (default 60, 1 to 1440), and `accounts ready --no-hold` for scripts and hooks that should not set a hold.
+
 ## 0.11.0 - 2026-12-16
 
 ### Changed

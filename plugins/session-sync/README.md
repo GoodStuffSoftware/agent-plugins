@@ -347,6 +347,17 @@ In 0.11.0 `ready` also fixes the one blocker it can: when the only NO-GO reason 
 
 `accounts ready --checkpoint` adds a send plan. The CLI cannot start a turn in another session, so it only decides who gets the message and prints the exact text (first line `CHECKPOINT: account switch (session-sync)`); the agent that ran the command sends it to each planned session with the app's `send_message` tool, once each. At most 8 sessions are planned, newest turn first. Skipped: the session running the command, a session mid-turn, one whose checkpoint marker is already newer than its last turn (0.5.29: except a marker with reason `pre-compact`, which agent-companion writes at every compaction; the session never saved its own decisions, so it is still sent the message, and `accounts ready` shows "pre-compact, not an offload" and the `reason` in JSON), and any beyond the cap. Each planned session is a line `{at, session, result}` in `accounts/checkpoint-sends.log` (`result` is `handed-off`: the CLI cannot see the delivery). Nothing waits for a marker. The marker is `~/.claude/agent-companion/state/checkpoints/<sessionId>.json`, looked up by the CLI session id and by the `local_` id. Acting on the message needs agent-companion 0.31.97 or later; without the flag nothing is planned or logged.
 
+### Fixer hold (0.12.0)
+
+If you run a separate auto-fixer that keeps its findings in `~/.claude/findings-store`, `accounts ready` asks it to stop claiming work while you switch. It writes `fixer-hold.json` there (`by: "session-sync"`, `reason: "account-switch"`, `until` = now + `fixerHold.minutes`), and every run refreshes `until`. The output says `Fixer hold: set until HH:MM <zone>`, or why it was skipped. When the post-switch check passes and the switch is marked done (`accounts after-switch --apply` or `--done`), the hold is deleted, but only if session-sync set it. With no `findings-store` folder nothing happens and the folder is never created.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `fixerHold.enabled` | `true` | `config fixerHold.enabled false` turns the hold off |
+| `fixerHold.minutes` | `60` | how long a hold lasts from each `ready` run, 1 to 1440 |
+
+Scripts and hooks that call `accounts ready` should pass `--no-hold`: only a person or a model running the command sets a hold.
+
 ### Unattended after-switch (0.11.0)
 
 `accounts after-switch --apply [--session <id>] [--json]` builds the live report, runs the plugin mirror when a plugin is behind (the same mirror the waiter runs, unless `pluginMirror.enabled` is off), checks the evidence gate for the session, and prints a digest of at most six lines followed by numbered `next` steps: `connector-check` (only with evidence), `restore-connectors`, `share-artifacts`, `rc-names`, `plugin-gap`. It never runs `rc-sweep`. The switch is marked done only when none of the first three is left and no step failed; otherwise it says to run `--done` when they are handled. With nothing left the home chat reports the digest and does not load the skill.
