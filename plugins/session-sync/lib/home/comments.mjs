@@ -48,7 +48,10 @@ export function settingsOf(cfg = {}) {
   const c = cfg?.comments && typeof cfg.comments === 'object' ? cfg.comments : {};
   const pollMin = Number.isInteger(c.pollMin) && c.pollMin >= 1 ? c.pollMin : 10;
   const maxPollMin = Math.max(pollMin, Number.isInteger(c.maxPollMin) && c.maxPollMin >= 1 ? c.maxPollMin : 60);
-  return { relay: c.relay !== false, pollMin, maxPollMin };
+  // 0.11.0 (same rules as config.mjs commentsSettings): the ceiling for an entry that never had a thread (never below maxPollMin), and how far ahead due entries are swept together
+  const quietMaxPollMin = Math.max(maxPollMin, Number.isInteger(c.quietMaxPollMin) && c.quietMaxPollMin >= 1 && c.quietMaxPollMin <= 1440 ? c.quietMaxPollMin : 240);
+  const batchAheadMin = Number.isInteger(c.batchAheadMin) && c.batchAheadMin >= 0 && c.batchAheadMin <= 240 ? c.batchAheadMin : 15;
+  return { relay: c.relay !== false, pollMin, maxPollMin, quietMaxPollMin, batchAheadMin };
 }
 
 export function readRegistry(ctx) {
@@ -151,11 +154,17 @@ export const dueAtOf = (e, active = null) => {
   return e.lastSweepAt == null ? e.addedAt : e.lastSweepAt + e.intervalMin * 60000;
 };
 export const isStale = (e, now) => now - e.touchedAt > STALE_MS;
-/** The entries due for a sweep at `now` (empty when `comments.relay` is false). Owned or not: a local session cannot hold a live watch, so every registered entry is swept. Pure. */
+/**
+ * The entries due for a sweep at `now` (empty when `comments.relay` is false). Owned or not: a local session cannot hold a live watch, so every registered entry is swept. Pure.
+ * 0.11.0: when at least one entry is due, the entries that fall due within `comments.batchAheadMin` minutes ride along (one wake sweeps them all); none due, none returned.
+ */
 export function dueEntries(reg, now, cfg = {}, active = null) {
   const s = settingsOf(cfg);
   if (!s.relay) return [];
-  return Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now) && dueAtOf(e, active) <= now).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
+  const live = Object.values(reg.artifacts).filter((e) => e.sessions.length && !isStale(e, now));
+  if (!live.some((e) => dueAtOf(e, active) <= now)) return [];
+  const horizon = now + s.batchAheadMin * 60000;
+  return live.filter((e) => dueAtOf(e, active) <= horizon).sort((a, b) => (a.artifactId < b.artifactId ? -1 : 1));
 }
 /** The window a sweep falls in: one per `pollMin` minutes. The home item key carries it, so it wakes the home once per window and `home ack` covers one window. */
 export const windowOf = (now, pollMin) => Math.floor(now / (Math.max(1, pollMin) * 60000));
@@ -191,7 +200,8 @@ export function diffThreads(seen, threads) {
 }
 
 /**
- * Record a sweep: update `seen` (unless the read `failed`), `lastSweepAt` and the interval (a change resets it to pollMin; none doubles it up to maxPollMin).
+ * Record a sweep: update `seen` (unless the read `failed`), `lastSweepAt` and the interval (a change resets it to pollMin; none doubles it up to maxPollMin, or
+ * up to quietMaxPollMin while the entry has no thread at all).
  * Returns the changed threads. The first sweep of an entry (never swept) reports the open threads that already exist once (the session should learn of
  * them) but takes resolved ones as the baseline: they are stored in `seen`, not reported.
  *
@@ -213,7 +223,9 @@ export function applySweep(e, threads, now, cfg = {}, { failed = false, active =
   const changed = diffThreads(e.seen, threads).filter((c) => !(first && c.reason === 'new' && threads[c.threadId].resolved));
   e.seen = threads; e.baselined = true; e.fail = null; e.touchedAt = now;   // a good read keeps the entry alive, changed or not; a failed read does not
   e.lastSweepAt = now;
-  e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, s.maxPollMin);
+  // 0.11.0: an entry that has no thread after this read (never had one) keeps doubling past maxPollMin up to quietMaxPollMin; the first thread is a change and resets it
+  const cap = Object.keys(threads).length === 0 ? s.quietMaxPollMin : s.maxPollMin;
+  e.intervalMin = changed.length ? s.pollMin : Math.min(Math.max(e.intervalMin, s.pollMin) * 2, cap);
   return changed;
 }
 

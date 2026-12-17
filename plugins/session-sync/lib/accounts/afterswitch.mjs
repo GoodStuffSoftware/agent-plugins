@@ -13,7 +13,7 @@
  */
 
 import { accPath, readJson, writeJsonAtomic } from './state.mjs';
-import { newestSwitchMs, afterSwitchDoneAt } from './restore-due.mjs';
+import { newestSwitchMs, afterSwitchDoneAt, reconnectStartFilter } from './restore-due.mjs';
 import { restorePlan, readSets, readStaleMarker, SETTLE_MS } from './connsets.mjs';
 import { readRecord as readLocal } from './localentries.mjs';
 import { readSweepDone } from './rclinks.mjs';
@@ -23,6 +23,7 @@ import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mj
 import { signedInNow } from './appstate.mjs';
 import { loadConfig } from '../config.mjs';
 import { planPlugins } from './pluginmirror.mjs';
+import { reconnectInstruction, expectedFor, usedExpected, RECONNECT_WINDOW_MS } from './connrestore.mjs';
 
 export const postSwitchFile = (ctx) => accPath(ctx, 'post-switch.json');
 /** The final report waits this long past the sign-in's settle time (the connector set of a new sign-in lands in steps). */
@@ -33,6 +34,14 @@ const attempt = (fn, fallback) => { try { return fn(); } catch (e) { return { ..
 export function readPostSwitch(ctx) {
   const j = readJson(postSwitchFile(ctx), null);
   return j && j.v === 1 && Number.isFinite(j.sw) && j.steps && typeof j.steps === 'object' ? j : null;
+}
+
+/** 0.5.27: plugins one account has and another lacks, and app copies that lag the CLI install (read only; `accounts plugins mirror` fixes the lag). 0.11.0: a function of its own, so `--apply` can re-read it after the mirror. */
+export function pluginsStep(ctx) {
+  return attempt(() => {
+    const plan = planPlugins(ctx, {});   // no addresses: the report holds names and counts only (the CLI view adds the address)
+    return { accounts: plan.accounts.length, behind: plan.accounts.flatMap((a) => a.plugins.filter((p) => p.state === 'behind').map((p) => `${p.plugin} in ${id8(a.acct)}`)), mirror: plan.settings.enabled, gaps: plan.gaps.map((g) => ({ plugin: g.plugin, haveIn: g.haveIn.map(id8), missingIn: id8(g.missingIn), closes: g.closes, text: g.text })) };
+  }, { accounts: 0, behind: [], gaps: [] });
 }
 
 /**
@@ -86,10 +95,7 @@ export async function buildReport(ctx, o = {}) {
     const unconfirmed = open.filter(([, t]) => t.unconfirmed).map(name);
     return { marker: !!m, forSwitch: !!m && Math.abs(Date.parse(m.switchAt) - sw) < 5 * 60 * 1000, checkedTasks: Object.keys(m?.checked ?? {}).length, flagged, unconfirmed };
   }, { marker: false });
-  steps.plugins = attempt(() => {   // 0.5.27: plugins one account has and another lacks, and app copies that lag the CLI install (read only; `accounts plugins mirror` fixes the lag)
-    const plan = planPlugins(ctx, {});   // no addresses: the report holds names and counts only (the CLI view adds the address)
-    return { accounts: plan.accounts.length, behind: plan.accounts.flatMap((a) => a.plugins.filter((p) => p.state === 'behind').map((p) => `${p.plugin} in ${id8(a.acct)}`)), mirror: plan.settings.enabled, gaps: plan.gaps.map((g) => ({ plugin: g.plugin, haveIn: g.haveIn.map(id8), missingIn: id8(g.missingIn), closes: g.closes, text: g.text })) };
-  }, { accounts: 0, behind: [], gaps: [] });
+  steps.plugins = pluginsStep(ctx);
   if (o.live) {
     steps.rcNames = await (async () => {
       try { const { rcNameStatus } = await import('./rcrepair.mjs'); const r = await rcNameStatus(ctx, { now }); return { checked: r.checked, randomNamed: r.randomNamedCount, queued: r.queuedCount, staleLeft: r.staleLeft, spawnPending: r.spawnPending, attention: r.sweepAttention ?? r.attention, attentionWhy: r.sweepWhy ?? r.attentionWhy, suppressed: r.suppressedCount ?? 0, titleSuspect: r.titleSuspectCount ?? 0 }; } catch (e) { return { checked: false, error: String(e?.message ?? e).slice(0, 200) }; }
@@ -137,6 +143,146 @@ export function formatReport(rep) {
   if (s.rcNames) out.push(`Remote Control names: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued, ${s.rcNames.staleLeft} stale links left${s.rcNames.attention ? `; ATTENTION: ${s.rcNames.attentionWhy}` : ''}${s.rcNames.suppressed > 0 ? `; ${s.rcNames.suppressed} session(s) connected as "Chat on <host>" (see accounts status)` : ''}${s.rcNames.titleSuspect > 0 ? `; ${s.rcNames.titleSuspect} session(s) with a Remote Control title not from the session (link minted without history; see accounts status)` : ''}` : `not checked (${s.rcNames.error ?? 'unknown'})`}`);
   if (s.bus) out.push(`bus failures since the switch: ${s.bus.sessions ?? 'unknown'}`);
   return out;
+}
+
+/* ------------------------------------------------------------------ 0.11.0: `accounts after-switch --apply`, the digest and the next list */
+
+/** Names and counts only in the digest: a url or an id never goes in, even when a name carries one. */
+const scrub = (s) => String(s ?? '').replace(/https?:\/\/\S+/gi, '').replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '').replace(/\s+/g, ' ').trim();
+const nameList = (a, max = 5) => { const l = [...new Set((a ?? []).map(scrub).filter(Boolean))]; return l.slice(0, max).join(', ') + (l.length > max ? `, and ${l.length - max} more` : ''); };
+const hhmm = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+const rcNotClean = (r) => !!r && (!r.checked || r.randomNamed > 0 || r.queued > 0 || !!r.attention);
+
+/**
+ * The digest: at most 6 lines, the one source of the CLI text, the JSON `digest` and the home item's summary. Names and counts only.
+ * rep: a report (buildReport / readPostSwitch). o: { used: sessionUsedConnectors result, evidence: {reasons, suspects, chronic}|null, apply: the apply result|null }.
+ * @returns {string[]}
+ */
+export function digestLines(rep, o = {}) {
+  if (!rep) return ['No account switch is recorded; nothing to check.'];
+  const s = rep.steps ?? {};
+  const out = [`Switch: ${rep.from ?? '?'} -> ${rep.to ?? '?'}, ${hhmm(rep.sw)}.`];
+  const used = o.used ?? { known: false };
+  const reasons = o.evidence?.reasons ?? [];
+  // evidence null (no session id, or the check is switched off) means nothing was evaluated: "not checked", never "ok"
+  // 'filtered' = the hook's own pre-filters skip this session; reasons only 'unknown' = the evidence could not be read: neither is "ok"
+  const named = o.evidence?.suspects?.length ? o.evidence.suspects : used.names;
+  const sess = !used.known ? 'not known' : !o.evidence || o.evidence.source === 'disabled' ? 'not checked'
+    : o.evidence.source === 'filtered' ? 'not checked (the hook skips this session)'
+      : reasons.length && named?.length ? `check: ${nameList(named)}`
+        : reasons.includes('unknown') ? 'unknown (the evidence could not be read)' : 'ok';
+  const par = !s.restore?.known ? 'unknown' : s.restore.parity ? 'level' : `${s.restore.missing?.length ?? 0} to add`;
+  out.push(`Connectors: this session ${sess}; restore parity ${par}.`);
+  const needs = [
+    ...(s.localEntries?.notOk ?? []).map((n) => `sign-in for ${scrub(n)}`),
+    ...(s.restore?.known && s.restore.parity === false && s.restore.browser ? [`browser step (${scrub(s.restore.browser)})`] : []),
+    ...(s.connectorCheck?.flagged ?? []).map((n) => `task ${scrub(n)} flagged`),
+    ...(s.localEntries?.held ?? []).map((n) => `${scrub(n)} held`),
+  ];
+  out.push(`Needs you: ${needs.length ? nameList(needs, 4) : 'nothing'}.`);
+  const behind = o.apply?.mirror?.after ?? s.plugins?.behind ?? [];
+  const gaps = s.plugins?.gaps ?? [];
+  const mbusy = !!o.apply?.mirror?.ran && !!o.apply.mirror.busy;
+  const mfail = !!o.apply?.mirror?.ran && !o.apply.mirror.ok;
+  const mdone = !!o.apply?.mirror?.ran && !!o.apply.mirror.ok && (o.apply.mirror.plugins?.length ?? 0) > 0;
+  if (gaps.length || behind.length || mfail || mdone || mbusy) {
+    const bits = [];
+    if (o.apply?.mirror?.ran && o.apply.mirror.ok) bits.push(`${o.apply.mirror.plugins?.length ?? 0} copy(ies) mirrored`);
+    if (mbusy) bits.push('mirror busy (another run is mirroring; run --apply again in a minute)');
+    if (mfail) bits.push('mirror failed (the waiter retries; or run accounts plugins mirror)');
+    if (behind.length) bits.push(`${behind.length} copy(ies) behind${s.plugins?.mirror === false ? ' (mirror off)' : ''}`);
+    if (gaps.length) bits.push(`${gaps.length} plugin gap(s): ${nameList(gaps.map((g) => g.plugin), 3)}`);
+    out.push(`Plugins: ${bits.join('; ')}.`);
+  }
+  if (rcNotClean(s.rcNames)) out.push(`Remote Control: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued${s.rcNames.attention ? ', needs attention' : ''}` : 'not checked'}.`);
+  if (s.artifacts?.pending > 0) out.push(`Artifacts: ${s.artifacts.pending} pending.`);
+  return out.slice(0, 6);
+}
+
+/** True when any step of the report returned an error (a step that failed is never "done"). */
+export const reportHasError = (rep) => !rep || Object.values(rep.steps ?? {}).some((x) => x && typeof x === 'object' && x.error);
+
+/**
+ * What is left for a session: ordered `{kind, why, how}`. connector-check only with evidence (and a known session that uses connectors), restore-connectors when
+ * parity is false, share-artifacts when pending, rc-names, plugin-gap (one per gap, text for the user). o: { used, evidence, sid, local, cli }.
+ */
+export function nextSteps(rep, o = {}) {
+  if (!rep) return [];
+  const s = rep.steps ?? {};
+  const out = [];
+  const ev = o.evidence;
+  // a session that uses only a plugin server (no connector name) is still told when the gate names that server as a suspect
+  if (ev?.reasons?.length && o.used?.known && (o.used.names?.length || ev.suspects?.length)) {
+    const names = o.used.names?.length ? o.used.names : ev.suspects;
+    out.push({ kind: 'connector-check', why: `this session uses ${nameList(names)}; reasons: ${nameList(ev.reasons)}`,
+      how: reconnectInstruction({ expected: o.used.names ?? [], partial: ev.reasons.includes('partial-set'), local: o.local ?? [], sid: o.sid ?? '', cli: o.cli, suspects: ev.suspects ?? [], reasons: ev.reasons, chronic: ev.chronic ?? [] }) });
+  }
+  if (s.restore?.known && s.restore.parity === false) out.push({ kind: 'restore-connectors', why: `${s.restore.missing?.length ?? 0} connector(s) to add: ${nameList(s.restore.missing)}`, how: 'hand off to the restore-connectors skill (accounts connectors --restore-plan)' });
+  if (s.artifacts?.pending > 0) out.push({ kind: 'share-artifacts', why: `${s.artifacts.pending} artifact(s) pending`, how: 'hand off to the share-artifacts skill' });
+  if (s.rcNames?.checked && (s.rcNames.randomNamed > 0 || s.rcNames.queued > 0 || s.rcNames.attention)) out.push({ kind: 'rc-names', why: 'Remote Control names need attention', how: 'follow `accounts ready` guidance for interactive sessions active in the last 7 days (accounts rc-sweep is not run for you)' });
+  for (const g of s.plugins?.gaps ?? []) out.push({ kind: 'plugin-gap', why: `${scrub(g.plugin)}: ${scrub(g.text)}`, how: 'tell the user in one line; nothing is changed for you' });
+  return out;
+}
+
+/** The kinds that keep the switch open: a session still has to handle them. */
+export const OPEN_KINDS = Object.freeze(['connector-check', 'restore-connectors', 'share-artifacts']);
+
+/**
+ * `--apply`: the one unattended step, the plugin mirror the waiter already runs every minute (same runMirror: mirror lock, backup, verify; skipSelf), when the report
+ * shows copies behind and `pluginMirror.enabled`. Nothing else runs: no rc-sweep, no app call. Re-reads the plugins step afterwards.
+ * o: { cfg, mirror (test seam, default runMirror), home }. Mutates rep.steps.plugins. Never throws.
+ * The mirror takes `accounts/plugin-mirror.lock` (pluginmirror.mjs takeMirrorLock): when the waiter's tick or another command holds it, that copy is skipped and
+ * `mirror.busy` says so (the digest shows it; a second `--apply` a minute later finishes the job).
+ * @returns {Promise<{mirror:{ran:boolean, ok:boolean, busy:boolean, plugins:string[], after:string[]}}>}
+ */
+export async function applyAfterSwitch(ctx, rep, o = {}) {
+  const mirror = { ran: false, ok: true, busy: false, plugins: [], after: rep?.steps?.plugins?.behind ?? [] };
+  try {
+    const p = rep?.steps?.plugins;
+    const enabled = (o.cfg ?? loadConfig()).pluginMirror?.enabled !== false;
+    if (p?.behind?.length && enabled && !p.error) {
+      mirror.ran = true;
+      const run = o.mirror ?? (await import('./pluginmirror.mjs')).runMirror;
+      const r = run(ctx, { skipSelf: true, ...(o.home ? { home: o.home } : {}) });
+      mirror.plugins = (r.rows ?? []).filter((x) => x.action === 'mirrored').map((x) => `${x.plugin} in ${id8(x.acct)}`);
+      mirror.ok = !(r.failed > 0);
+      mirror.busy = (r.busy ?? 0) > 0 || (r.rows ?? []).some((x) => x.action === 'busy');
+      rep.steps.plugins = pluginsStep(ctx);
+      mirror.after = rep.steps.plugins.behind ?? [];
+    }
+  } catch (e) { mirror.ok = false; mirror.error = String(e?.message ?? e).slice(0, 200); }
+  return { mirror };
+}
+
+/**
+ * The reconnect evidence for the calling session, from the same gate the hook uses (reconnect-gate.mjs), for `--session`. null without a session id.
+ * `connectorParity.reconnectGate: 'always'` lists the check whenever the session uses a connector. Never throws: a failure is the reason `unknown` (fail open).
+ * It asks only the sessions the hook would ask (0.11.0): no reasons (source `disabled`) when `connectorParity.enabled` or `reconnectAfterSwitch` is false, and none
+ * (source `filtered`, `filter` = the reason) for a session the hook's own pre-filters skip (reconnectStartFilter: record found and interactive, started before the
+ * switch or within RECONNECT_WINDOW_MS after it).
+ * o: { sid (cli session id), cfg, now, logDir (tests) }.
+ */
+export async function sessionEvidence(ctx, o = {}) {
+  const sid = String(o.sid ?? '').toLowerCase();
+  if (!/^[0-9a-f-]{36}$/.test(sid)) return null;
+  const cfg = o.cfg ?? loadConfig();
+  const cp = cfg.connectorParity;
+  if (cp?.enabled === false || cp?.reconnectAfterSwitch === false) return { reasons: [], suspects: [], chronic: [], source: 'disabled' };
+  try {
+    const sw = newestSwitchMs(ctx.acc);
+    const active = String(signedInNow(ctx) ?? '').toLowerCase();
+    if (!sw || !active) return { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' };
+    const { recordForCliSession, findTranscript, defaultProjects, interactiveSession } = await import('./rcrestore.mjs');
+    const found = recordForCliSession(ctx, active, sid);
+    const pre = reconnectStartFilter(found, !!found && interactiveSession(found.rec), sw, RECONNECT_WINDOW_MS);
+    if (!pre.ok) return { reasons: [], suspects: [], chronic: [], source: 'filtered', filter: pre.reason };
+    const transcript = o.transcript ?? (found ? findTranscript(o.projects ?? defaultProjects(), found.rec) : null);
+    const exp = expectedFor(ctx, active, undefined);
+    const used = exp.names.length ? await usedExpected(ctx, exp, transcript, found?.rec) : [];
+    const ev = await (await import('./reconnect-gate.mjs')).reconnectEvidence(ctx, { sid, active, sw, now: o.now, transcript, rec: found?.rec ?? null, exp, used, logDir: o.logDir });
+    if (!ev.reasons.length && String(cfg.connectorParity?.reconnectGate ?? '').toLowerCase() === 'always') return { ...ev, reasons: ['always'] };
+    return ev;
+  } catch { return { reasons: ['unknown'], suspects: [], chronic: [], source: 'none' }; }
 }
 
 export { afterSwitchDoneAt };

@@ -12,7 +12,7 @@ Every command uses this prefix (it resolves the plugin root from where this skil
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
 ```
 
-`<sid>` below is this session's id: the `session_id` of its hook input, or the `CLAUDE_CODE_SESSION_ID` environment variable (the commands read it when `--session` is left out). Add `--json` to `set`, `show`, `check`, `ack` and `report` for one JSON object.
+`<sid>` below is this session's id: the `session_id` of its hook input, or the `CLAUDE_CODE_SESSION_ID` environment variable (the commands read it when `--session` is left out). Add `--json` to `set`, `show`, `check`, `ack`, `report` and `run` for one JSON object.
 
 ## Commands
 
@@ -22,16 +22,17 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
 | `home show` | the home, whether it is live (its chat exists, not archived) and whether its waiter runs, the open items and which are handled |
 | `home clear` | no home any more; the next session that sees an item offers a new one |
 | `home check [--session <sid>] [--json]` | in the home: takes the pending notices (go-live result, task connector report, local entry notice, the link question and the restart notice when due) and lists every open item with its kind and key |
+| `home run --session <sid> [--cli <path>] [--json]` | the cold start (first run, after `/clear`, after a crash): does `home set` when this session is not the home (it says so when it replaces another chat that is live or has a waiter), then `home check`, and prints the open items, the command for each item kind (from `ITEM_ACTIONS` in `lib/home/items.mjs`) and the re-arm line, or `waiter: running (pid N), do not start another`. The commands use the newest installed copy of the plugin, or the `--cli <path>` you give (the `cli` of a `plugin-updated` exit). It starts nothing |
 | `home ack [--keys k1,k2 \| --all]` | mark items handled so the waiter does not wake the home for them again (default: all current items) |
 | `home report --session <sid> [--needs-auth "a,b"] [--failed "c"] [--missing "d"]` | what another session could not repair; names only. Quote each value (names can have spaces, for example `"Google Drive,Gmail"`); a flag may repeat. No lists clears the session's report |
-| `home wait --session <sid> [--poll-sec 60] [--max-min 480] [--gap-sec 60]` | the waiter: polls (at most 600 s apart), writes a heartbeat, exits with one JSON line when something new appears. It exits `new` once per item set, and a different set waits at least `--gap-sec` after the last `new` exit |
+| `home wait --session <sid> [--check] [--ack k1,k2\|all] [--poll-sec 60] [--max-min <n>] [--gap-sec 60]` | the waiter: polls (at most 600 s apart), writes a heartbeat, exits with one JSON line when something new appears. It exits `new` once per item set, and a different set waits at least `--gap-sec` after the last `new` exit. Without `--max-min` a quiet stretch does not end it (it runs up to 7 days, then exits `timeout`). `--ack` acknowledges those keys (or `all`) before its first poll (only in the home; a session that is not the home exits `moved` and acknowledges nothing); `--check` puts the `home check --json` object into the `new` exit line as `check` |
 
 ## Steps
 
-1. **Take the role.** If this session is not the home (`home show` says another session, or none), run `home set`. Say nothing about it beyond one line when the user asked for it.
-2. **Look.** Run `home check --json`. `items` is the work list: `kind`, `key`, `summary`, `needsUser`. `text` holds the notices the check took. An empty list means nothing to do: go to step 5.
-3. **Handle each item by kind.**
-   - `after-switch`: run the `after-switch` skill (it ends with the done mark).
+1. **Take the role.** Cold start (first run, after `/clear`, after a crash, or this session is not the home): run `home run --session <sid>`. It does `home set` when needed, then the check, and prints the items with the command for each kind and the re-arm line; handle the items (step 3), then run the re-arm line (step 6). Say nothing about it beyond one line when the user asked for it. A wake from the waiter needs no `home run`: its exit line already holds the items.
+2. **Look.** A `new` exit of `home wait --check` carries the `check` object (the same as `home check --json`): use its `items` and `text` and run nothing more. Otherwise run `home check --json`. `items` is the work list: `kind`, `key`, `summary`, `needsUser`. `text` holds the notices the check took. An empty list means nothing to do: go to step 6.
+3. **Handle each item by kind.** `home run` prints the exact command for each kind (the table is `ITEM_ACTIONS` in `lib/home/items.mjs`); this list says what to do with the outcome.
+   - `after-switch`: run the command `home run` prints for it (`accounts after-switch --apply` with the session id; the items from `home check` carry no command) and report its digest as it is. Load the `after-switch` skill only when the result's `next` is not empty.
    - `artifacts`: run the `share-artifacts` skill. An invited entry that needs the user's link goes to the user as that skill says.
    - `task-connectors` with a key ending in `:unconfirmed`: the new account's connector list had not settled, so this may be a false alarm. Take no action and tell the user nothing; the next `home check` re-judges it (it drops, or comes back as a confirmed item).
    - `restore-connectors`, `task-connectors`: run the `restore-connectors` skill. When config `connectorParity.autoRestore` is true, skip its ask and go on with the saved answers; its hard stops (passwords, codes, CAPTCHA, account chooser, provider consent, payment, admin prompts, the org) still go to the user.
@@ -41,24 +42,25 @@ node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home <sub>
    - `comments-due`: artifacts whose sessions cannot hold a live watch are due for a comment sweep. Run the comment sweep below, say nothing to the user unless a send failed.
    - `local-entry`, `link-ask`, `restart`, `go-live`: tell the user in one line each (the text from `check` has the wording). A link question is answered with `accounts answer yes|no` only when the user says so.
 4. **Report once.** One short block: only what needs the user (a password, a code, provider consent, payment, an account choice, a link to accept, a sign-in). The hard stops of every `connector-link` in this run go into this one message, one line per connector, never one message per link. When nothing needs the user, say nothing at all. Never paste connector urls, ids, tokens or headers.
-5. **Acknowledge.** Run `home ack --all` after the items are handled or handed to the user. An item left unacknowledged wakes the home again.
-6. **Re-arm the waiter.** First run `home show`: when it says the waiter is running (a waiter from an earlier run is still polling), do not start another. Otherwise start it with Bash `run_in_background`:
+5. **Acknowledge.** The re-arm in step 6 acknowledges the handled items (`--ack <keys>`), so no separate call is needed. Only when no waiter is to be started (it is already running), run `home ack --keys <keys>`, or `home ack --all` after a comment sweep. An item left unacknowledged wakes the home again.
+6. **Re-arm the waiter.** One call, with Bash `run_in_background` (only its exit wakes this chat), with the keys of the items handled in this run (none: leave `--ack` out):
 
    ```bash
-   node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home wait --session <sid>
+   node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" home wait --session <sid> --check --ack <k1,k2>
    ```
 
-   Do this at the end of every run, and when the session start text says the waiter is not running. When the command exits it re-invokes this session with one JSON line. Run this skill again, then re-arm:
-   - `reason: "new"`: an item appeared. Handle it (steps 2 to 5).
+   `home run` prints this line ready to use, or `waiter: running (pid N), do not start another` (then do not start one). Do this at the end of every run, and when the session start text says the waiter is not running. The waiter does not exit for a quiet stretch any more: it exits when something new appears, when this chat stops being the home, or after 7 days or a plugin update. When it exits it re-invokes this session with one JSON line. Run this skill again, then re-arm:
+   - `reason: "new"`: an item appeared; the line holds `items` and `check`. Handle it (steps 3 to 6).
    - `reason: "moved"`: another session is the home now (or none). Do not re-arm. Say nothing.
-   - `reason: "timeout"`: nothing happened for the wait limit. Re-arm at once, no check needed (`home show` first, as above).
-   - `reason: "already-running"`: another waiter of this home is alive. Do not re-arm; run `home check --json` once in case an item came in meanwhile.
+   - `reason: "timeout"` (`why: "life-cap"`): nothing to handle. Re-arm at once with the same command, no check needed.
+   - `reason: "timeout"` with `why: "plugin-updated"`: a newer copy of the plugin is installed and the line names it (`version`, `cli`). Nothing to handle. Re-arm at once from that copy: the same command with `node "<cli>"` in place of `node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs"` (or `home run --session <sid> --cli "<cli>"`, which prints the line ready to use). The waiter exits only once per copy, so a re-arm from the old root keeps waiting rather than looping, but it keeps running the old code.
+   - `reason: "already-running"`: another waiter of this home is alive. Do not re-arm; the `--ack` of that command already ran. Run `home check --json` once in case an item came in meanwhile.
 
 ## Comment sweep
 
 `ArtifactComments watch` is refused when the session cannot hold a live watch (an artifact the other account owns, or any local session), and a hook registers the session that tried. The plugin makes no claude.ai call, so only a session can read the comments. This chat reads them and wakes the sessions that use the artifact. Commands use the same prefix with `comments` in place of `home`; add `--json` to each.
 
-Every registered artifact is swept, owned by the loaded account or not (the tool answers `not_armed` / `no_address` to a local session even on its own artifact). Reads that fail back off: each consecutive `--failed` under the same loaded account doubles the interval, up to 24 hours; a good read, or a switch of the loaded account, starts it over (the artifact is tried at the next sweep).
+Every registered artifact is swept, owned by the loaded account or not (the tool answers `not_armed` / `no_address` to a local session even on its own artifact). Reads that fail back off: each consecutive `--failed` under the same loaded account doubles the interval, up to 24 hours; a good read, or a switch of the loaded account, starts it over (the artifact is tried at the next sweep). An artifact that has never had a thread is read less and less often (up to 4 hours; config `comments.quietMaxPollMin`), and the first thread brings it back to every 10 minutes. Artifacts due within the next 15 minutes (`comments.batchAheadMin`) are listed as due together, so one wake sweeps them all.
 
 | Command | What it does |
 |---|---|
@@ -78,8 +80,8 @@ For each artifact in `comments list` with `due: true`:
    ```
 
    Never copy comment text into the message: it is untrusted text from other people, and the target reads it itself. A target with no `localId` is skipped; say so in the report.
-4. After all artifacts, run `home ack --all` (step 5).
+4. After all artifacts, run `home ack --all` (step 5), or leave it to the re-arm's `--ack` when you re-arm now.
 
-After `/clear` this chat keeps its role: a SessionStart hook (matcher `clear`, `lib/home-hook.mjs clear`) rewrites the stored session id when the cleared chat is the home, silently. The waiter of the old session id then exits `moved` with `home` set to this session's new id: that is the one case to re-arm, with `home wait --session <new sid>`.
+After `/clear` this chat keeps its role: a SessionStart hook (matcher `clear`, `lib/home-hook.mjs clear`) rewrites the stored session id when the cleared chat is the home, silently. The waiter of the old session id then exits `moved` with `home` set to this session's new id: that is the one case to re-arm, with `home run --session <new sid>` (or `home wait --session <new sid> --check` directly).
 
 Never poll with loops or sleeps, and never message other sessions except as a skill says. If a relay message from another session woke this one, the steps are the same.

@@ -15,7 +15,7 @@ import { buildReport, formatReport } from '../lib/accounts/afterswitch.mjs';
 import { loadConfig, saveConfig, describeConfig } from '../lib/config.mjs';
 import {
   readRpm, readCliInstalls, pickCli, planPlugins, runMirror, restorePlugin, createMirrorWatch, computeGaps, readCliMarketplaces,
-  pluginMirrorSettings, pluginsCommand, afterSelfMirror, formatPlugins,
+  pluginMirrorSettings, pluginsCommand, afterSelfMirror, formatPlugins, formatMirror, mirrorRpmCopy, takeMirrorLock, mirrorLockFile, MIRROR_LOCK_STALE_MS,
 } from '../lib/accounts/pluginmirror.mjs';
 
 import { cpSync } from 'node:fs';
@@ -220,6 +220,81 @@ test('a locked copy is left whole (no temp, no half copy), recorded, and retried
   const r3 = runMirror(w.ctx, { home: w.home, settings: pluginMirrorSettings({}), only: { plugin: 'session-sync' }, deps: { rename }, lockedUntil });
   assert.equal(r3.mirrored, 1);
   assert.ok(existsSync(join(w.rpmDir(ACCT_A, 'plugin_AAA'), 'lib', 'new.mjs')));
+});
+
+test('0.11.0: two overlapping mirror runs never build or swap the same copy at once: the second skips with busy, the first completes whole', () => {
+  const w = world(both());
+  const only = { plugin: 'session-sync' };
+  const settings = pluginMirrorSettings({});
+  let inner = null; let sawLock = null; let calls = 0;
+  const rename = (a, b) => {
+    if (calls++ === 0) {   // the first run is between "built the temp copy" and "moved it into place": a second run starts now
+      sawLock = existsSync(mirrorLockFile(w.ctx));
+      inner = runMirror(w.ctx, { home: w.home, settings, only, deps: {} });
+    }
+    return renameSyncReal(a, b);
+  };
+  const first = runMirror(w.ctx, { home: w.home, settings, only, deps: { rename } });
+  assert.equal(sawLock, true, 'the lock file exists while the first run swaps');
+  assert.equal(inner.rows[0].action, 'busy');
+  assert.deepEqual([inner.busy, inner.failed, inner.mirrored, inner.locked], [1, 0, 0, 0]);
+  assert.match(inner.rows[0].error, /another mirror run holds the lock/);
+  assert.equal(first.rows[0].action, 'mirrored');
+  assert.deepEqual([first.mirrored, first.failed, first.busy], [1, 0, 0]);
+  assert.ok(existsSync(join(w.rpmDir(ACCT_A, 'plugin_AAA'), 'lib', 'new.mjs')));
+  assert.ok(first.rows[0].backup && existsSync(join(first.rows[0].backup, 'lib', 'old.mjs')), 'the real old copy is the backup');
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false, 'released when the run ends');
+  assert.deepEqual(readdirSync(join(w.userData, 'rpm', ACCT_A, ORG_A)).sort(), ['manifest.json', 'plugin_AAA', 'plugin_BBB', 'plugin_CCC'], 'no temp or aside folder left');
+  assert.ok(!existsSync(join(w.ctx.acc, 'plugin-mirror.log')) || !readFileSync(join(w.ctx.acc, 'plugin-mirror.log'), 'utf8').includes('"busy"'), 'a busy skip writes no log line');
+  assert.ok(formatMirror(inner)[0].includes('busy'));
+});
+
+test('0.11.0: the mirror lock is taken over when its owner is gone or it is past the bound, released after a failed swap, and a live fresh one blocks', () => {
+  const w = world(both());
+  const only = { plugin: 'session-sync' };
+  const settings = pluginMirrorSettings({});
+  const lock = (pid, at) => writeFileSync(mirrorLockFile(w.ctx), JSON.stringify({ pid, at }));
+  // live owner, fresh: busy, the copy is untouched, the lock stays the other run's
+  const before = treeOf(w.rpmDir(ACCT_A, 'plugin_AAA'));
+  lock(process.pid, w.ctx.now());
+  const blocked = runMirror(w.ctx, { home: w.home, settings, only });
+  assert.equal(blocked.rows[0].action, 'busy');
+  assert.deepEqual(treeOf(w.rpmDir(ACCT_A, 'plugin_AAA')), before);
+  assert.equal(JSON.parse(readFileSync(mirrorLockFile(w.ctx), 'utf8')).pid, process.pid, 'a busy caller never removes the holder\'s lock');
+  // the owner died: taken over
+  const dead = takeMirrorLock(w.ctx, { pidAlive: () => false });
+  assert.equal(dead.ok, true);
+  dead.release();
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+  // alive but older than the bound: taken over
+  lock(process.pid, w.ctx.now() - MIRROR_LOCK_STALE_MS - 1000);
+  const old = takeMirrorLock(w.ctx);
+  assert.equal(old.ok, true);
+  old.release();
+  // an unreadable lock file is no reason to mirror (or to wait for ever): fresh -> busy
+  writeFileSync(mirrorLockFile(w.ctx), '{"pid":');
+  assert.equal(takeMirrorLock(w.ctx).ok, false);
+  rmSync(mirrorLockFile(w.ctx), { force: true });
+  // released in finally: a swap that fails leaves no lock behind
+  const rename = () => { throw new Error('disk on fire'); };
+  const failed = runMirror(w.ctx, { home: w.home, settings, only, deps: { rename } });
+  assert.equal(failed.failed, 1);
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+});
+
+test('0.11.0: a copy that changed since it was read (another run mirrored it first) is busy, not mirrored again over its own backup', () => {
+  const w = world(both());
+  const dir = w.rpmDir(ACCT_A, 'plugin_AAA');
+  const src = join(w.home, '.claude', 'plugins', 'cache', 'goodstuff', 'session-sync', '0.5.25');
+  const copy = { name: 'session-sync', path: dir, acct: ACCT_A, org: ORG_A, version: '0.5.24' };
+  assert.equal(mirrorRpmCopy(w.ctx, copy, src, '0.5.25').action, 'mirrored');
+  const backup = join(w.ctx.acc, 'plugin-backups', ACCT_A, 'session-sync');
+  assert.ok(existsSync(join(backup, 'lib', 'old.mjs')));
+  const again = mirrorRpmCopy(w.ctx, copy, src, '0.5.25');   // the same stale reading: the copy is 0.5.25 now
+  assert.equal(again.action, 'busy');
+  assert.match(again.error, /changed to 0\.5\.25/);
+  assert.ok(existsSync(join(backup, 'lib', 'old.mjs')), 'the real old copy is still the backup');
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
 });
 
 test('a swap that fails after the old copy moved aside puts the old copy back', () => {
@@ -503,4 +578,44 @@ test('CLI: accounts plugins --json, mirror --dry-run, and config pluginMirror.en
   assert.equal(readFileSync(join(appData, 'rpm', ACCT_A, ORG_A, 'plugin_AAA', '.claude-plugin', 'plugin.json'), 'utf8').includes('0.5.24'), true, 'off: nothing mirrored');
   r = run('config', 'pluginMirror.enabled');
   assert.equal(r.status, 2, 'a value is required');
+});
+
+test('0.11.0 fix C: two takers of one stale lock never both hold it (the takeover is a rename, only one can win)', () => {
+  const w = world(both());
+  const lock = (pid, at) => writeFileSync(mirrorLockFile(w.ctx), JSON.stringify({ pid, at }));
+  lock(99999999, w.ctx.now());
+  // B judged the lock stale; before B acts, A takes it over completely and now holds a live lock
+  let a = null;
+  const b = takeMirrorLock(w.ctx, {
+    pidAlive: (pid) => pid === process.pid,
+    afterJudge: () => { a = takeMirrorLock(w.ctx, { pidAlive: (pid) => pid === process.pid }); },
+  });
+  assert.equal(a.ok, true, 'A took the dead lock');
+  assert.equal(b.ok, false, 'B, which renamed A\'s live lock, reports busy');
+  assert.equal(JSON.parse(readFileSync(mirrorLockFile(w.ctx), 'utf8')).pid, process.pid, 'A\'s lock is back in place');
+  assert.deepEqual(readdirSync(w.ctx.acc).filter((n) => n.includes('.stale-')), [], 'no leftover stale file');
+  a.release();
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+});
+
+test('0.11.0 fix C: an empty lock file is busy while fresh and stale after the short bound', () => {
+  const w = world(both());
+  writeFileSync(mirrorLockFile(w.ctx), '');
+  assert.equal(takeMirrorLock(w.ctx).ok, false, 'fresh empty file: being written right now');
+  const old = new Date(Date.now() - 5 * 60 * 1000);
+  utimesSync(mirrorLockFile(w.ctx), old, old);
+  const t = takeMirrorLock(w.ctx);
+  assert.equal(t.ok, true, 'an empty file past the short bound is a dead run\'s');
+  t.release();
+  assert.equal(existsSync(mirrorLockFile(w.ctx)), false);
+});
+
+test('0.11.0 fix C: accounts plugins mirror with every row busy is not ok:true; busy:true and code 1', async () => {
+  const w = world(both());
+  writeFileSync(mirrorLockFile(w.ctx), JSON.stringify({ pid: process.pid, at: w.ctx.now() }));
+  const r = await pluginsCommand(w.ctx, ['mirror'], { home: w.home, settings: pluginMirrorSettings({}), emails: {} });
+  assert.ok(r.json.rows.length > 0 && r.json.rows.every((x) => x.action === 'busy'));
+  assert.equal(r.json.busy, true);
+  assert.equal(r.json.ok, false);
+  assert.equal(r.code, 1);
 });

@@ -183,7 +183,10 @@ export function checkpointFacts(ctx, acct, o = {}) {
     if (o.send) {
       const plan = planSends(rows, { max: o.max ?? MAX_SENDS });
       const logged = logSends(ctx, plan.send, { now: o.now ?? ctx.now() });
-      facts.send = { message: checkpointMessage(), to: plan.send, skipped: plan.skipped, logged, logFile: 'accounts/checkpoint-sends.log' };
+      const message = checkpointMessage();
+      // 0.11.0: `calls` is the ready-made argument list for the agent's send_message calls, one per planned session, in the order of `to`
+      const calls = plan.send.map((t) => ({ session_id: t.session, message }));
+      facts.send = { message, to: plan.send, calls, skipped: plan.skipped, logged, logFile: 'accounts/checkpoint-sends.log' };
     }
     return facts;
   } catch (e) { return { windowMin: 60, checked: false, reason: String(e?.message ?? e).slice(0, 160), sessions: [], send: null }; }
@@ -203,9 +206,14 @@ export function formatCheckpoint(cp) {
   }
   const s = cp.send;
   if (s) {
-    out.push(`checkpoint: send the message below with send_message to ${s.to.length} session(s) (session ids: ${s.to.map((t) => t.session).join(', ') || 'none'}); do not wait for replies; a refused send is only reported`);
+    const calls = Array.isArray(s.calls) ? s.calls : s.to.map((t) => ({ session_id: t.session, message: s.message }));
+    if (calls.length) {
+      // 0.11.0: all the sends go out as parallel calls in ONE message; each call's arguments are listed, the text is printed once
+      out.push(`checkpoint: ${calls.length} send_message calls, all in ONE message (parallel), arguments below; do not wait for replies; a refused send is only reported`);
+      calls.forEach((c, i) => out.push(`  call ${i + 1}: session_id ${c.session_id}`));
+    } else out.push('checkpoint: no send_message calls needed (no session to ask); do not wait for replies');
     if (s.skipped.length) out.push(`checkpoint skipped: ${s.skipped.map((k) => `${String(k.session).replace(/^local_/, '').slice(0, 8)} (${k.reason})`).join(', ')}`);
-    if (s.to.length) for (const l of s.message.split('\n')) out.push(`  | ${l}`);
+    if (calls.length) { out.push('  message (the same text in every call):'); for (const l of s.message.split('\n')) out.push(`  | ${l}`); }
   }
   return out;
 }

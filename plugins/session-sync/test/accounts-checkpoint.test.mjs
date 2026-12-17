@@ -181,7 +181,7 @@ test('formatCheckpoint: titles, sizes, marker state, the /compact advice over 12
   assert.match(text, /Big one .*~150k tokens, no checkpoint; run \/compact after the checkpoint/);
   assert.match(text, /Small one .*~30k tokens, checkpoint \S+ \(older than the last turn\)$/m);
   assert.doesNotMatch(text, /Small one.*run \/compact/);
-  assert.match(text, /send_message to 2 session/);   // the small one's marker is older than its last turn, so it is asked again
+  assert.match(text, /checkpoint: 2 send_message calls, all in ONE message \(parallel\)/);   // the small one's marker is older than its last turn, so it is asked again
 });
 
 test('checkpointFacts: an unknown loaded account is reported, never thrown', () => {

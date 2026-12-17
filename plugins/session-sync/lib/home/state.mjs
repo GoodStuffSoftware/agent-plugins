@@ -59,6 +59,11 @@ export function writeLastNew(ctx, fp, now = ctx.now()) { try { writeJsonAtomic(w
 /** The item set is empty: forget the fingerprint but keep the time, so a flapping item still waits out the gap. */
 export function clearLastNew(ctx) { try { const l = readLastNew(ctx); if (l && l.fp !== '') writeJsonAtomic(waitFile(ctx), { fp: '', at: l.at }); } catch { /* none */ } }
 
+export const updateSeenFile = (ctx) => accPath(ctx, 'home-update.json');
+/** 0.11.0: the newer plugin copies a waiter already exited `plugin-updated` for, as `<path>@<version>` keys (newest last). A waiter exits at most once per copy. */
+export function readUpdateSeen(ctx) { const a = readJson(updateSeenFile(ctx), null); return Array.isArray(a?.seen) ? a.seen.filter((k) => typeof k === 'string') : []; }
+export function writeUpdateSeen(ctx, seen, now = ctx.now()) { writeJsonAtomic(updateSeenFile(ctx), { seen: [...new Set(seen)].slice(-20), at: now }); }
+
 export const waitLockFile = (ctx) => accPath(ctx, 'home-wait.lock');
 /**
  * An exclusive-create lock so two waiters started at once cannot both pass the guard. Returns {ok:true} for the one that made it, else {ok:false, pid}.

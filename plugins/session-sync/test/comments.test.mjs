@@ -424,9 +424,9 @@ test('backoff and reset: quiet sweeps double the interval up to maxPollMin; a ch
 });
 
 test('settingsOf: defaults, a bad value falls back, maxPollMin never below pollMin', () => {
-  assert.deepEqual(settingsOf({}), { relay: true, pollMin: 10, maxPollMin: 60 });
-  assert.deepEqual(settingsOf({ comments: { relay: false, pollMin: 0, maxPollMin: 'x' } }), { relay: false, pollMin: 10, maxPollMin: 60 });
-  assert.deepEqual(settingsOf({ comments: { pollMin: 90, maxPollMin: 30 } }), { relay: true, pollMin: 90, maxPollMin: 90 });
+  assert.deepEqual(settingsOf({}), { relay: true, pollMin: 10, maxPollMin: 60, quietMaxPollMin: 240, batchAheadMin: 15 });
+  assert.deepEqual(settingsOf({ comments: { relay: false, pollMin: 0, maxPollMin: 'x' } }), { relay: false, pollMin: 10, maxPollMin: 60, quietMaxPollMin: 240, batchAheadMin: 15 });
+  assert.deepEqual(settingsOf({ comments: { pollMin: 90, maxPollMin: 30 } }), { relay: true, pollMin: 90, maxPollMin: 90, quietMaxPollMin: 240, batchAheadMin: 15 });
 });
 
 /* ---------------------------------------------------------------- the home item */
@@ -437,7 +437,7 @@ test('item: comments-due appears while an entry is due; its key carries the wind
   addWatch(reg, { id: ART, cliId: SID1, now: w.now - MIN });
   addWatch(reg, { id: ART2, cliId: SID1, now: w.now - MIN });
   writeRegistry(w.ctx, reg);
-  const at = (now, cfg = CFG) => collectItems(w.ctx, { now, cfg, active: A }).filter((i) => i.kind === 'comments-due');
+  const at = (now, cfg = { comments: { batchAheadMin: 0 } }) => collectItems(w.ctx, { now, cfg, active: A }).filter((i) => i.kind === 'comments-due');   // 0.11.0: batch-ahead off, so the count is of what is due now
   const [i0] = at(w.now);
   assert.equal(i0.key, `comments-due:${windowOf(w.now, 10)}`);
   assert.equal(i0.summary, '2 artifacts due for a comment sweep');

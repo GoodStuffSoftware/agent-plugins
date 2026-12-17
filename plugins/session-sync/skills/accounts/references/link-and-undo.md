@@ -1,0 +1,149 @@
+# Linking, unlinking and rollback
+
+The full link flow for the accounts skill: see, explain, link, go-live, checklist, unlink, rollback and the claude.ai-only checklist. Commands use the same prefix as the skill.
+
+## 1. See what is on this machine
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts status
+```
+
+Read it back to the user in plain words:
+
+- **Accounts** - the 8-character ids, `*` marks the one signed in now. Fewer than two accounts means there is nothing to link; say so and stop.
+- **Pairs** - `pending` means nobody has answered yet.
+- **Linked / Conversations** - how many conversations, how many are `split` (two accounts saved different copies since the last pass; the next pass fixes it) or `missing` a name.
+- **App** - `running` or `stopped`. The first link needs it stopped.
+- **Owed / Waiter** - work waiting for the app to stop, and whether a background waiter is armed for it.
+- **Account switch / conversations** - once linked, a switch between accounts needs nothing from the user. `Account switch` says who is signed in and, for a few seconds after a switch, which folder is being left alone. A line `Conversation <id> was continued from an older copy` is a case the plugin already resolved (the newest version is kept everywhere, the older one is in `rectify-backups`); report it, do not ask the user to do anything. A line `Conversation <id> is still running in <account>` means a direct switch with a conversation open: it keeps working in the account it started in and shows as an idle copy in the other; suggest finishing it before switching straight between accounts, nothing more.
+- **Tasks due a catch-up** - local scheduled tasks that will run once when the app next loads. Warn the user before the first link: linking can make tasks the other account had missed run once.
+- **Skipped at the usage limit** - tasks the app skipped because an account hit its limit and that have not run since. "Made up once when the app next loads" needs nothing (the app's own missed-run scan fires the latest slot once, however many runs were skipped; a one-shot is kept). "Will not be made up" means the run state is already past the skipped slot: tell the user, who can run that task by hand. Detection only; session-sync never rewinds run times.
+- **Connectors, artifacts, plugins missing** - the claude.ai-only list for step 6.
+
+## 2. Explain what is shared and what is not
+
+Say this before asking for a yes:
+
+**Shared across the linked accounts** (each account keeps working from its own folder; the plugin keeps the folders in step):
+- every Code-tab conversation, so any of them can be continued from either account;
+- local scheduled tasks, with run history kept in step so nothing runs twice (the loaded account's file gets only the newer run times, by a re-read, atomic write that leaves it untouched when nothing changes; its task definitions wait for the full pass);
+- per-account settings: the task backlog, presets, UI and permission preferences, tool toggles, Remote Control folder preferences;
+- Cowork memory.
+
+**Stays with each account** (the plugin cannot move it):
+- the app's sign-in and this device's identity;
+- cloud sessions, cloud routines, projects, chats, artifacts and connectors: claude.ai keeps these with the account that made them;
+- server-side bridge and Remote Control state, and plugins installed from the server.
+
+Two honest limits: a conversation continued from the second account exists as two copies until the next pass (every SessionStart, before every push, after every pull), then the newest wins and the older copy is kept in a backup folder. Nothing is ever erased; displaced files are copied aside first. Delete, memory, tasks and settings backups are never erased; only the backups of replaced conversation copies are pruned, after 14 days. While Claude runs, a copy saved by a parked session is held and not overwritten; the plugin records the inode of its own links (`accounts/own-links.json`) so they are not taken for a parked session's. A conflict is reported only when another copy holds work the winner was continued from lacks, not for an older save. To see what a pass would change without writing anything, run `accounts rectify --dry-run --json`.
+
+## 3. Link
+
+Ask the user plainly whether to share conversations between these accounts. On yes:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts answer yes
+```
+
+- **Claude is stopped**: the link runs now (a verified backup first, then the link).
+- **Claude is running**: the link is armed and runs when the app exits. Lead with this one line: **Restart Claude to sync your accounts: quit Claude from the tray icon or app menu and the sync starts right away; open Claude again when the notice says it is done.** (Windows: tray icon; macOS: Cmd+Q.) Then the details: closing the window only hides it; the app keeps running. The link starts about 10 to 40 seconds after the last Claude process ends (a full quit can take over a minute) and a notification says when it is done, unless notifications are turned off.
+
+Then, once the user has relaunched Claude:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts rectify
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts status
+```
+
+Expect `Linked: yes`, `0 split`, `0 missing`, and a last pass of `link ok`. The old conversations should now be in the sidebar; suggest the user open one and send a message to confirm.
+
+Related commands: `accounts link` arms the same waiter without answering again; `accounts link --now` runs immediately and is refused (exit 3) while Claude is running.
+
+`accounts answer no` records that the user does not want this; nothing is touched. To stop the question and all automatic action, use the setting:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" config accountLink off    # ask (default), auto, or off
+```
+
+`ask` asks once per account pair, `auto` links without asking, `off` never asks and never touches the per-account folders. The environment variable `CLAUDE_PLUGIN_OPTION_ACCOUNTLINK` overrides the file.
+
+### The whole go-live in one command
+
+This is the route when the user wants the link done end to end. Run it yourself, in this order:
+
+1. Run `accounts status` and tell the user in plain words what will be linked. Ask for a clear yes. Do not run the next command without it.
+2. Run:
+
+   ```bash
+   node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts go-live --yes --quit-app
+   ```
+
+   Add `--no-relaunch` only if the user wants to start Claude themselves. The command records the answer, starts ONE hidden background runner that survives the quit, and returns at once.
+3. Tell the user, leading with this one line: **Restart Claude to sync your accounts: quit Claude from the tray icon or app menu, the sync starts right away and Claude reopens by itself when it is done.** Then the details: a small tray icon (Windows; a notification on macOS and Linux) shows the step while it works and says when it is done, and `config progressIcon false` turns that off; there is no time limit and nothing needs to be run again, **this session stops when Claude closes**, and the result is shown at the start of their next session. Mention the log path the command printed.
+
+What the runner does after you are gone: a few seconds later it asks Claude to quit (macOS), waits for it to stop with no time limit (a runner that dies, for example at a reboot, is started again by the next session start; running the command again swaps a waiting runner of an older plugin version for the current one), takes the backup, links, verifies that every folder holds every conversation (0 split, 0 missing), starts Claude again (right after the link is verified or rolled back, and also when the go-live ends in failure after Claude was quit; not with `--no-relaunch`), waits for every copy of session-sync (the app's own and the one terminal sessions run) to be able to link, runs a rectify pass and checks the remote for duplicates. A link or verify failure rolls back by itself. If a copy cannot filter mirrored records yet, push is paused and switched back on once every copy can. The app refreshes its own copies when it starts; a terminal copy needs `claude plugin update session-sync@<marketplace> --scope user`.
+
+Asking Claude to quit works on macOS. On Windows and Linux it is not available (on Windows an outside quit ends the app before its own shutdown has saved everything, so it is not offered). The command then says so: ask the user to quit Claude from the tray icon (Windows) or the app menu. Closing the window only hides it. The runner waits for that.
+
+When the user's next session starts, the plugin adds the result to your context once (status, counts, anything that needs them, the log path). If the runner is still busy it says so. Tell the user the result in one or two plain lines. To follow it yourself: `accounts status` (the `Go-live:` line), or `go-live-result.json` and `go-live.log` in the accounts folder. Running the command again resumes an unfinished go-live.
+
+### After the go-live: the checklist
+
+The link moves what is on this machine. Work through this yourself where you can, and give the user only what needs their hands. Start from `accounts status --all`.
+
+1. **Connectors the other account had.** If the mcp-registry search and suggest tools are available, use them for each connector listed under "Connectors missing" so the user gets Connect buttons. Otherwise name each one and say where to add it (claude.ai, Settings, Connectors).
+2. **Custom connectors.** The registry cannot offer these. List each URL for the user to add themselves.
+3. **Artifact shares.** List the artifacts under "Artifacts from other accounts" so the user can share them with this account or republish them.
+4. **Chat memory, profile and custom instructions.** The user copies these by hand from the other account's settings. Say so once, briefly.
+5. **The other account from the terminal.** Run `claude auth status`. If the terminal CLI is signed in as the other account, you can read that account's sessions and routines without switching anything: `claude -p --resume <session id> --allowedTools "Read,Grep,Glob" "<question>"`. Keep the allow-list read-only: never let it edit files or run commands.
+
+Step 6 below covers the rest of the claude.ai-only list.
+
+## 4. Undo: unlink
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts unlink                    # Claude stopped
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts unlink --when-app-exits   # Claude running: quit it from the tray
+```
+
+Unlink keeps the newest content of every conversation, leaves each one in the account that first had it, removes the mirrored copies and splits tasks and backlog back by origin. The accounts stop being linked and the pair answers reset to "no". It is the gentle undo.
+
+To link again later after an unlink or a rollback, run `accounts answer yes`: an explicit yes also re-answers pairs set to "no" and links with a fresh backup. The SessionStart hook never asks about a "no" again by itself. Do not edit `state.json`.
+
+## 5. Undo: rollback
+
+Use this when something looks wrong and the user wants the folders as they were before the first link. The app must be stopped.
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts rollback --dry-run   # what it would do
+node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts rollback
+```
+
+It restores the backup taken before the link, keeping task run times at their newest so nothing fires twice (add `--exact` to restore the task files byte for byte instead), puts any conversation created since the backup back in its home folder as a single file, and resets the pairs to "no". It always uses the backup taken before the first link (a safety copy taken when another account joins later is never the target). It holds `accounts.lock` while it runs: exit 3 can also mean a pass is running right now, so wait a minute and run it again. If it stops part way (exit 1), no pass or unlink runs until a rollback has finished: fix the cause and run it again. Exit 3 also means there is no backup to roll back to.
+
+Rollback also brings back what was deleted after the link: a conversation or scheduled task that existed when the backup was taken and was deleted since returns (the tombstones that came later are removed), and a restored task keeps the backup's last run time, so its catch-up can run once. Edits made after the link are reverted too; the newer copies stay in a `pre-rollback-<stamp>` folder in `~/.claude/session-sync/accounts/`.
+
+**If the plugin itself is broken**, the backup folder carries its own copy of the rollback that needs no plugin, only Node. The folder is `~/.claude/session-sync/accounts/backup/<stamp>/` (on Windows `%USERPROFILE%\.claude\session-sync\accounts\backup\<stamp>\`); `accounts status --json` shows the stamp as `backupId`.
+
+```bash
+node "<backup folder>/rollback.mjs" --dry-run
+node "<backup folder>/rollback.mjs"
+```
+
+Before downgrading the plugin to 0.3.0, always unlink or roll back first. 0.3.0 has no push filter and would upload every mirrored copy.
+
+## 6. The claude.ai-only checklist
+
+A link moves what is on this machine. What claude.ai holds server-side needs hand work, and the user is the only one who can do it. Rerun `accounts status --all` and go through the lists it prints (it never shows credentials, ids or query strings):
+
+1. **Connectors** - each one listed under "Connectors missing": add it at claude.ai, Settings, Connectors, while signed into the new account.
+2. **Artifacts** - each one listed under "Artifacts from other accounts": share it with this account on claude.ai, or republish it from this account. Do this too for the artifacts that scheduled tasks and routines write to.
+3. **Shared data stores** that routines write to (an artifact or data store used as a log or inbox): share them with the second account, or point the routines at one both can reach.
+4. **Cloud routines** - they stay with the account that made them; recreate the ones wanted under the new account.
+5. **Chat memory** - copy it by hand (claude.ai Settings, memory) from the old account to the new one.
+6. **Profile and custom instructions** - copy them by hand.
+7. **Project knowledge** - re-upload what the new account needs.
+8. **Plugins** - install the ones listed under "Plugins missing".
+
+Mention that the artifact list is capped at the newest 20 unless `--all` is given.
+

@@ -27,6 +27,7 @@ import { listFolders, accountsOf, groupOf, pendingPairs } from '../accounts/fold
 import { lockfilePresent } from '../accounts/appstate.mjs';
 import { afterSwitchOpen } from '../accounts/restore-due.mjs';
 import { restorePeek } from '../accounts/connrestore.mjs';
+import { readPostSwitch, digestLines } from '../accounts/afterswitch.mjs';
 import { peekConnectorReport } from '../accounts/connectors.mjs';
 import { peekLocalEntryNotice } from '../accounts/localentries.mjs';
 import { peekGoLiveReport } from '../accounts/golive.mjs';
@@ -38,6 +39,25 @@ import { readProfiles, pendingLinks } from '../accounts/cliprofiles.mjs';
 const lower = (s) => String(s ?? '').toLowerCase();
 const h = (s, n = 16) => createHash('sha256').update(s).digest('hex').slice(0, n);
 const DAY7 = 7 * 24 * 3600 * 1000;
+
+/**
+ * 0.11.0: what the home chat does with each item kind, in one place (`home run` prints it; the home skill's item table is checked against these keys).
+ * `command`: the one plugin command to run (null: none, `<...>` marks a value from the item); `skill`: the skill to load only when needed; `app`: needs a tool only
+ * the app's session has; `user`: goes to the user. Text is short on purpose: the skill holds the long form.
+ */
+export const ITEM_ACTIONS = Object.freeze({
+  'after-switch': { command: 'accounts after-switch --apply --session <sid>', skill: 'after-switch', app: false, user: false, how: 'run the command and report its digest as it is; load the after-switch skill only when `next` is not empty' },
+  artifacts: { command: 'artifacts pending --json', skill: 'share-artifacts', app: true, user: false, how: 'run the share-artifacts skill; an invited entry that needs the user\'s link goes to the user' },
+  'restore-connectors': { command: 'accounts connectors --restore-plan', skill: 'restore-connectors', app: true, user: false, how: 'run the restore-connectors skill; with `route: "web"` run `accounts connector-add-web --all --to <account>` in the background' },
+  'task-connectors': { command: 'accounts connectors --restore-plan', skill: 'restore-connectors', app: true, user: false, how: 'run the restore-connectors skill; a key ending in `:unconfirmed` needs no action (the next check re-judges it)' },
+  'connector-link': { command: null, skill: 'restore-connectors', app: true, user: true, how: 'hand `item.link` to one background browser subagent; only a hard stop goes to the user' },
+  'local-entry': { command: null, skill: null, app: false, user: true, how: 'tell the user in one line (type /mcp in a new session)' },
+  'go-live': { command: null, skill: null, app: false, user: true, how: 'tell the user in one line (the text from `home check` has the wording)' },
+  'link-ask': { command: 'accounts answer yes|no', skill: null, app: false, user: true, how: 'ask the user; answer only when they say so' },
+  restart: { command: null, skill: null, app: false, user: true, how: 'tell the user in one line: Claude needs one restart' },
+  'session-report': { command: null, skill: 'restore-connectors', app: true, user: false, how: 'repair the named connectors in reconnect mode; hard stops go to the user' },
+  'comments-due': { command: 'comments list', skill: null, app: true, user: false, how: 'run the comment sweep; say nothing unless a send failed' },
+});
 
 /** `ask-claim-<pairhash>-<YYYYMMDD>` hash of the pending pairs (cli.mjs claimAsk uses it too). */
 export const askPairHash = (pend) => createHash('sha1').update(pend.join(',')).digest('hex').slice(0, 10);
@@ -74,7 +94,11 @@ export function collectItems(ctx, o = {}) {
 
   if (parity) safe(() => {
     const sw = afterSwitchOpen(ctx.acc, now);
-    if (sw) add('after-switch', `after-switch:${sw}`, 'the post-switch check has not been run');
+    if (!sw) return;
+    // 0.11.0: the summary is the digest (afterswitch.mjs digestLines) of the waiter's report for this switch; the command lives only in ITEM_ACTIONS (it needs the home's session id, which `home run` fills in)
+    let summary = 'the post-switch check has not been run';
+    try { const rep = readPostSwitch(ctx); if (rep && rep.sw === sw) summary = digestLines(rep).join(' '); } catch { /* the plain line */ }
+    add('after-switch', `after-switch:${sw}`, summary, false);
   });
   safe(() => {
     for (const e of peekArtifacts({ dir: join(S, 'artifact-queue'), stateDir: S, cfg, active, now })) {
