@@ -73,6 +73,7 @@ import { readHookInput } from './home/hook.mjs';
 import { webRoute, webForAccount, webLine, pickItem, addWeb, cliAccount } from './accounts/webadd.mjs';
 import { readProfiles, addProfile, removeProfile, checkProfiles, recordWebAdd, claimProfileRun } from './accounts/cliprofiles.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf, ownOrgOf } from './accounts/connsets.mjs';
+import { setFixerHold, holdReadyLine, holdClearLine, clearHoldAfterDone } from './accounts/fixerhold.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -1188,6 +1189,15 @@ function sessionUsedConnectors(ctx, args, env = process.env) {
 }
 
 /**
+ * 0.12.0: the one helper behind every write of the after-switch "done" mark (`--done`, and an `--apply` that marks done): write the mark, then lift the fixer
+ * hold this plugin set. A hold someone else set is left alone. Never throws; returns the clear result ({state: cleared|left|none|error}).
+ */
+function markDoneAndReleaseHold(ctx, sw) {
+  markAfterSwitchDone(ctx.acc, sw);
+  return clearHoldAfterDone({ ctx });
+}
+
+/**
  * 0.5.26: `accounts after-switch [--json] [--done]`: the post-switch report built live (the waiter's accounts/post-switch.json holds the early and final
  * ones; this adds the Remote Control name check and the bus failure count) and the steps only a session can do (sessionSteps, for the after-switch skill).
  * --done marks the switch done: no more nudges for it. `--apply` (0.11.0): afterSwitchApply below.
@@ -1198,7 +1208,7 @@ async function afterSwitchCommand(ctx, args) {
   const sw = rep?.sw ?? 0;
   const doneBefore = sw ? afterSwitchDoneAt(ctx.acc, sw) : null;
   const mark = !!rep && args.includes('--done');
-  if (mark) markAfterSwitchDone(ctx.acc, sw);
+  const hold = mark ? markDoneAndReleaseHold(ctx, sw) : null;   // 0.12.0: the one place the done mark and the fixer hold's release meet
   const s = rep?.steps ?? {};
   const done = !!doneBefore || mark;   // a switch marked done has no session steps left
   const sessionSteps = !rep || done ? [] : [
@@ -1208,13 +1218,14 @@ async function afterSwitchCommand(ctx, args) {
     ...(s.artifacts?.pending > 0 ? ['The artifact queue has pending entries: hand off to the share-artifacts skill.'] : []),
     'When done, run `accounts after-switch --done` to mark this switch done.',
   ];
-  if (args.includes('--apply')) return afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark, sessionSteps });
+  if (args.includes('--apply')) return afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark, sessionSteps, fixerHold: hold });
   const lines = [...formatReport(rep)];
   lines.push(usedConnectors.known ? `this session uses: ${usedConnectors.names.length ? usedConnectors.names.join(', ') : 'no connector'}` : 'this session\'s used connectors are not known (no session id or transcript): name no missing connector');
   if (doneBefore) lines.push(`already marked done at ${new Date(doneBefore).toISOString()}`);
   if (mark) lines.push('marked done: no more nudges for this switch');
+  if (hold) lines.push(holdClearLine(hold));
   sessionSteps.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, digest: digestLines(rep, { used: usedConnectors }) }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, digest: digestLines(rep, { used: usedConnectors, hold }), fixerHold: hold }, lines);
   return 0;
 }
 
@@ -1224,20 +1235,20 @@ async function afterSwitchCommand(ctx, args) {
  * holds no connector-check, restore-connectors or share-artifacts entry, no step returned an error, the report is final with a known restore parity, and the
  * session's own check was evaluated (a session id was given). The digest is digestLines (one source for text, JSON, home item).
  */
-async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark = false, sessionSteps = [] }) {
+async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, mark = false, sessionSteps = [], fixerHold = null }) {
   const cfg = loadConfig();
   const sid = sessionIdOf(args);
   const apply = rep ? await applyAfterSwitch(ctx, rep, { cfg }) : { mirror: { ran: false, ok: true, plugins: [], after: [] } };
   const evidence = rep ? await sessionEvidence(ctx, { sid, cfg }) : null;
   let local = []; try { local = Object.keys(readLocalRecord(ctx).entries); } catch { /* none known */ }
   const next = nextSteps(rep, { used: usedConnectors, evidence, sid, local });
-  const digest = digestLines(rep, { used: usedConnectors, evidence, apply });
   // an early report (the connector sets may not have settled) or an unknown restore parity (no captured set to compare) is not a finished check: never auto-marked done
   // no (valid) session id: evidence is null, this session's connector check was not evaluated, and marking the switch done would suppress the hook's own check for it
   const hold = !rep ? null : rep.stage !== 'final' ? 'early' : rep.steps?.restore?.known !== true ? 'restore-unknown' : !evidence ? 'no-session' : null;
   const open = next.some((n) => OPEN_KINDS.includes(n.kind)) || reportHasError(rep) || !!hold;
   const markedDone = !!rep && !open && !doneBefore && !mark;
-  if (markedDone) markAfterSwitchDone(ctx.acc, rep.sw);
+  const hold2 = markedDone ? markDoneAndReleaseHold(ctx, rep.sw) : fixerHold;   // 0.12.0: released when the done mark is written (--done was written, and released, by the caller)
+  const digest = digestLines(rep, { used: usedConnectors, evidence, apply, hold: hold2 });
   const done = !!doneBefore || mark || markedDone;   // `--done` (the caller's own word) was written before this ran
   const lines = [...digest];
   next.forEach((n, i) => lines.push(`${i + 1}. [${n.kind}] ${n.why}${n.how ? `\n   ${n.how.split('\n').join('\n   ')}` : ''}`));
@@ -1246,7 +1257,7 @@ async function afterSwitchApply(ctx, args, { rep, usedConnectors, doneBefore, ma
   else if (markedDone) lines.push('marked done: no more nudges for this switch');
   else if (hold && rep) lines.push(hold === 'early' ? 'not marked done: the report is still early (the connector sets may not have settled); run accounts after-switch --apply again in a few minutes' : hold === 'no-session' ? 'not marked done: no session id was given (--session <cliId>, or run it from a Claude Code session), so this session\'s connector check was not evaluated; run accounts after-switch --apply --session <id>, or --done when handled' : 'not marked done: the restore parity is not known yet (no captured connector set to compare); run accounts after-switch --apply again later, or --done when handled');
   else if (rep) lines.push('run accounts after-switch --done when these are handled');
-  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, apply, hold, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, markedDone: markedDone || mark }, lines);
+  emit({ ok: true, command: 'after-switch', report: rep, reportFile: postSwitchFile(ctx), done, doneAt: doneBefore, sessionSteps, usedConnectors, apply, hold, evidence: evidence ? { reasons: evidence.reasons, suspects: evidence.suspects, chronic: evidence.chronic } : { reasons: [], suspects: [], chronic: [] }, next, digest, fixerHold: hold2, markedDone: markedDone || mark }, lines);
   return 0;
 }
 
@@ -1432,7 +1443,14 @@ async function accountsCommand(sub, args) {
       const rcs = rcRestoreNow();
       const selfSessions = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_CODE_HOST_SESSION_ID];   // 0.5.28: the session running this command is never sent a checkpoint
       const r = await runReady(ctx, { to, live: has('--live'), checkpoint: has('--checkpoint'), noFix: has('--no-fix'), selfSessions, rc: { sweepExpected: !!rcs.enabled && rcs.liveRelink === 'idle-only' } });
-      emit(r, formatReady(r));
+      const cfgHold = loadConfig().fixerHold;
+      // 0.12.0: only this command sets the hold (never runReady, a hook or the waiter); set once the prep ran without a usage error; --no-hold for any automated caller
+      const hold = has('--no-hold') ? { state: 'skipped', why: '--no-hold' } : setFixerHold({ ctx, enabled: cfgHold.enabled, minutes: cfgHold.minutes });
+      r.fixerHold = { state: hold.state, ...(hold.until ? { until: hold.until } : {}), ...(hold.why ? { why: hold.why } : {}) };
+      const text = formatReady(r);
+      const hl = holdReadyLine(hold);
+      if (hl) text.splice(1 + r.reasons.length + (r.warnings?.length ?? 0), 0, hl);
+      emit(r, text);
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
       emit({ ok: false, command: 'ready', error: String(e?.message ?? e) }, [`accounts ready: ${e?.message ?? e}`]);
@@ -1675,7 +1693,7 @@ async function accountsCommand(sub, args) {
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--no-hold] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1906,6 +1924,22 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'fixerHold.enabled') {   // 0.12.0: false = accounts ready sets no hold on the auto-fixer
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config fixerHold.enabled <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ fixerHold: { enabled: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'fixerHold.minutes') {
+    const n = Number(value);
+    if (!String(value ?? '').trim() || !Number.isInteger(n) || n < 1 || n > 1440) { console.error(`"${value}" is not a valid fixerHold.minutes: use a whole number from 1 to 1440.`); process.exit(2); }
+    saveConfig({ fixerHold: { minutes: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
     const urls = value.split(/[\s,]+/).filter(Boolean);
     if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
@@ -1956,7 +1990,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 

@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS, commentsSettings, COMMENTS_DEFAULTS } from '../lib/config.mjs';
+import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS, commentsSettings, COMMENTS_DEFAULTS, fixerHoldSettings, FIXER_HOLD_DEFAULTS } from '../lib/config.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
 test.after(() => cleanupWorlds());
@@ -178,4 +178,32 @@ test('comments.quietMaxPollMin and batchAheadMin: defaults 240 and 15, range che
   assert.equal(commentsSettings({ comments: { batchAheadMin: 0 } }).batchAheadMin, 0, '0 turns batching off');
   assert.equal(commentsSettings({ comments: { batchAheadMin: 240 } }).batchAheadMin, 240);
   for (const bad of [-1, 241, 2.5, '5', null]) assert.equal(commentsSettings({ comments: { batchAheadMin: bad } }).batchAheadMin, 15, `batch ${bad}`);
+});
+
+/* ------------------------------------------------------------------ 0.12.0: fixerHold */
+
+test('fixerHold: defaults (on, 60 minutes); a partial block keeps the other default; bad values fall back', () => {
+  assert.deepEqual(fixerHoldSettings({}), { enabled: true, minutes: 60 });
+  assert.deepEqual({ ...FIXER_HOLD_DEFAULTS }, { enabled: true, minutes: 60 });
+  assert.deepEqual(DEFAULTS.fixerHold, FIXER_HOLD_DEFAULTS);
+  assert.deepEqual(fixerHoldSettings({ fixerHold: { enabled: false } }), { enabled: false, minutes: 60 });
+  assert.equal(fixerHoldSettings({ fixerHold: { minutes: 1440 } }).minutes, 1440);
+  assert.equal(fixerHoldSettings({ fixerHold: { enabled: 'false' } }).enabled, true, 'only the boolean false switches it off');
+  for (const bad of [0, 1441, 1.5, 'x', '', null, -1]) assert.equal(fixerHoldSettings({ fixerHold: { minutes: bad } }).minutes, 60, String(bad));
+  assert.deepEqual(fixerHoldSettings({ fixerHold: 'nonsense' }), { enabled: true, minutes: 60 });
+});
+
+test('cli: config fixerHold.enabled and fixerHold.minutes save a nested block, and refuse blank and non-numeric values', () => {
+  const w = cworld({ config: { remote: 'nas:backup/live' } });
+  const read = () => JSON.parse(readFileSync(join(w.stateDir, 'config.json'), 'utf8'));
+  assert.equal(w.run(['config', 'fixerHold.enabled', 'false']).status, 0);
+  assert.deepEqual(read().fixerHold, { enabled: false });
+  assert.equal(w.run(['config', 'fixerHold.minutes', '90']).status, 0);
+  assert.deepEqual(read().fixerHold, { enabled: false, minutes: 90 });
+  assert.equal(w.run(['config', 'fixerHold.enabled', 'true']).status, 0);
+  assert.equal(read().fixerHold.enabled, true);
+  for (const args of [['fixerHold.minutes', '0'], ['fixerHold.minutes', '1441'], ['fixerHold.minutes', '1.5'], ['fixerHold.minutes', 'soon'], ['fixerHold.minutes', ''], ['fixerHold.minutes', ' '], ['fixerHold.minutes'], ['fixerHold.enabled'], ['fixerHold.enabled', 'maybe']]) {
+    assert.equal(w.run(['config', ...args]).status, 2, args.join(' '));
+  }
+  assert.deepEqual(read().fixerHold, { enabled: true, minutes: 90 }, 'a refused value changes nothing');
 });

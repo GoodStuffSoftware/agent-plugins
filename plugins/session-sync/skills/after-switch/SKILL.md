@@ -14,7 +14,7 @@ Every command uses this prefix (it resolves the plugin root from where this skil
 node "${CLAUDE_PLUGIN_ROOT}/lib/cli.mjs" accounts after-switch --apply --session <this session's id>
 ```
 
-The session id is the one the nudge gave, or the `session_id` of this session's own hook input; the command also reads the `CLAUDE_CODE_SESSION_ID` environment variable. `--apply` builds the live report, mirrors lagging plugin copies when mirroring is on, judges this session's connector evidence and prints the result. `--json` adds `digest`, `next`, `evidence` and `markedDone`.
+The session id is the one the nudge gave, or the `session_id` of this session's own hook input; the command also reads the `CLAUDE_CODE_SESSION_ID` environment variable. `--apply` builds the live report, mirrors lagging plugin copies when mirroring is on, judges this session's connector evidence and prints the result. `--json` adds `digest`, `next`, `evidence`, `markedDone` and `fixerHold`. When the run marks the switch done, the digest ends with a `fixer hold:` line (`cleared`, `left (set by <who>)` or `none`); the hold is the auto-fixer pause that `accounts ready` set.
 
 **Clean case (0.11.0): this one command is the whole skill.** Print `digest` as it is and stop. When `next` is empty the switch is already marked done. Steps 2 to 7 run only for the items in `next` (kinds `connector-check`, `restore-connectors`, `share-artifacts`, `rc-names`, `plugin-gap`); skip every step with no item. `report: null` means no switch is recorded: tell the user so in one line and stop.
 
