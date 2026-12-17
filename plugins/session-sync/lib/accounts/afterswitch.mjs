@@ -22,6 +22,7 @@ import { readConnectorMarker, flagsFile, reconcileFlags } from './connectors.mjs
 import { readEntries, QUEUE_DIR, emailOf, readShareState } from '../artifacts.mjs';
 import { signedInNow } from './appstate.mjs';
 import { loadConfig } from '../config.mjs';
+import { holdClearLine } from './fixerhold.mjs';
 import { planPlugins } from './pluginmirror.mjs';
 import { reconnectInstruction, expectedFor, usedExpected, RECONNECT_WINDOW_MS } from './connrestore.mjs';
 
@@ -196,7 +197,8 @@ export function digestLines(rep, o = {}) {
   }
   if (rcNotClean(s.rcNames)) out.push(`Remote Control: ${s.rcNames.checked ? `${s.rcNames.randomNamed} random-named, ${s.rcNames.queued} queued${s.rcNames.attention ? ', needs attention' : ''}` : 'not checked'}.`);
   if (s.artifacts?.pending > 0) out.push(`Artifacts: ${s.artifacts.pending} pending.`);
-  return out.slice(0, 6);
+  // 0.12.0: the fixer hold's release line (only when a done mark just ran); the other lines are capped at 5 to leave it room
+  return o.hold ? [...out.slice(0, 5), holdClearLine(o.hold)] : out.slice(0, 6);
 }
 
 /** True when any step of the report returned an error (a step that failed is never "done"). */
