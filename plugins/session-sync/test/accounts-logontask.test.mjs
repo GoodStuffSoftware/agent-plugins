@@ -45,7 +45,7 @@ function world({ owed = true } = {}) {
   putRecord(folder.path, 1, { lastActivityAt: iso(NOW - 3600_000), remoteControlUserEnabled: true, bridgeSessionIds: ['session_1'], remoteControlAutoEligible: false });
   const tp = join(projects, keyOf(1), `${uuid('d', 1)}.jsonl`);
   mkdirSync(join(projects, keyOf(1)), { recursive: true });
-  const link = owed ? { bridgeSessionId: 'cse_stale', noHistoryBackfill: true, ownerAccountUuid: ME } : { bridgeSessionId: 'cse_good', ownerAccountUuid: ME };
+  const link = owed ? { bridgeSessionId: 'cse_stale', noHistoryBackfill: true, ownerAccountUuid: ME } : { bridgeSessionId: 'cse_good', ownerAccountUuid: ME, ownerOrganizationUuid: ORG };
   // 0.5.10: a noHistoryBackfill link is a gone-bounce (cleared) only when a different non-empty link came before it
   writeFileSync(tp, [JSON.stringify({ type: 'user', message: 'hi' }), ...(owed ? [JSON.stringify({ type: 'bridge-session', sessionId: uuid('d', 1), lastSequenceNum: 1, bridgeSessionId: 'cse_prev' })] : []), JSON.stringify({ type: 'bridge-session', sessionId: uuid('d', 1), lastSequenceNum: 3, ...link }), ''].join('\n'));
   return { ...r, projects, folder, tp };
@@ -125,7 +125,7 @@ test('L4b the app starts between two relinks: the done one stays done, the rest 
   const before2 = readFileSync(tp2, 'utf8');
   let calls = 0;
   const lines = [];
-  const r = await rcLogonStep(w.ctx, { projects: w.projects, readApp: () => STOPPED, stopped: () => ++calls <= 2, log: (l) => lines.push(l) });
+  const r = await rcLogonStep(w.ctx, { projects: w.projects, readApp: () => STOPPED, stopped: () => ++calls <= 3, log: (l) => lines.push(l) });
   assert.equal(r.res.status, 'partial');
   assert.equal(r.res.relinked, 1);
   assert.equal(lastLine(w.tp).bridgeSessionId, '', 'the first session was relinked whole');
