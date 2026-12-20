@@ -429,6 +429,8 @@ export async function trimStep(ctx, o = {}) {
     const state = loadTrimState(ctx);
     if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
     let pick = null; let counted = 0; let dirty = false;
+    let live; let unknown = false;   // P6: the process list, read once, only when a chat is due
+    const quiet = o.quietMs ?? TRIM_QUIET_MS;
     const cands = trimCandidates(ctx, acct, o);
     cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
     for (const c of cands) {
@@ -442,14 +444,26 @@ export async function trimStep(ctx, o = {}) {
         e = !e || e.status === 'counted' ? { size: c.size, mtimeMs: c.mtimeMs, rowsBefore: rows, rowsAfter: null, at: now, status: 'counted' } : { ...e, seen: { size: c.size, mtimeMs: c.mtimeMs, rows } };
         state.files[c.cli] = e; dirty = true;
       }
-      if (trimDue(e, rows, settings)) { pick = { ...c, rows }; break; }
+      if (!trimDue(e, rows, settings)) continue;
+      // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
+      if (o.dryRun !== true) {
+        if (live === undefined) live = await readLive(ctx, o);
+        if (live === null) { unknown = true; break; }
+        if (c.running === true || live.has(lc(c.cli)) || now - c.mtimeMs < quiet) continue;
+      }
+      pick = { ...c, rows }; break;
     }
     if (dirty) saveTrimState(ctx, state);
+    if (unknown) return { ran: false, reason: 'unknown-processes' };   // never "no process": nothing is trimmed, no throttle
     if (!pick) return { ran: false, reason: 'none-due' };
     const prevEntry = state.files[pick.cli];
+    const prevStep = state.lastStepAt;
     state.lastStepAt = now; saveTrimState(ctx, state);
     const result = await trimOne(ctx, pick, o);
-    const s2 = loadTrimState(ctx); s2.lastStepAt = now;
+    const s2 = loadTrimState(ctx);
+    // a gate that refused after all (the chat became live or was written meanwhile) was no attempt: the throttle goes back
+    const gated = result.status === 'skipped' && ['running', 'recent', 'live', 'unknown-processes', 'no-transcript'].includes(result.reason);
+    if (gated) { if (Number.isFinite(prevStep)) s2.lastStepAt = prevStep; else delete s2.lastStepAt; } else s2.lastStepAt = now;
     let firstReport = false;
     if (result.status === 'over-limit') { const ent = s2.files[pick.cli]; if (ent && !ent.reported && !prevEntry?.reported) { ent.reported = true; firstReport = true; } }
     saveTrimState(ctx, s2);

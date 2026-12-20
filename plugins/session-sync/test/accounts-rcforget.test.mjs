@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { inspectBuffer, rewriteTranscript, forgetLinks, settleTitle, identityPass, servePending, LINK_ROW_LIMIT } from '../lib/accounts/transcript-identity.mjs';
 import { hiddenNext, lastLinkedEntry, clearRow, appendClearLine, liveRelinkPass, liveRelinkCandidates, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
-import { readLedger, switchHistoryFile, linksForgottenAllows, markLinksForgotten, noLinkKnown, noLinkRemember, noLinkResetMemory } from '../lib/accounts/rclinks.mjs';
+import { readLedger, switchHistoryFile, linksForgottenAllows, markLinksForgotten, noLinkKnown, noLinkRemember, noLinkResetMemory, overLimitKnown } from '../lib/accounts/rclinks.mjs';
 import { readPending, writePending } from '../lib/accounts/identity-pending.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
@@ -473,4 +473,52 @@ test('F27 after a rewrite the file is known to hold no link row (on disk too): a
   // a file that changed is read again
   writeFileSync(a.f, readFileSync(a.f, 'utf8') + L(a.cli, 'cse_new', FOREIGN) + '\n'); setMtime(a.f, NOW - 3600_000);
   assert.equal(noLinkKnown(w.ctx, a.f, statSync(a.f)), false);
+});
+
+/* ------------------------------------------------------------------ P4 / P5: chats over the row limit */
+
+const bigLines = (cli, link, extra = 0) => [...Array(LINK_ROW_LIMIT + extra).fill(msg('x')), link];
+
+test('P5 a chat seen over the row limit is remembered by file size: skipped without a read while the file is as large, takes no liveMax slot, looked at again when smaller', async () => {
+  const w = world();
+  const big = chat(w, 1, bigLines(uuid('d', 1), L(uuid('d', 1), 'cse_f', FOREIGN)), { ageMs: 600_000 });   // the newest: first in line
+  const r1 = await pass(w);
+  assert.equal(r1.overLimit, 1, 'the write step found it over the limit');
+  assert.equal(r1.cleared.length, 0);
+  assert.equal(overLimitKnown(w.ctx, big.f, statSync(big.f).size), true, 'remembered');
+  noLinkResetMemory();                                    // a fresh process: from disk
+  assert.equal(overLimitKnown(w.ctx, big.f, statSync(big.f).size), true, 'on disk too');
+  const small = chat(w, 3, [msg('a'), L(uuid('d', 3), 'cse_g', FOREIGN)], { ageMs: 3600_000 });
+  const sc = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW });
+  assert.deepEqual(sc.candidates.map((x) => x.id), [small.id], 'the big chat is no candidate any more');
+  assert.equal(sc.overLimit, 1);
+  const r2 = await pass(w, { settings: { ...RC_DEFAULTS, liveMax: 1 } });
+  assert.deepEqual(r2.cleared.map((x) => x.id), [small.id], 'no slot was used up by the big chat');
+  assert.equal(r2.candidates, 1);
+  assert.equal(r2.overLimit, 1, 'still counted');
+  // the file was written to (mtime changes) but is not smaller: still skipped
+  setMtime(big.f, NOW - 500_000);
+  assert.equal(liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW }).candidates.length, 0);
+  // trimmed (smaller, under the limit): looked at again, and now it is cleared in place
+  writeFileSync(big.f, [...Array(1000).fill(msg('x')), L(big.cli, 'cse_f', FOREIGN)].join('\n') + '\n'); setMtime(big.f, NOW - 600_000);
+  const r3 = await pass(w);
+  assert.deepEqual(r3.cleared.map((x) => x.id), [big.id]);
+  assert.equal(overLimitKnown(w.ctx, big.f, statSync(big.f).size), false, 'the entry went with the verdict');
+});
+
+test('P4 an idle live chat over the row limit never goes into res.hidden (stopping it would not help); it is counted in overLimit and remembered; a small one still does', async () => {
+  const w = world();
+  const mk = (n, lines) => chat(w, n, lines);
+  const mark = (n) => L(uuid('d', n), `cse_${n}`, { noHistoryBackfill: true, ...OWN });
+  const big = mk(1, bigLines(uuid('d', 1), mark(1)));
+  const ok = mk(2, [msg('a'), mark(2)]);
+  const live = liveOf(big.cli, ok.cli);
+  const r = await pass(w, { liveCliIds: live });
+  assert.deepEqual(r.hidden.map((x) => x.id), [ok.id], 'only the chat that stopping helps');
+  assert.equal(r.overLimit, 1);
+  assert.equal(overLimitKnown(w.ctx, big.f, statSync(big.f).size), true);
+  const r2 = await pass(w, { liveCliIds: live });
+  assert.deepEqual(r2.hidden.map((x) => x.id), [ok.id]);
+  assert.equal(r2.overLimit, 1);
+  assert.equal(r2.candidates, 1, 'skipped by the memory, no read');
 });

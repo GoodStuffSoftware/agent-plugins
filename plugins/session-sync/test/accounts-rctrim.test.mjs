@@ -298,3 +298,45 @@ test('A6 trimStep removes the dead process\'s temp file of a candidate chat befo
   assert.equal(existsSync(live), true);
   assert.equal(existsSync(file), true);
 });
+
+test('P6 trimStep passes over a due chat that is live, running or just written; one process listing per step and only when something is due; the throttle starts only for a real attempt; an unreadable list trims nothing', async () => {
+  const w = world(); const lines = [];
+  for (let i = 0; i < 60_000; i++) lines.push(i % 3 === 0 ? `{"type":"mode","mode":"m${i}"}` : U(i));
+  const text = lines.join('\n') + '\n';
+  const fBig = chat(w, 30, text + U(1) + '\n'.repeat(1) + 'x'.repeat(10));   // the biggest file
+  const fLive = chat(w, 31, text + U(2));
+  const fRun = chat(w, 32, text + U(3), { rec: { isRunning: true } });
+  const fNew = chat(w, 33, text + U(4), { mtime: NOW + 3600_000 });   // written "just now" for the whole test
+  const fOk = chat(w, 34, text);
+  const before = [fBig, fLive, fRun, fNew, fOk].map((f) => readFileSync(f, 'utf8'));
+  let calls = 0; let list = [cliOf(30), cliOf(31)];
+  const o = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, liveCliIds: () => { calls++; return list === null ? null : new Set(list); } });
+  // 1 the list cannot be read: nothing is trimmed, nothing is throttled
+  list = null;
+  assert.deepEqual(await trimStep(w.ctx, o), { ran: false, reason: 'unknown-processes' });
+  assert.equal(calls, 1);
+  assert.equal(loadTrimState(w.ctx).lastStepAt, undefined, 'no attempt, no throttle');
+  assert.deepEqual([fBig, fLive, fRun, fNew, fOk].map((f) => readFileSync(f, 'utf8')), before);
+  // 2 the biggest is live, two more are running or just written: the one that may be trimmed is
+  list = [cliOf(30), cliOf(31)]; calls = 0;
+  const r = await trimStep(w.ctx, o);
+  assert.equal(r.ran, true); assert.equal(r.result.status, 'trimmed'); assert.equal(r.result.cli, cliOf(34));
+  assert.equal(calls, 1 + 2, 'one listing to pick, then the trim\'s own two (before and inside the lock)');
+  assert.deepEqual([fBig, fLive, fRun, fNew].map((f) => readFileSync(f, 'utf8')), before.slice(0, 4));
+  assert.equal(loadTrimState(w.ctx).lastStepAt, NOW, 'a real attempt starts the throttle');
+  // 3 nothing is left that may be trimmed: no attempt, so no throttle, and the next step looks again
+  w.ctx.setNow(NOW + 31 * 60_000); calls = 0;
+  const o3 = { ...o, now: NOW + 31 * 60_000 };
+  const r3 = await trimStep(w.ctx, o3);
+  assert.deepEqual([r3.ran, r3.reason], [false, 'none-due']);
+  assert.equal(calls, 1);
+  assert.equal(loadTrimState(w.ctx).lastStepAt, NOW, 'the throttle is still the old one: nothing was attempted');
+  // 4 nothing due at all: the process list is not read
+  calls = 0;
+  const r4 = await trimStep(w.ctx, { ...o3, settings: { enabled: true, rows: 99000 } });
+  assert.equal(r4.reason, 'none-due'); assert.equal(calls, 0);
+  // 5 the chat that was live is free later: it is the biggest and goes first
+  list = []; w.ctx.setNow(NOW + 62 * 60_000);
+  const r5 = await trimStep(w.ctx, { ...o, now: NOW + 62 * 60_000 });
+  assert.equal(r5.result.cli, cliOf(30));
+});

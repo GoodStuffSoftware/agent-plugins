@@ -32,8 +32,8 @@ import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
-import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
+import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, overLimitKnown, overLimitRemember, overLimitForget, rowsOverLimit, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor, LINK_ROW_LIMIT } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
 import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
 import { appLogDir } from './connsets.mjs';
@@ -997,7 +997,7 @@ const lc = (s) => String(s ?? '').toLowerCase();
  */
 export function liveRelinkCandidates(ctx, o = {}) {
   const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
-  const out = { acct, records: 0, noTranscript: 0, guarded: 0, deferredSize: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
+  const out = { acct, records: 0, noTranscript: 0, guarded: 0, deferredSize: 0, overLimit: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
   if (!acct) return out;
   const now = o.now ?? ctx.now();
   const days = o.days ?? RC_DEFAULTS.days;
@@ -1028,7 +1028,10 @@ export function liveRelinkCandidates(ctx, o = {}) {
       const sm = suppressedMint(tp, b, fc?.signInStart, fc);
       if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
     }
-    if (!why && idt) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
+    // P5: a chat seen over the row limit stays out while its file is at least as large as it was then (no read, no slot); a smaller file is looked at again
+    let over = false;
+    if (!why && idt) { try { over = overLimitKnown(ctx, tp, statSync(tp).size); } catch { /* gone: the scan below finds out */ } if (over) out.overLimit++; }
+    if (!why && idt && !over) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
       const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
       const hw = hiddenNext(l, idt);
       if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; out.deferredIds.push(rec.sessionId); continue; }
@@ -1083,7 +1086,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   const s = o.settings ?? RC_DEFAULTS;
   const dry = o.dryRun === true;
   const log = o.log ?? (() => {});
-  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [], hidden: [], deferredSize: 0 };
+  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [], hidden: [], deferredSize: 0, overLimit: 0 };
   if (!dry && (s.enabled === false || s.liveRelink !== 'idle-only')) return { ...res, reason: 'disabled' };
   if (!ctx.store || !ctx.userData) return { ...res, reason: 'no-store' };
   const nowMs = () => o.now ?? ctx.now();
@@ -1122,6 +1125,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   res.undated = scan.foreignCheck.undated;
   res.undatedStale = scan.foreignCheck.undatedStale;   // links judged stale by the transcript's modified time because they could not be dated
   res.records = scan.records;
+  res.overLimit = scan.overLimit ?? 0;   // chats remembered as over the row limit (skipped without a read)
   res.deferredSize = scan.deferredSize;   // chats whose link rows could not be read inside the hook's size cap: the waiter (no cap) does them
   res.guarded = scan.guarded;   // noHistoryBackfill links left alone because they are no gone-bounce (a clear line before them, or a history-suppression line)
   res.cutoff = scan.foreignCheck.signInStart;           // ms: links minted before it are stale; null when no switch is known (only foreign and noHistoryBackfill links count)
@@ -1144,7 +1148,12 @@ export async function liveRelinkPass(ctx, o = {}) {
     if (live.has(lc(c.cliSessionId))) {
       res.skippedLive++; mark(c, 'live');
       // 0.13.0: an idle chat whose live CLI still holds a link that hides the history (the mark): the waiter's turn-end route stops it and repairs the file (it never stops a chat mid-turn)
-      if (c.why === 'hiddenNext' && c.hw === 'mark' && !c.running && c.cliSessionId !== o.hookCliSessionId) res.hidden.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
+      // P4: not one over the row limit (the history stays hidden whatever the link says, so stopping it would be for nothing): counted in overLimit, remembered by size
+      if (c.why === 'hiddenNext' && c.hw === 'mark' && !c.running && c.cliSessionId !== o.hookCliSessionId) {
+        let sz = null; try { sz = statSync(c.transcript).size; } catch { /* gone */ }
+        if (sz !== null && rowsOverLimit(c.transcript, LINK_ROW_LIMIT) === true) { res.overLimit++; if (!dry) overLimitRemember(ctx, c.transcript, sz); }
+        else res.hidden.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
+      }
       // 0.5.12: an idle session whose CLI minted a gone-bounce link AFTER the switch: its random name stays until the link is cleared and the CLI restarts
       if (c.why === 'noHistoryBackfill' && !c.preSwitch && !c.running && res.cutoff != null) res.bounced.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
       continue;
@@ -1177,10 +1186,16 @@ export async function liveRelinkPass(ctx, o = {}) {
         // started meanwhile, a long batch) is: left for the next pass
         if (switchSweep && c.preSwitch ? m2 !== c.seenMtime : nowMs() - m2 < quietMs) { res.quiet++; mark(c, 'quiet'); continue; }
         // 0.13.0: one way for every kind: the link rows are rewritten into clear rows (backup first, the file never half written); the list of CLIs was read just above
-        const how = forgetLinks(ctx, scan.acct, { transcript: c.transcript, cliSessionId: c.cliSessionId, title: c.title, live: live2, backupDir, quietMs: 0, mode: 'auto', now: nowMs(), log,
+        const fo = {};
+        const how = forgetLinks(ctx, scan.acct, { transcript: c.transcript, cliSessionId: c.cliSessionId, title: c.title, live: live2, backupDir, quietMs: 0, mode: 'auto', now: nowMs(), log, out: fo,
           noAppend: c.why === 'hiddenNext', beforeLinks: (ids) => ids.forEach((id) => scan.foreignCheck.classify(id, c.transcript)) });
         if (how === 'changed') { res.stale++; mark(c, 'changed'); continue; }
-        if (how === 'skipped') { res.overLimit = (res.overLimit ?? 0) + 1; mark(c, 'over-limit'); continue; }
+        if (c.why === 'hiddenNext' && fo.overLimit === false) overLimitForget(ctx, c.transcript);   // a look found it under the limit: the memory goes
+        if (how === 'skipped') {
+          res.overLimit++; mark(c, 'over-limit');
+          if (fo.overLimit === true) { try { overLimitRemember(ctx, c.transcript, statSync(c.transcript).size); } catch { /* gone */ } }   // P5
+          continue;
+        }
         if (how === 'failed') { res.failed++; mark(c, 'failed'); continue; }
         if (c.why === 'hiddenNext' && !switchSweep) { try { markLinksForgotten(ctx, c.cliSessionId, { atMs: nowMs(), signInAt: scan.foreignCheck.signInStart ?? null, why: c.hw }); } catch { /* a guard: a missing entry only allows one more clear */ } }
         if (c.why === 'suppressedMint') { try { markSuppressedCleared(ctx, c.cliSessionId, c.link, nowMs()); } catch { /* the ledger is a guard: a missing entry only allows one more clear */ } }

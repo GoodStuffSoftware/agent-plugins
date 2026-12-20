@@ -447,4 +447,69 @@ export function noLinkRemember(ctx, file, st) {
 }
 
 /** Test seam: forget the in-memory half (a fresh process). */
-export const noLinkResetMemory = () => noLinkMem.clear();
+export const noLinkResetMemory = () => { noLinkMem.clear(); overMem.clear(); };
+
+/* ------------------------------------------------------------------ 0.13.0: chats seen over the row limit */
+
+/**
+ * A chat over the row limit (LINK_ROW_LIMIT) cannot have its next link un-hidden: the CLI hides the history whatever the link rows say, and a rewrite of the
+ * link rows does not help. Without a memory such a chat is a candidate on every pass, is read whole under the accounts lock, and takes one of the pass's
+ * `liveMax` slots. The verdict is kept by cli id with the file SIZE it was seen at (`accounts/rc-overlimit.json`, next to rc-nolink.json): a file at least
+ * as large is skipped without a read; a smaller one (a trim cut it) is looked at again. A cache: a missing or stale entry costs one more look.
+ */
+const overMem = new Map();   // file -> size
+const overFile = (ctx) => accPath(ctx, 'rc-overlimit.json');
+
+export function overLimitKnown(ctx, file, size) {
+  const m = overMem.get(file);
+  if (m !== undefined) return size >= m;
+  if (!ctx?.acc) return false;
+  const e = readJson(overFile(ctx), null)?.files?.[cliOf(file)];
+  if (e && Number.isFinite(e.size)) { overMem.set(file, e.size); return size >= e.size; }
+  return false;
+}
+
+export function overLimitRemember(ctx, file, size) {
+  overMem.set(file, size);
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(overFile(ctx), null);
+    let files = cur && typeof cur.files === 'object' && cur.files ? cur.files : {};
+    const k = cliOf(file);
+    if (files[k]?.size === size) return;
+    files = { ...files, [k]: { size } };
+    const keys = Object.keys(files);
+    if (keys.length > NO_LINK_MAX) for (const x of keys.slice(0, keys.length - NO_LINK_MAX)) delete files[x];
+    writeJsonAtomic(overFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** A look found the chat under the limit again: the entry goes. */
+export function overLimitForget(ctx, file) {
+  overMem.delete(file);
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(overFile(ctx), null);
+    const k = cliOf(file);
+    if (!cur?.files?.[k]) return;
+    const files = { ...cur.files }; delete files[k];
+    writeJsonAtomic(overFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** Are there more than `limit` rows in the file? Counts line ends in chunks and stops as soon as the answer is yes. Unreadable: null (unknown). */
+export function rowsOverLimit(file, limit) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const buf = Buffer.allocUnsafe(1 << 20);
+    let rows = 0, last = 10, n;
+    while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      const view = buf.subarray(0, n);
+      for (let at = view.indexOf(10); at !== -1; at = view.indexOf(10, at + 1)) rows++;
+      last = view[n - 1];
+      if (rows > limit) return true;
+    }
+    return rows + (last !== 10 ? 1 : 0) > limit;
+  } catch { return null; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
+}
