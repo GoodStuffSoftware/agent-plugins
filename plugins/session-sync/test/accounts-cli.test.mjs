@@ -360,7 +360,8 @@ test('config rcRestore.*: defaults on / 3 days / wake on, each key validated and
   assert.equal(w.run(['config', 'rcRestore.enabled', 'off']).status, 0);
   assert.deepEqual(JSON.parse(w.run(['config']).stdout).rcRestore, { enabled: false, days: 7, wake: false, wakeMax: 4, logonTask: true, liveRelink: 'idle-only', liveMax: 10, liveEveryMs: 600000, spawnFix: 'auto', quietReconnect: true });
   assert.equal(w.run(['config', 'rcRestore.wakeMax', '0']).status, 2);
-  assert.equal(w.run(['config', 'rcRestore.wakeMax', '51']).status, 2);
+  assert.equal(w.run(['config', 'rcRestore.wakeMax', '61']).status, 2);
+  assert.equal(w.run(['config', 'rcRestore.wakeMax', '60']).status, 0);
   assert.equal(w.run(['config', 'rcRestore.wakeMax', 'x']).status, 2);
   assert.equal(w.run(['config', 'rcRestore.wakeMax', '6']).status, 0);
   assert.equal(JSON.parse(w.run(['config']).stdout).rcRestore.wakeMax, 6);

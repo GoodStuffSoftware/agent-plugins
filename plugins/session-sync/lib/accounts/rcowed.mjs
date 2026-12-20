@@ -73,14 +73,10 @@ function byId(recs) {
 }
 
 const cliOf = (r) => r?.cli || r?.rec?.cliSessionId || null;
-const isEligible = (r) => {
-  const x = r?.rec;
-  if (!x || x.isArchived === true) return false;
-  if (x.movedToCloud || (x.backend && x.backend.kind && x.backend.kind !== 'local')) return false;
-  if (!cliOf(r)) return false;
-  if (x.scheduledTaskId) return false;
-  if (x.remoteControlUserEnabled === false) return false;
-  return x.remoteControlUserEnabled === true || (Array.isArray(x.bridgeSessionIds) && x.bridgeSessionIds.length > 0);
+// 0.13.0 A7: the one `eligible(rec)` rule of rcrestore.mjs comes in as o.eligible (an import here would be a cycle), so there is no second copy that could differ.
+const isEligible = (o, r) => {
+  if (typeof o?.eligible !== 'function') throw new TypeError('rcowed: o.eligible (the rule of rcrestore.eligible) is required');
+  return !!r?.rec && !!cliOf(r) && o.eligible(r.rec) === true;
 };
 const hasLink = (o, r) => { const c = cliOf(r); return !!c && o.live.has(c) && !!(o.lastLink?.(c)); };
 
@@ -102,7 +98,7 @@ export function rollOwed(state, o) {
     if (!o.live) return { state: null, changed: false, rolled: false, silentClaim: false };
     const days = o.days ?? 3;
     for (const r of byId(o.recs).values()) {
-      if (!r.here || !isEligible(r) || o.live.has(cliOf(r))) continue;
+      if (!r.here || !isEligible(o, r) || o.live.has(cliOf(r))) continue;
       if (!(r.activity >= now - days * DAY)) continue;
       s.owed[r.id] = { since: now, lastSent: null, tries: 0, why: 'first', gaveUp: false };
     }
@@ -113,7 +109,7 @@ export function rollOwed(state, o) {
   const ids = new Set(s.seen.ids);
   if (s.seen.at !== null && s.seen.prevAt !== null && s.seen.prevAt >= s.seen.at - UNION_MS) for (const i of s.seen.prevIds) ids.add(i);
   if (s.seen.at === null) {
-    for (const r of byId(o.recs).values()) if (r.here && isEligible(r) && r.activity >= s.run.since) ids.add(r.id);
+    for (const r of byId(o.recs).values()) if (r.here && isEligible(o, r) && r.activity >= s.run.since) ids.add(r.id);
   }
   const why = s.run.start !== start ? 'restart' : 'switch';
   for (const id of ids) if (!s.owed[id]) s.owed[id] = { since: now, lastSent: null, tries: 0, why, gaveUp: false };
@@ -163,7 +159,7 @@ export function recordSnapshot(state, o) {
   const d = dropOwed(s, o);
   s = d.state;
   const ids = [];
-  for (const x of byId(o.recs).values()) if (x.here && isEligible(x) && hasLink(o, x)) ids.push(x.id);
+  for (const x of byId(o.recs).values()) if (x.here && isEligible(o, x) && hasLink(o, x)) ids.push(x.id);
   ids.sort();
   s.seen = { at: o.now, ids, prevAt: s.seen.at, prevIds: s.seen.ids };
   return { state: s, changed: true, rolled: r.rolled, silentClaim: r.silentClaim, dropped: d.dropped };

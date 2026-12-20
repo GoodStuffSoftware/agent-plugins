@@ -1970,8 +1970,8 @@ if (cmd === 'config') {
   }
   if (key === 'rcRestore.wakeMax') {
     const n = Number(value);
-    if (!Number.isInteger(n) || n < 1 || n > 50) {
-      console.error(`"${value}" is not a valid rcRestore.wakeMax: use a whole number of sessions from 1 to 50.`);
+    if (!Number.isInteger(n) || n < 1 || n > 60) {
+      console.error(`"${value}" is not a valid rcRestore.wakeMax: use a whole number of sessions from 1 to 60.`);
       process.exit(2);
     }
     saveConfig({ rcRestore: { wakeMax: n } });

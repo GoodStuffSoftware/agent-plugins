@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import {
   readOwed, writeOwed, rollOwed, recordSnapshot, dropOwed, pickBatch, giveBack, addOwed, owedCounts, hasDue, batchSize, GB, MB, GAP_MS,
 } from '../lib/accounts/rcowed.mjs';
+import { eligible } from '../lib/accounts/rcrestore.mjs';
 
 const tmps = [];
 afterEach(() => { for (const d of tmps.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -27,7 +28,7 @@ const mk = (n, extra = {}, top = {}) => ({
   rec: { sessionId: sid(n), cliSessionId: cid(n), bridgeSessionIds: ['x'], ...extra }, ...top,
 });
 const links = (ids) => (c) => (ids.includes(c) ? 'link-id-secret' : '');
-const base = (o = {}) => ({ start: 1000, acct: ACCT, now: NOW, recs: [], live: new Set(), lastLink: links([]), claimExists: false, ...o });
+const base = (o = {}) => ({ eligible, start: 1000, acct: ACCT, now: NOW, recs: [], live: new Set(), lastLink: links([]), claimExists: false, ...o });
 
 /* ---- file ---- */
 
@@ -47,6 +48,14 @@ test('file: missing, corrupt, wrong shape = missing; write round-trips', () => {
 });
 
 /* ---- roll ---- */
+
+test('A7 the eligible rule is the one passed in (no copy in this module): a rule that refuses everything leaves nothing owed, one that accepts all takes a bare record', () => {
+  const recs = [mk(1), { id: sid(2), cli: cid(2), activity: NOW - MIN, here: true, rec: { sessionId: sid(2), cliSessionId: cid(2) } }];
+  assert.deepEqual(Object.keys(rollOwed(null, base({ recs, eligible: () => false })).state.owed), []);
+  assert.deepEqual(Object.keys(rollOwed(null, base({ recs, eligible: () => true })).state.owed).sort(), [sid(1), sid(2)]);
+  assert.throws(() => rollOwed(null, base({ recs, eligible: undefined })), /eligible/);
+});
+
 
 test('first run: file missing, claim absent = "first" fill (eligible, recent, no live CLI); claim present = empty and silent', () => {
   const recs = [mk(1), mk(2), mk(3, { isArchived: true }), { ...mk(4), activity: NOW - 5 * 86400000 }, mk(5)];

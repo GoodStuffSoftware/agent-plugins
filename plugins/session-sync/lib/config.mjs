@@ -39,7 +39,7 @@ export function rcSettings(cfg = {}) {
     days: Number.isFinite(days) && days >= 1 && days <= 90 ? days : RC_DEFAULTS.days,
     wake: raw.wake === undefined ? RC_DEFAULTS.wake : raw.wake !== false,
     quietReconnect: raw.quietReconnect === undefined ? RC_DEFAULTS.quietReconnect : raw.quietReconnect !== false,
-    wakeMax: Number.isInteger(wakeMax) && wakeMax >= 1 && wakeMax <= 50 ? wakeMax : RC_DEFAULTS.wakeMax,
+    wakeMax: Number.isInteger(wakeMax) && wakeMax >= 1 && wakeMax <= 60 ? wakeMax : RC_DEFAULTS.wakeMax,
     logonTask: raw.logonTask === undefined ? RC_DEFAULTS.logonTask : raw.logonTask !== false,
     liveRelink: LIVE_RELINK_MODES.includes(raw.liveRelink) ? raw.liveRelink : RC_DEFAULTS.liveRelink,
     liveMax: Number.isInteger(liveMax) && liveMax >= 1 && liveMax <= 100 ? liveMax : RC_DEFAULTS.liveMax,
