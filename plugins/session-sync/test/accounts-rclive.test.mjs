@@ -569,6 +569,44 @@ test('L22f P8 the ids that leave a chat are dated in one pass over the file, wit
   assert.deepEqual([all.undated, all.undatedStale], [one.undated, one.undatedStale]);
 });
 
+test('L22h P8 the check dates the ids that leave a chat in ONE pass over the file (not one search per id), and the answers are the same', () => {
+  const w = world();
+  const d = join(w.projects, 'p8one'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const row = (i, extra = {}) => JSON.stringify({ type: 'user', uuid: `u${i}`, timestamp: iso(SWITCH + (i - 5) * 3600_000), message: 'm', ...extra }) + '\n';
+  const link = (id) => JSON.stringify({ type: 'bridge-session', sessionId: 's', bridgeSessionId: id, lastSequenceNum: 1 }) + '\n';
+  writeFileSync(f, row(0) + link('cse_a') + row(1) + link('cse_b') + row(2) + link('cse_c') + row(3));
+  const ids = ['cse_a', 'cse_b', 'cse_c'];
+  const calls = [];
+  const fc = makeForeign(w.ctx, ME, { rcLog: null, boundsMany: (file, need) => { calls.push([file, [...need]]); return firstSeenBoundsMany(file, need); } });
+  const got = fc.classifyMany(ids, f);
+  assert.equal(calls.length, 1, 'one pass for all of them');
+  assert.deepEqual(calls[0][1], ids);
+  const ref = makeForeign(w.ctx, ME, { rcLog: null });
+  assert.deepEqual(got, ids.map((id) => ref.classify(id, f)));
+});
+
+test('L22g P8 an id that starts inside a 512 KB block and ends in the next one is found, with the same bounds as the search per id (the overlap of the read buffer)', () => {
+  const w = world();
+  const d = join(w.projects, 'p8edge'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const EDGE = 512 * 1024;
+  const prefix = '{"type":"bridge-session","sessionId":"s","bridgeSessionId":"';
+  const id = 'cse_across_the_block_edge';
+  const mkRow = (k) => JSON.stringify({ type: 'user', uuid: 'u0', timestamp: '2026-11-01T00:00:00.000Z', message: 'x'.repeat(k) }) + '\n';
+  const want = EDGE - 6 - prefix.length;                 // the link line starts here: its id begins 6 bytes before the edge and ends after it
+  let pad = ''; const rowLen = Buffer.byteLength(mkRow(800));
+  while (Buffer.byteLength(pad) + rowLen + Buffer.byteLength(mkRow(0)) <= want) pad += mkRow(800);
+  pad += mkRow(want - Buffer.byteLength(pad) - Buffer.byteLength(mkRow(0)));   // short rows, so the nearest dated row before the link is inside the search window
+  assert.equal(Buffer.byteLength(pad), want);
+  writeFileSync(f, pad + prefix + id + '","lastSequenceNum":1}\n' + mkRow(5));
+  const idStart = Buffer.byteLength(pad) + prefix.length;
+  assert.ok(idStart < EDGE && idStart + id.length > EDGE, 'the id straddles the block edge');
+  const many = firstSeenBoundsMany(f, [id]);
+  assert.deepEqual(many.get(id), firstSeenBounds(f, id));
+  assert.notEqual(many.get(id).before, null, 'found, and dated by the row before it');
+});
+
 /* ------------------------------------------------------------------ the process list and the settings */
 
 test('L24 parseCliIds: --resume and --session-id, quoted or with =, lower-cased; an unreadable command line or a missing end marker is unknown', () => {

@@ -458,6 +458,23 @@ test('F26 deferred-size: a file whose last row is a clear row is not read past t
   void b;
 });
 
+test('F26b P7 the bytes the link search read count against the total cap with the files to be rewritten (a cap that fits the rewrites alone, not the search on top, lets only one chat through)', async () => {
+  const w = world();
+  const a = chat(w, 1, [msg('a'), L(uuid('d', 1), 'cse_f', FOREIGN), clearLine(uuid('d', 1)), msg('x'.repeat(5000))]);
+  const b = chat(w, 2, [msg('a'), L(uuid('d', 2), 'cse_f2', FOREIGN), clearLine(uuid('d', 2)), msg('y'.repeat(5000))]);
+  const sa = statSync(a.f).size, sb = statSync(b.f).size;
+  const scan = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW, maxBytes: 100_000, maxTotalBytes: 1e9 });
+  assert.equal(scan.read, sa + sb, 'the search read both files (each one block)');
+  assert.ok(sa + sb < 3 * Math.min(sa, sb) + 100, 'the two files are about the same size');
+  // room for the search (sa + sb) and the first rewrite (sa), not for the second (sb): without the search bytes both would fit
+  const total = sa + sb + sa + 1;
+  assert.ok(sa + sb < total && total < sa + sb + sa + sb, 'the cap sits between the two cases');
+  const r = await pass(w, { maxBytes: 100_000, maxTotalBytes: total });
+  assert.equal(r.cleared.length, 1, 'only one rewrite fits');
+  assert.equal(r.sessions.filter((x) => x.outcome === 'deferred-size').length, 1);
+  assert.equal(r.deferredSize, 1);
+});
+
 test('F27 after a rewrite the file is known to hold no link row (on disk too): a second pass does not read it again, even with a cap that would defer it', async () => {
   const w = world();
   const a = chat(w, 1, [msg('x'.repeat(5000)), L(uuid('d', 1), 'cse_f', FOREIGN), msg('y')]);

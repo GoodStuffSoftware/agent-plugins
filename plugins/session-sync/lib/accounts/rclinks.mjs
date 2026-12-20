@@ -388,7 +388,7 @@ export function makeForeign(ctx, acct, o = {}) {
   function classifyMany(ids, transcript) {
     const need = [...new Set(ids)].filter((id) => id && !cache.has(id) && !links[id]?.acct);
     if (transcript && list.length && need.length > 1) {
-      const m = firstSeenBoundsMany(transcript, need);
+      const m = (o.boundsMany ?? firstSeenBoundsMany)(transcript, need);   // o.boundsMany: a test seam (counts the passes)
       for (const [id, b] of m) preBounds.set(`${transcript}\0${id}`, b);
     }
     try { return ids.map((id) => classify(id, transcript)); } finally { for (const id of need) preBounds.delete(`${transcript}\0${id}`); }
