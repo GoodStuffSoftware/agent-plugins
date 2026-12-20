@@ -37,7 +37,7 @@ import { join, relative, sep, dirname } from 'node:path';
  * the tree — a marketplace checkout, a user's own skill or project folder — is
  * REAL USER DATA and must be backed up. Anchored 2026-09-07.
  */
-export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], excludeRootPaths = [], fileFilter = null } = {}) {
+export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], excludeRootPaths = [], excludeFilePatterns = [], fileFilter = null } = {}) {
   const out = {};
   if (!existsSync(root)) return out;
 
@@ -58,6 +58,7 @@ export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRoo
         walk(full, false);
       } else if (e.isFile()) {
         if (skipFile.has(e.name)) continue;
+        if (excludeFilePatterns.some((re) => re.test(e.name))) continue;   // by file name at any depth (the scan's twin of a rclone `**/<glob>` exclude)
         // `fileFilter(rel)` false = never part of this tree's sync (account-link mirrors).
         const rel = relative(root, full).split(sep).join('/');
         if (fileFilter && !fileFilter(rel)) continue;
@@ -113,14 +114,14 @@ export function saveManifest(file, data) {
  *           that deletes on your behalf is not a backup; a stale remote file
  *           costs storage, a wrongly-deleted one costs the data.
  */
-export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths } = {}) {
+export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns } = {}) {
   const all = loadManifest(manifestFile);
   const prevForRemote = all[remote] || {};
   const plan = [];
   const nextForRemote = {};
 
   for (const m of map) {
-    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, fileFilter: m.fileFilter ?? null });
+    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns, fileFilter: m.fileFilter ?? null });
     nextForRemote[m.label] = curr;
 
     const prev = prevForRemote[m.label];

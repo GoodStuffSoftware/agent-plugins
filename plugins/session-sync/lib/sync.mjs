@@ -88,6 +88,9 @@ export const SCAN_EXCLUDES = Object.freeze({
   excludeRootPaths: ['agent-companion/state', 'agent-companion/ci-budget', 'plugins/marketplaces', 'plugins/cache', 'plugins/repos'],
   excludeFiles: ['.credentials.json', '.claude.json', 'mcp.json',
                  '.deckhand-bus-token', '.deckhand-machine-oauth.json'],
+  // 0.13.0 (A6): the temp file of a transcript trim, `<chat>.jsonl.trim-<pid>.tmp`; mirrors '**/*.trim-*.tmp' in paths.mjs. The incremental push sends the scan's list
+  // (rclone refuses --exclude with --files-from), so without this a push during a trim would upload a file of up to the size of the chat.
+  excludeFilePatterns: [/\.trim-[^/\\]*\.tmp$/],
 });
 
 /** Write an rclone --files-from list (one relative path per line). */

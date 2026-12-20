@@ -155,3 +155,20 @@ test('0.5.19: agent-companion state and ci-budget are excluded from the scan and
     assert.ok(!ex.some((e) => /^(projects|local-agent-mode-sessions)/.test(e)));
   } finally { cleanup(root); }
 });
+
+test('0.13.0 A6: the temp file of a transcript trim is excluded from the scan (so from the incremental push list) and from the rclone list; the transcript itself stays', () => {
+  const { root, write } = fakeClaudeHome();
+  try {
+    write('projects/p/x.jsonl', '{}');
+    write('projects/p/x.jsonl.trim-4242.tmp', '{}');
+    write('projects/p/sub/y.jsonl.trim-7.tmp', '{}');
+    write('projects/p/notes.tmp', 'k');            // another .tmp name is real data here
+    write('projects/p/trim-4242.tmp', 'k');        // no ".trim-" suffix after a dot: not the pattern
+    const tree = scanTree(root, SCAN_EXCLUDES);
+    assert.ok(tree['projects/p/x.jsonl'], 'the transcript stays');
+    assert.equal(tree['projects/p/x.jsonl.trim-4242.tmp'], undefined, 'the temp file is never sent');
+    assert.equal(tree['projects/p/sub/y.jsonl.trim-7.tmp'], undefined, 'at any depth');
+    assert.ok(tree['projects/p/notes.tmp'] && tree['projects/p/trim-4242.tmp'], 'only the trim temp name is excluded');
+    assert.ok(resolveAll().excludes.includes('**/*.trim-*.tmp'), 'the rclone list excludes it too (full copies and pulls)');
+  } finally { cleanup(root); }
+});

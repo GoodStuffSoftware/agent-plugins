@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
-import { trimOne, trimStep, trimCandidates, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
+import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -262,4 +262,39 @@ test('candidates: eligible chats with a big enough transcript, biggest first; ar
   chat(w, 22, 'x'.repeat(900), { rec: { isArchived: true } }); chat(w, 23, 'x'.repeat(900), { rec: { remoteControlUserEnabled: false } });
   chat(w, 24, 'x'.repeat(900), { rec: { scheduledTaskId: 't' } }); chat(w, 25, 'x'.repeat(50));
   assert.deepEqual(trimCandidates(w.ctx, ME, { projects: w.projects, minBytes: 100 }).map((c) => c.cli), [cliOf(21), cliOf(20)]);
+});
+
+test('A6 cleanTrimTemps: a dead process\'s temp file is removed, a live one\'s is kept, a file of any other name is never touched', () => {
+  const w = world();
+  const file = chat(w, 30, 'x'.repeat(500));
+  const dir = join(file, '..');
+  const base = `${cliOf(30)}.jsonl`;
+  const dead = join(dir, `${base}.trim-111.tmp`); const live = join(dir, `${base}.trim-222.tmp`);
+  const others = [`${base}.rcident.tmp`, `${base}.trim-abc.tmp`, `${base}.trim-111.bak`, `notes.trim-111.tmp`, `${cliOf(31)}.jsonl.trim-111.tmp`, `${base}.1.trim-111.tmp`];
+  for (const f of [dead, live, ...others.map((n) => join(dir, n))]) writeFileSync(f, 'tmp');
+  const log = [];
+  const n = cleanTrimTemps([file, file], { pidAlive: (pid) => pid === 222, log: (l) => log.push(l) });
+  assert.equal(n, 1);
+  assert.equal(existsSync(dead), false, 'the dead process\'s file is gone');
+  assert.equal(existsSync(live), true, 'a trim under way keeps its file');
+  for (const nme of others) assert.equal(existsSync(join(dir, nme)), true, `${nme} is not a trim temp of this chat: untouched`);
+  assert.equal(existsSync(file), true, 'the transcript itself is never touched');
+  assert.equal(log.length, 1);
+  assert.doesNotMatch(log[0], new RegExp(cliOf(30)), 'the line names no full session id');
+  assert.equal(cleanTrimTemps(['C:\\no\\such\\dir\\x.jsonl'], { pidAlive: () => false }), 0, 'a missing folder is not an error');
+  const mine = join(dir, `${base}.trim-${process.pid}.tmp`); writeFileSync(mine, 'tmp');
+  cleanTrimTemps([file], {});
+  assert.equal(existsSync(mine), true, 'with the real liveness check, a temp file of this very process is kept');
+});
+
+test('A6 trimStep removes the dead process\'s temp file of a candidate chat before it looks at anything', async () => {
+  const w = world();
+  const file = chat(w, 32, 'x'.repeat(500));
+  const dead = `${file}.trim-333.tmp`; const live = `${file}.trim-444.tmp`;
+  writeFileSync(dead, 'tmp'); writeFileSync(live, 'tmp');
+  const r = await trimStep(w.ctx, seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 85000 }, force: true, pidAlive: (pid) => pid === 444 }));
+  assert.equal(r.ran, false, 'nothing is due in a 500-byte chat');
+  assert.equal(existsSync(dead), false);
+  assert.equal(existsSync(live), true);
+  assert.equal(existsSync(file), true);
 });
