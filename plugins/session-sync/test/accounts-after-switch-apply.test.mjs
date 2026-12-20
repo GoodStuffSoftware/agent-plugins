@@ -309,7 +309,8 @@ test('clean switch: the JSON of a first --apply run says markedDone true and the
   assert.equal(afterSwitchDoneAt(w.acc, w.sw) > 0, true);
   const t = cw();
   const lines = t.apply().stdout.split('\n');
-  assert.deepEqual(lines.slice(0, j.digest.length), j.digest, 'text and JSON come from the one digest');
+  const hhmm = (a) => a.map((l) => l.replace(/, \d{1,2}:\d{2}\.$/, ', HH:MM.'));
+  assert.deepEqual(hhmm(lines.slice(0, j.digest.length)), hhmm(j.digest), 'text and JSON come from the one digest');
 });
 
 test('parity false: next has restore-connectors, the switch is not marked done, the text says how to finish', () => {
