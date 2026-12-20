@@ -112,7 +112,7 @@ test('N4 a busy accounts lock means no snapshot', async () => {
 });
 
 test('N5 a sign-in that changes during the pass means no snapshot', async () => {
-  const flip = async (ctx, _o, i) => { writeFileSync(join(ctx.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}` })); return { acct: ME, live: new Set([cli(1)]) }; };
+  const flip = async (ctx, _o, i) => { writeFileSync(join(ctx.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}` })); return { live: new Set([cli(1)]) }; };
   const { w } = await run({ setup: three, relink: flip });
   assert.equal(owedOf(w), null);
   const ctl = await run({ setup: three, relink: async () => ({ acct: ME, live: new Set([cli(1)]) }) });
