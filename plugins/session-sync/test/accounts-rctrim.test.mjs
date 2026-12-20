@@ -1,0 +1,257 @@
+/**
+ * The trim of bookkeeping rows in very long chats (0.13.0, lib/accounts/rctrim.mjs). Synthetic stores and transcripts only, in temp folders;
+ * the process list, the disk and `now` are injected, so nothing here starts PowerShell and nothing touches a real chat.
+ */
+import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
+import { trimOne, trimStep, trimCandidates, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
+
+const ME = '00000000-0000-4000-8000-0000000000a1';
+const ORG = uuid('f', 1);
+const NOW = Date.parse('2026-12-20T12:00:00Z');
+const OLD = NOW - 3600_000;
+const keyOf = (n) => `C:\\synthetic\\project-${n}`.replace(/[^a-zA-Z0-9]/g, '-');
+const cliOf = (n) => uuid('d', n);
+
+function world() {
+  const r = makeRoot('trim');
+  writeFileSync(join(r.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: ME }));
+  const projects = join(r.root, 'projects');
+  mkdirSync(projects, { recursive: true });
+  const folder = addFolder(r.store, ME, ORG);
+  r.ctx.platform = 'win32';
+  r.ctx.setNow(NOW);
+  return { ...r, projects, folder };
+}
+function chat(w, n, text, { rec = {}, mtime = OLD } = {}) {
+  putRecord(w.folder.path, n, { lastActivityAt: new Date(NOW - 3600_000).toISOString(), remoteControlUserEnabled: true, ...rec });
+  mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
+  const file = join(w.projects, keyOf(n), `${cliOf(n)}.jsonl`);
+  writeFileSync(file, text);
+  setMtime(file, mtime);
+  return file;
+}
+const one = (w, n, file, o = {}) => ({ id: `local_${uuid('c', n)}`, cli: cliOf(n), file, running: false, ...o });
+const seams = (o = {}) => ({ liveCliIds: () => new Set(), statfs: () => ({ bavail: 1e9, bsize: 4096 }), ...o });
+const strays = (file) => readdirSync(join(file, '..')).filter((x) => x.endsWith('.tmp'));
+const U = (i) => `{"type":"user","uuid":"u${i}","message":"m${i}"}`;
+const B = (i, extra = '') => `{"type":"bridge-session","sessionId":"s","bridgeSessionId":"b${i}","lastSequenceNum":${i}${extra}}`;
+
+/** A fixture with every rule; `drop` rows are the ones that must go. */
+function fixture() {
+  const rows = []; // [text, drop]
+  const add = (t, d = false) => rows.push([t, d]);
+  add(U(1));
+  for (let i = 0; i < 3; i++) add('{"type":"mode","mode":"m' + i + '"}', true);   // the last mode row of the file is the closing one
+  for (let i = 0; i < 3; i++) add('{"type":"custom-title","customTitle":"t' + i + '"}', i < 2);
+  add('{"type":"agent-name","agentName":"a1"}', true); add('{"type":"agent-name","agentName":"a2"}');
+  add('{"type":"last-prompt","lastPrompt":"p1"}', true); add('{"type":"last-prompt","lastPrompt":"p2"}');
+  add('{"type":"frame-link","n":1}', true); add('{"type":"frame-link","n":2}');                         // no frameUrl: the last one stays
+  add('{"type":"frame-link","frameUrl":"u","n":3}'); add('{"type":"frame-link","frameUrl":"u","n":4}');  // with a frameUrl: never dropped
+  add('{"type":"pr-link","prUrl":"x","n":1}', true); add('{"type":"pr-link","prUrl":"x","n":2}'); add('{"type":"pr-link","prUrl":"y","n":1}');
+  add('{"type":"atis-latch","atis":"v","n":1}', true); add('{"type":"atis-latch","atis":"v","n":2}'); add('{"type":"atis-latch","atis":"w","n":1}');
+  for (let i = 0; i < 130; i++) { add(B(i), i < 30); if (i % 40 === 0) add(U(100 + i)); }              // 130 links: the last 100 stay
+  add(B(999, ',"uuid":"keepme"'));                                                                       // a link row with a uuid
+  add('{"type":"mode","mode":"broken'); add('{"type":"bridge-session", nope');                          // rows that do not parse
+  for (let i = 0; i < 250; i++) { add('{"type":"queue-operation","operation":"enqueue"}', i < 150); add('{"type":"queue-operation","operation":"dequeue"}', i < 150); } // queue empty after every pair; the cut is the last empty point with >= 200 after it: 500 rows, so the first 150 pairs go
+  add('{"type":"queue-operation","operation":"enqueue","uuid":"q"}');
+  add(U(2)); add('{"type":"mode","mode":"last"}');
+  return rows;
+}
+const render = (rows, eol = '\n', last = true, keep = false) => rows.filter(([, d]) => keep || !d).map(([t]) => t).join(eol) + (last ? eol : '');
+
+test('every drop rule; uuid rows and rows that do not parse are kept; the rest is byte for byte', async () => {
+  const w = world(); const rows = fixture();
+  // the queue rule: only a cut with >= 200 later queue rows: recompute from the fixture the expected drop count (first 50 pairs = 100 rows)
+  const file = chat(w, 1, render(rows, '\n', true, true));
+  const r = await trimOne(w.ctx, one(w, 1, file), seams());
+  assert.equal(r.status, 'trimmed', JSON.stringify(r));
+  assert.equal(readFileSync(file, 'utf8'), render(rows));
+  assert.equal(r.rowsBefore, rows.length);
+  assert.equal(r.rowsAfter, rows.filter(([, d]) => !d).length);
+  assert.deepEqual(Object.keys(r.dropped).sort(), ['agent-name', 'atis-latch', 'bridge-session', 'custom-title', 'frame-link', 'last-prompt', 'mode', 'pr-link', 'queue-operation']);
+  assert.deepEqual(strays(file), []);
+});
+
+test('\\r\\n rows and a missing last newline stay byte for byte (also when the last row is kept)', async () => {
+  const w = world(); const rows = fixture();
+  const text = render(rows, '\r\n', false, true);
+  const file = chat(w, 2, text);
+  assert.equal((await trimOne(w.ctx, one(w, 2, file), seams())).status, 'trimmed');
+  assert.equal(readFileSync(file, 'utf8'), render(rows, '\r\n', false));
+  assert.ok(!readFileSync(file, 'utf8').endsWith('\n'));
+});
+
+test('a chunk smaller than a row gives the same result (rows spanning reads)', async () => {
+  const w = world(); const rows = fixture();
+  const file = chat(w, 3, render(rows, '\r\n', true, true));
+  assert.equal((await trimOne(w.ctx, one(w, 3, file), seams({ chunk: 7 }))).status, 'trimmed');
+  assert.equal(readFileSync(file, 'utf8'), render(rows, '\r\n'));
+});
+
+test('nothing to trim: no write, state says so; a row with a uuid or one that does not parse is never a candidate', async () => {
+  const w = world();
+  const text = [U(1), '{"type":"mode","mode":"a","uuid":"z"}', '{"type":"mode","mode":"b","uuid":"z2"}', '{"type":"mode","mode":"broken', B(1, ',"uuid":"k"')].join('\n') + '\n';
+  const file = chat(w, 4, text);
+  assert.equal(classifyRow(Buffer.from('{"type":"mode","uuid":"x"}')), null);
+  assert.equal(classifyRow(Buffer.from('{"type":"mode","mode":"b')), null);
+  const r = await trimOne(w.ctx, one(w, 4, file), seams());
+  assert.equal(r.status, 'nothing-to-trim');
+  assert.equal(readFileSync(file, 'utf8'), text);
+  assert.equal(loadTrimState(w.ctx).files[cliOf(4)].status, 'nothing-to-trim');
+  assert.ok(!existsSync(join(w.acc, 'rc-restore')), 'no backup for no write');
+});
+
+test('a full backup comes first, size checked; the new mtime is at most 2 s after the original', async () => {
+  const w = world(); const rows = fixture(); const orig = render(rows, '\n', true, true);
+  const file = chat(w, 5, orig);
+  const r = await trimOne(w.ctx, one(w, 5, file), seams());
+  assert.equal(r.status, 'trimmed');
+  assert.ok(r.backup.endsWith(`${cliOf(5)}.trim.jsonl`));
+  assert.equal(readFileSync(r.backup, 'utf8'), orig);
+  assert.ok(statSync(file).mtimeMs <= OLD + 2000 + 1 && statSync(file).mtimeMs >= OLD + 1500, String(statSync(file).mtimeMs - OLD));
+});
+
+test('a tampered temp file means no swap, the original untouched, the temp file removed', async () => {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const file = chat(w, 6, orig);
+  const r = await trimOne(w.ctx, one(w, 6, file), seams({ afterRead: (f) => { const t = `${f}.trim-${process.pid}.tmp`; appendFileSync(t, '{"type":"user","uuid":"evil"}\n'); } }));
+  assert.equal(r.status, 'check-failed');
+  assert.equal(readFileSync(file, 'utf8'), orig);
+  assert.deepEqual(strays(file), []);
+  assert.equal(loadTrimState(w.ctx).files[cliOf(6)].status, 'check-failed');
+  assert.equal(trimDue(loadTrimState(w.ctx).files[cliOf(6)], 90000, { rows: 85000 }), false, 'not retried until the rules change');
+});
+
+test('no write when: the process runs, the list is unknown, the record runs, the file is recent, disk is low or unknown', async () => {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const file = chat(w, 7, orig);
+  const check = async (why, o, c = {}) => {
+    const r = await trimOne(w.ctx, one(w, 7, file, c), seams(o));
+    assert.equal(r.status, 'skipped', why); assert.equal(r.reason, why);
+    assert.equal(readFileSync(file, 'utf8'), orig, why); assert.deepEqual(strays(file), [], why);
+  };
+  await check('live', { liveCliIds: () => new Set([cliOf(7).toUpperCase()]) });
+  await check('unknown-processes', { liveCliIds: () => null });
+  await check('running', {}, { running: true });
+  await check('low-disk', { statfs: () => ({ bavail: 1, bsize: 4096 }) });
+  await check('disk-unknown', { statfs: () => { throw new Error('no answer'); } });
+  setMtime(file, NOW - 10_000);
+  await check('recent', {});
+  assert.ok(!existsSync(join(w.acc, 'rc-restore')));
+});
+
+test('a file that changed before the swap is not replaced (and a process that appears under the lock stops the write)', async () => {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const file = chat(w, 8, orig);
+  let r = await trimOne(w.ctx, one(w, 8, file), seams({ beforeSwap: (f) => appendFileSync(f, '{"type":"user","uuid":"late"}\n') }));
+  assert.equal(r.status, 'busy'); assert.equal(r.reason, 'file-changed');
+  assert.equal(readFileSync(file, 'utf8'), orig + '{"type":"user","uuid":"late"}\n');
+  assert.deepEqual(strays(file), []);
+  const file2 = chat(w, 9, orig); let calls = 0;
+  r = await trimOne(w.ctx, one(w, 9, file2), seams({ liveCliIds: () => (++calls >= 2 ? new Set([cliOf(9)]) : new Set()) }));
+  assert.equal(r.status, 'skipped'); assert.equal(r.reason, 'live');
+  assert.equal(readFileSync(file2, 'utf8'), orig); assert.ok(!existsSync(join(w.acc, 'rc-restore')));
+});
+
+test('a swap that stays busy fails with the original untouched (no in-place write)', async () => {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const file = chat(w, 10, orig);
+  const r = await trimOne(w.ctx, one(w, 10, file), seams({ renameFn: () => { throw Object.assign(new Error('x'), { code: 'EBUSY' }); }, sleepFn: () => {}, backoffMs: [1, 1] }));
+  assert.equal(r.status, 'busy'); assert.equal(r.reason, 'busy');
+  assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
+});
+
+test('--dry-run: reads and checks, writes nothing (no swap, no backup, no temp file)', async () => {
+  const w = world(); const rows = fixture(); const orig = render(rows, '\n', true, true);
+  const file = chat(w, 11, orig);
+  const r = await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true, liveCliIds: () => null }));
+  assert.equal(r.status, 'would-trim'); assert.equal(r.rowsAfter, rows.filter(([, d]) => !d).length);
+  assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
+  assert.ok(!existsSync(join(w.acc, 'rc-restore'))); assert.ok(!existsSync(trimStateFile(w.ctx)));
+});
+
+test('90,000 rows are read in small pieces (never the whole file at once) and still check out', async () => {
+  const w = world(); const lines = [];
+  for (let i = 0; i < 90_000; i++) lines.push(i % 3 === 0 ? `{"type":"mode","mode":"m${i}"}` : U(i));
+  const text = lines.join('\n') + '\n'; const file = chat(w, 12, text);
+  const reads = [];
+  const r = await trimOne(w.ctx, one(w, 12, file), seams({ chunk: 256 * 1024, onRead: (n) => reads.push(n) }));
+  assert.equal(r.status, 'trimmed'); assert.equal(r.rowsAfter, 60_001);
+  assert.ok(Math.max(...reads) <= 256 * 1024 && reads.length > 10, `reads ${reads.length}`);
+  assert.ok(statSync(file).size < text.length);
+});
+
+test('trimStep: off by default, nothing while the app is stopped, small chats counted and not due', async () => {
+  const w = world(); const rows = fixture(); const big = render(rows, '\n', true, true);
+  const f1 = chat(w, 13, big); chat(w, 14, big + big); const f3 = chat(w, 15, U(1) + '\n');
+  const base = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, force: false });
+  assert.deepEqual(await trimStep(w.ctx, { ...base, settings: { enabled: false, rows: 85000 } }), { ran: false, reason: 'disabled' });
+  assert.deepEqual(await trimStep(w.ctx, { ...base, appRunning: false }), { ran: false, reason: 'app-not-running' });
+  assert.equal(readFileSync(f1, 'utf8'), big, 'nothing was written while off');
+  // rows below the configured limit: counted and cached, nothing due
+  assert.equal((await trimStep(w.ctx, { ...base, settings: { enabled: true, rows: 85000 } })).reason, 'none-due');
+  assert.ok(Object.values(loadTrimState(w.ctx).files).every((e) => e.status === 'counted'));
+  const reads = []; const r = await trimStep(w.ctx, { ...base, settings: { enabled: true, rows: 50000 }, onRead: (n) => reads.push(n) });
+  assert.equal(r.reason, 'none-due', 'a fixture of ~700 rows is below the smallest allowed limit');
+  assert.equal(readFileSync(f3, 'utf8'), U(1) + '\n');
+});
+
+test('trimStep with enough rows trims one chat, logs one line with an 8-character id, and is throttled afterwards', async () => {
+  const w = world(); const lines = [];
+  for (let i = 0; i < 60_000; i++) lines.push(i % 3 === 0 ? `{"type":"mode","mode":"m${i}"}` : U(i));
+  const text = lines.join('\n') + '\n';
+  const f1 = chat(w, 16, text); const f2 = chat(w, 17, text);
+  const log = [];
+  const o = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, log: (l) => log.push(l) });
+  const r = await trimStep(w.ctx, o);
+  assert.equal(r.ran, true); assert.equal(r.result.status, 'trimmed');
+  assert.equal(log.length, 1); assert.match(log[0], /^rc-trim: trimmed [0-9a-f]{8}, rows 60000 -> 40001$/); assert.ok(!log[0].includes(cliOf(16)));
+  assert.equal([f1, f2].filter((f) => readFileSync(f, 'utf8') === text).length, 1, 'exactly one chat was trimmed');
+  assert.deepEqual(await trimStep(w.ctx, o), { ran: false, reason: 'throttled' });
+  w.ctx.setNow(NOW + 31 * 60_000);
+  const r2 = await trimStep(w.ctx, { ...o, now: NOW + 31 * 60_000 });
+  assert.equal(r2.result.status, 'trimmed', 'the other chat, 30 minutes later');
+  assert.equal(loadTrimState(w.ctx).files[cliOf(16)].rowsAfter + loadTrimState(w.ctx).files[cliOf(17)].rowsAfter, 80_002);
+});
+
+test('over the limit after the trim: reported once, not retried', async () => {
+  const w = world(); const lines = [];
+  for (let i = 0; i < TRIM_OVER_LIMIT + 300; i++) lines.push(U(i));
+  lines.push('{"type":"mode","mode":"a"}', '{"type":"mode","mode":"b"}');
+  const file = chat(w, 18, lines.join('\n') + '\n'); const log = [];
+  const o = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 85000 }, log: (l) => log.push(l), force: true });
+  const r = await trimStep(w.ctx, o);
+  assert.equal(r.result.status, 'over-limit'); assert.equal(r.firstReport, true); assert.equal(log.length, 1);
+  assert.equal(loadTrimState(w.ctx).files[cliOf(18)].reported, true);
+  assert.equal((await trimStep(w.ctx, o)).reason, 'none-due', 'same file, same verdict: no second look');
+  assert.equal(log.length, 1);
+  assert.ok(readFileSync(file, 'utf8').includes('"mode":"b"') && !readFileSync(file, 'utf8').includes('"mode":"a"'));
+});
+
+test('retry rules: trimmed again only after 5000 more rows; over-limit only when the count falls; check-failed never; new rules forget all', () => {
+  const s = { rows: 85000 };
+  assert.equal(trimDue({ status: 'trimmed', rowsAfter: 80000 }, 84000, s), false);
+  assert.equal(trimDue({ status: 'trimmed', rowsAfter: 80000 }, 85000, s), true);
+  assert.equal(trimDue({ status: 'nothing-to-trim', rowsAfter: 86000, rowsBefore: 86000 }, 90000, s), false);
+  assert.equal(trimDue({ status: 'over-limit', rowsAfter: 101000 }, 102000, s), false);
+  assert.equal(trimDue({ status: 'over-limit', rowsAfter: 101000 }, 100500, s), true);
+  assert.equal(trimDue({ status: 'check-failed' }, 90000, s), false);
+  assert.equal(trimDue({ status: 'busy' }, 90000, s), true);
+  assert.equal(trimDue(undefined, 84999, s), false);
+  const w = world(); mkdirSync(w.acc, { recursive: true });
+  writeFileSync(trimStateFile(w.ctx), JSON.stringify({ v: 1, rules: 0, files: { x: { status: 'check-failed' } } }));
+  assert.deepEqual(loadTrimState(w.ctx).files, {});
+});
+
+test('candidates: eligible chats with a big enough transcript, biggest first; archived, off and scheduled chats are not', () => {
+  const w = world();
+  chat(w, 20, 'x'.repeat(500)); chat(w, 21, 'x'.repeat(900));
+  chat(w, 22, 'x'.repeat(900), { rec: { isArchived: true } }); chat(w, 23, 'x'.repeat(900), { rec: { remoteControlUserEnabled: false } });
+  chat(w, 24, 'x'.repeat(900), { rec: { scheduledTaskId: 't' } }); chat(w, 25, 'x'.repeat(50));
+  assert.deepEqual(trimCandidates(w.ctx, ME, { projects: w.projects, minBytes: 100 }).map((c) => c.cli), [cliOf(21), cliOf(20)]);
+});

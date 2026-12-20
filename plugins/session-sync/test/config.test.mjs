@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS, commentsSettings, COMMENTS_DEFAULTS, fixerHoldSettings, FIXER_HOLD_DEFAULTS } from '../lib/config.mjs';
+import { validateRemote, DEFAULTS, connectorParitySettings, CONNECTOR_PARITY_DEFAULTS, homeSettings, HOME_DEFAULTS, commentsSettings, COMMENTS_DEFAULTS, fixerHoldSettings, FIXER_HOLD_DEFAULTS, rcTrimSettings, RC_TRIM_DEFAULTS } from '../lib/config.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
 test.after(() => cleanupWorlds());
@@ -206,4 +206,27 @@ test('cli: config fixerHold.enabled and fixerHold.minutes save a nested block, a
     assert.equal(w.run(['config', ...args]).status, 2, args.join(' '));
   }
   assert.deepEqual(read().fixerHold, { enabled: true, minutes: 90 }, 'a refused value changes nothing');
+});
+
+test('rcTrim: off by default, 85000 rows; only the boolean true turns it on; rows 50000-99000; bad values fall back', () => {
+  assert.deepEqual(rcTrimSettings({}), { enabled: false, rows: 85000 });
+  assert.deepEqual(DEFAULTS.rcTrim, RC_TRIM_DEFAULTS);
+  assert.equal(rcTrimSettings({ rcTrim: { enabled: true } }).enabled, true);
+  assert.equal(rcTrimSettings({ rcTrim: { enabled: 'true' } }).enabled, false, 'only the boolean true switches it on');
+  assert.equal(rcTrimSettings({ rcTrim: { rows: 50000 } }).rows, 50000);
+  assert.equal(rcTrimSettings({ rcTrim: { rows: 99000 } }).rows, 99000);
+  for (const bad of [49999, 99001, 1.5, 'x', null, -1]) assert.equal(rcTrimSettings({ rcTrim: { rows: bad } }).rows, 85000, String(bad));
+  assert.deepEqual(rcTrimSettings({ rcTrim: 'nonsense' }), { enabled: false, rows: 85000 });
+});
+
+test('cli: config rcTrim.enabled and rcTrim.rows save a nested block and refuse bad values', () => {
+  const w = cworld({ config: { remote: 'nas:backup/live' } });
+  const read = () => JSON.parse(readFileSync(join(w.stateDir, 'config.json'), 'utf8'));
+  assert.equal(w.run(['config', 'rcTrim.enabled', 'true']).status, 0);
+  assert.deepEqual(read().rcTrim, { enabled: true });
+  assert.equal(w.run(['config', 'rcTrim.rows', '70000']).status, 0);
+  assert.deepEqual(read().rcTrim, { enabled: true, rows: 70000 });
+  for (const args of [['rcTrim.rows', '49999'], ['rcTrim.rows', '99001'], ['rcTrim.rows', 'many'], ['rcTrim.rows', ''], ['rcTrim.enabled', 'maybe']]) assert.equal(w.run(['config', ...args]).status, 2, args.join(' '));
+  assert.deepEqual(read().rcTrim, { enabled: true, rows: 70000 }, 'a refused value changes nothing');
+  assert.equal(JSON.parse(w.run(['config']).stdout).rcTrim.rows, 70000);
 });

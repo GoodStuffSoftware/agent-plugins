@@ -285,6 +285,8 @@ export const DEFAULTS = Object.freeze({
   comments: COMMENTS_DEFAULTS,
   // The fixer hold set by `accounts ready` (see fixerHoldSettings; `config fixerHold.enabled|minutes`).
   fixerHold: FIXER_HOLD_DEFAULTS,
+  // The trim of bookkeeping rows in very long chats, off by default (see rcTrimSettings; `config rcTrim.enabled|rows`).
+  rcTrim: RC_TRIM_DEFAULTS,
 });
 
 /** remoteCheckMinutes: a finite number 0..1440 (0 = no sharing); anything else is the default. */
@@ -409,6 +411,7 @@ export function describeConfig(cfg = loadConfig()) {
     home: homeSettings(cfg),
     comments: commentsSettings(cfg),
     fixerHold: fixerHoldSettings(cfg),
+    rcTrim: rcTrimSettings(cfg),
     extraExcludes: cfg.extraExcludes || [],
     configFile: CONFIG_FILE,
     configExists: existsSync(CONFIG_FILE),
