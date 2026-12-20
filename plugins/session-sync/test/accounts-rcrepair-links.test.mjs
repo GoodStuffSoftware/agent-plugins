@@ -51,7 +51,7 @@ const proc = (pid, n) => ({ pid, ids: [cli(n)], resume: [cli(n)] });
 const run = (w, id, o = {}) => rcRepair(w.ctx, { id, projects: w.projects, ...o });
 const backups = (w) => { const root = join(w.acc, 'rc-restore', 'backup'); return existsSync(root) ? readdirSync(root) : []; };
 /** A process tree text: claude pid 10 for chat 1, plus [pid, ppid, name, cmd] rows. */
-const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${cli(1)}`], ...rows].map(([pid, ppid, name, cmd]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}`).join('\n') + '\nok-end\n');
+const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${cli(1)}`], ...rows].map(([pid, ppid, name, cmd, created]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}${created === undefined ? '' : `\t@${created}`}`).join('\n') + '\nok-end\n');
 
 test('L1 a link with no owner (hidden next) is stale on its own; a healthy owned link is not; the last row may be a clear row', async () => {
   const w = world();
@@ -169,7 +169,7 @@ test('L9 the guard also covers the transcript: an open tool call (a question wai
 
 test('L10 the Stop hook\'s helper (ownTurnEnd) does not count the chat\'s own hook processes; the waiter\'s serve does; the refusal keeps the request', async () => {
   const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
-  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\u\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook'];
+  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\u\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook', NOW - 3000];   // started three seconds before the check: shown to be a hook of this turn end
   const mk = (extra = {}) => { const p = procs([proc(10, 1)]); return { p, o: { cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, listTree: async () => tree(hook), sleep: async () => {}, ...extra } }; };
   writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: `local_${uuid('c', 1)}`, now: NOW });
   const a = mk();

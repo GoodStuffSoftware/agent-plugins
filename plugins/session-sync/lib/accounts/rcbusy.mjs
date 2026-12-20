@@ -10,8 +10,10 @@
  *   - the transcript cannot be read                                        [transcript-unreadable]
  *   - a helper transcript `<transcript minus .jsonl>/subagents/*.jsonl` was written in the last 5 minutes, or the folder cannot be listed [subagent-recent|subagents-unreadable]
  *   - a tool call (tool_use) in the last ~4 MB of the transcript has no result yet: a question or permission waits, or a tool is running [open-tool-use]
- *   - a process below that CLI's claude.exe is bash, sh, powershell, pwsh, cmd, python* or node, except: the subtree of an MCP server (not background work),
- *     and, for a repair asked for by the chat's own turn end (ownTurnEnd), the subtree of that chat's own short-lived hook processes    [child-process]
+ *   - a process below that CLI's claude.exe is bash, sh, powershell, pwsh, cmd, python* or node, except: the subtree of an MCP server (not background work; a bash,
+ *     sh, powershell or pwsh is never taken for one, whatever its command line names), and, for a repair asked for by the chat's own turn end (ownTurnEnd), the subtree
+ *     of a hook process that can be shown to be one of this turn end (not a shell of the Bash tool, created at most HOOK_FRESH_MS ago; no creation time = not shown)   [child-process]
+ *     So a chat with any background shell, also this plugin's own `home wait`, is never stopped by the plugin.
  *   - a node process whose command line cannot be read                    [child-unreadable]
  *
  * One process listing per guard (= per pass), shared by all chats checked with it: about 55 Claude processes run on the real machine, so the listing is one
@@ -27,15 +29,19 @@ import { join, dirname, basename } from 'node:path';
 
 export const SUBAGENT_RECENT_MS = 5 * 60 * 1000;
 export const TOOL_TAIL_BYTES = 4 * 1024 * 1024;
+/** A hook of this turn end started at most this long before the check (the hooks' own timeout is 30 s; the repair waits about 2 s and may queue for the lock). An older process is background work. */
+export const HOOK_FRESH_MS = 2 * 60 * 1000;
 const END_MARK = 'ok-end';
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const ID_FLAG = new RegExp(`--(?:resume|session-id)(?:=|\\s+)["']?(${UUID})`, 'gi');
 const MCP_RE = /mcp|modelcontextprotocol/i;                    // an MCP server's command line (npx @x/foo-mcp, node server-mcp.js, ...)
 const HOOK_RE = /rc-turn-end|--from-hook|plugins[\\/]+cache/i;  // the session-sync hook and the other plugin hooks the app runs around a turn
+const SNAPSHOT_RE = /shell-snapshots/i;                         // a shell the Bash tool started: its command line sources a snapshot from ~/.claude/shell-snapshots
 
 const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  `Get-CimInstance -ClassName Win32_Process | ForEach-Object { 'P' + [char]9 + [string]$_.ProcessId + [char]9 + [string]$_.ParentProcessId + [char]9 + [string]$_.Name + [char]9 + (([string]$_.CommandLine) -replace '[\\t\\r\\n]', ' ') }`,
+  // 0.13.0: the line ends with a tab and `@<creation time in epoch ms>` when Windows gives one (no tab, no field, when it does not)
+  `Get-CimInstance -ClassName Win32_Process | ForEach-Object { $c = ''; if ($_.CreationDate) { $c = [char]9 + '@' + [string]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }; 'P' + [char]9 + [string]$_.ProcessId + [char]9 + [string]$_.ParentProcessId + [char]9 + [string]$_.Name + [char]9 + (([string]$_.CommandLine) -replace '[\\t\\r\\n]', ' ') + $c }`,
   `'${END_MARK}'`,
 ].join('; ');
 
@@ -51,18 +57,20 @@ export function parseTree(stdout) {
   if (lines[lines.length - 1] !== END_MARK) return null;
   const t = emptyTree();
   for (const l of lines.slice(0, -1)) {
-    const m = /^P\t(\d+)\t(\d+)\t([^\t]*)(?:\t([\s\S]*))?$/.exec(l);
+    // `P pid ppid name [cmdline [@created-ms]]`: the real script strips tabs from the command line, so a tab after it can only start the creation time
+    const m = /^P\t(\d+)\t(\d+)\t([^\t]*)(?:\t([^\t]*))?(?:\t@(\d+))?$/.exec(l);
     if (!m || !m[3]) return null;
     const pid = Number(m[1]); const ppid = Number(m[2]);
     const name = m[3].toLowerCase().replace(/\.exe$/, '');
     const cmd = m[4] ?? '';
+    const created = m[5] !== undefined ? Number(m[5]) : null;
     const noCmd = !cmd.trim();
     if (name === 'claude') {
       if (noCmd) return null;
       ID_FLAG.lastIndex = 0;
       for (let x = ID_FLAG.exec(cmd); x; x = ID_FLAG.exec(cmd)) { const id = x[1].toLowerCase(); (t.claude.get(id) ?? t.claude.set(id, []).get(id)).push(pid); }
     }
-    t.procs.set(pid, { pid, ppid, name, mcp: !noCmd && MCP_RE.test(cmd), hook: !noCmd && HOOK_RE.test(cmd), noCmd });
+    t.procs.set(pid, { pid, ppid, name, mcp: !noCmd && MCP_RE.test(cmd), hook: !noCmd && HOOK_RE.test(cmd), snap: !noCmd && SNAPSHOT_RE.test(cmd), created, noCmd });
     (t.kids.get(ppid) ?? t.kids.set(ppid, []).get(ppid)).push(pid);
   }
   return t;
@@ -73,7 +81,7 @@ export function treeFromProcs(list) {
   if (!Array.isArray(list)) return null;
   const t = emptyTree();
   for (const p of list) {
-    t.procs.set(p.pid, { pid: p.pid, ppid: 0, name: 'claude', mcp: false, hook: false, noCmd: false });
+    t.procs.set(p.pid, { pid: p.pid, ppid: 0, name: 'claude', mcp: false, hook: false, snap: false, created: null, noCmd: false });
     for (const id of p.ids ?? []) { const k = String(id).toLowerCase(); (t.claude.get(k) ?? t.claude.set(k, []).get(k)).push(p.pid); }
   }
   return t;
@@ -93,9 +101,26 @@ export function listTreeReal(o = {}) {
 }
 
 const BUSY_NAME = /^(?:bash|sh|powershell|pwsh|cmd|python[\d.]*w?|node)$/;
+/** A shell is never exempt through its command line: a background shell working in a folder or on a command named `*mcp*` (or `plugins/cache`) is still the model's. cmd, node and python stay exempt, since MCP servers start that way on Windows. */
+const SHELL_NAME = /^(?:bash|sh|powershell|pwsh)$/;
 
-/** A descendant of one of the chat's claude pids that counts as background work: {name, pid} or null. `unreadable` = a node whose command line could not be read. */
-function backgroundChild(tree, rootPids, ownTurnEnd) {
+/**
+ * Is this process shown to be a hook of THIS turn end? Its command line names a hook, it is not a shell the Bash tool started (those source a shell-snapshots file), and it was
+ * created a moment ago: an old process, or one whose creation time Windows did not give, cannot be told from the model's background work, so it counts as busy.
+ */
+function ownHook(p, now) {
+  if (!p.hook || p.snap) return false;
+  if (!Number.isFinite(p.created)) return false;
+  const age = now - p.created;
+  return age >= 0 && age <= HOOK_FRESH_MS;
+}
+
+/**
+ * A descendant of one of the chat's claude pids that counts as background work: {name, pid} or null. `unreadable` = a node whose command line could not be read.
+ * Consequence kept on purpose: a chat with ANY background shell below its claude process (a dev server, a watcher, also this plugin's own background `home wait`) is never stopped
+ * by the plugin; the repair waits for that shell to end. Only an MCP server (not started through a shell) and the chat's own fresh hook are skipped.
+ */
+function backgroundChild(tree, rootPids, ownTurnEnd, now) {
   const seen = new Set(rootPids);
   const stack = [...rootPids];
   while (stack.length) {
@@ -105,14 +130,30 @@ function backgroundChild(tree, rootPids, ownTurnEnd) {
       seen.add(kid);
       const p = tree.procs.get(kid);
       if (!p) continue;
-      if (p.mcp) continue;                       // an MCP server and everything it started is not background work
-      if (ownTurnEnd && p.hook) continue;        // the chat's own hook, running right now around this turn end
+      if (p.mcp && !SHELL_NAME.test(p.name)) continue;   // an MCP server and everything it started is not background work (never a shell: its command line may only name the folder or command)
+      if (ownTurnEnd && ownHook(p, now)) continue;       // the chat's own hook, started a moment ago around this turn end
       if (BUSY_NAME.test(p.name)) {
         if (p.name === 'node' && p.noCmd) return { name: p.name, pid: kid, unreadable: true };   // cannot tell it from an MCP server or a hook
         return { name: p.name, pid: kid };
       }
       stack.push(kid);
     }
+  }
+  return null;
+}
+
+/**
+ * W1: the claude process a process was started from (its nearest ancestor named claude), or null when `pid` is not in the tree, has no claude above it, or the chain is broken.
+ * The tree has only pids and parent pids from the listing; nothing else is read.
+ */
+export function claudeAncestor(tree, pid) {
+  if (!tree?.procs) return null;
+  const seen = new Set();
+  for (let cur = tree.procs.get(pid)?.ppid; cur && !seen.has(cur); cur = tree.procs.get(cur)?.ppid) {
+    seen.add(cur);
+    const p = tree.procs.get(cur);
+    if (!p) return null;
+    if (p.name === 'claude') return p.pid;
   }
   return null;
 }
@@ -188,7 +229,7 @@ export function makeBusyGuard(ctx, o = {}) {
       const t = await tree(c.fresh === true);
       if (!t) return busy('unknown-processes');
       const roots = t.claude.get(cli) ?? [];
-      const ch = backgroundChild(t, roots, c.ownTurnEnd === true);
+      const ch = backgroundChild(t, roots, c.ownTurnEnd === true, nowMs());
       if (ch) return busy(ch.unreadable ? 'child-unreadable' : 'child-process', `${ch.name} pid ${ch.pid}`);
       return { busy: false, reason: null };
     } catch { return busy('error'); }
