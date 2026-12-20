@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { inspectBuffer, rewriteTranscript, forgetLinks, settleTitle, identityPass, servePending, LINK_ROW_LIMIT } from '../lib/accounts/transcript-identity.mjs';
-import { hiddenNext, lastLinkedEntry, clearRow, appendClearLine } from '../lib/accounts/rcrestore.mjs';
+import { hiddenNext, lastLinkedEntry, clearRow, appendClearLine, liveRelinkPass, liveRelinkCandidates, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
 import { readLedger, switchHistoryFile, linksForgottenAllows, markLinksForgotten, noLinkKnown, noLinkRemember, noLinkResetMemory } from '../lib/accounts/rclinks.mjs';
 import { readPending, writePending } from '../lib/accounts/identity-pending.mjs';
 
@@ -362,4 +362,115 @@ test('F22 the once-per-sign-in guard: a second clear in the same sign-in is refu
   markLinksForgotten(w.ctx, CLI, { atMs: NOW, signInAt: null, why: 'mark' });
   assert.equal(linksForgottenAllows(w.ctx, CLI, null), false);
   assert.equal(readLedger(w.ctx).linksForgotten[CLI].why, 'mark');
+});
+
+/* ------------------------------------------------------------------ the live pass (liveRelinkCandidates / liveRelinkPass) */
+
+const clearLine = (cli = CLI) => JSON.stringify({ type: 'bridge-session', sessionId: cli, bridgeSessionId: '', lastSequenceNum: 0 });
+/** Chat n of the world: a record and a transcript with the given lines (an old, quiet file), under projects/. */
+function chat(w, n, lines, { ageMs = 3600_000, rec = {} } = {}) {
+  putRecord(w.folder.path, n, { title: `Session ${n}`, lastActivityAt: iso(NOW - ageMs), remoteControlUserEnabled: true, ...rec });
+  const cli = uuid('d', n);
+  const d = join(w.projects, `proj-${n}`); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli}.jsonl`);
+  writeFileSync(f, lines.join('\n') + '\n');
+  setMtime(f, NOW - ageMs);
+  return { f, cli, id: `local_${uuid('c', n)}` };
+}
+const L = (cli, id, o = {}) => link(id, o, cli);
+const pass = (w, o = {}) => liveRelinkPass(w.ctx, { settings: RC_DEFAULTS, projects: w.projects, rcLog: null, liveCliIds: () => new Set(), now: NOW, ...o });
+const liveOf = (...clis) => () => new Set(clis);
+
+test('F23 liveRelinkCandidates: a healthy-looking last link that would start hidden (foreign owner, no owner, mark) is a hiddenNext candidate; an own link is not; a clear row after the link does not hide it', () => {
+  const w = world();
+  const a = chat(w, 1, [msg('a'), L(uuid('d', 1), 'cse_f', FOREIGN)]);
+  const b = chat(w, 2, [msg('a'), L(uuid('d', 2), 'cse_n', { ownerAccountUuid: ME })]);                   // no org: "no-owner"
+  const c = chat(w, 3, [msg('a'), L(uuid('d', 3), 'cse_own', OWN)]);
+  const d = chat(w, 4, [msg('a'), L(uuid('d', 4), 'cse_f4', FOREIGN), clearLine(uuid('d', 4))]);          // the CLI skips clear rows: still hidden next
+  const e = chat(w, 5, [msg('a'), L(uuid('d', 5), 'cse_own5', OWN), clearLine(uuid('d', 5))]);
+  const r = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW });
+  const got = Object.fromEntries(r.candidates.map((x) => [x.id, [x.why, x.hw, x.link]]));
+  assert.deepEqual(got, { [a.id]: ['hiddenNext', 'foreign-owner', 'cse_f'], [b.id]: ['hiddenNext', 'no-owner', 'cse_n'], [d.id]: ['hiddenNext', 'foreign-owner', 'cse_f4'] });
+  assert.ok(![c.id, e.id].some((x) => x in got));
+});
+
+test('F24 liveRelinkPass writes a hiddenNext candidate in place, sets the guard, then refuses a second clear in the same sign-in; the switch-time pass ignores and does not set it; the next sign-in allows it', async () => {
+  const w = world();
+  const a = chat(w, 1, [msg('a'), L(uuid('d', 1), 'cse_f', FOREIGN), msg('b')]);
+  const before = readFileSync(a.f, 'utf8');
+  const r = await pass(w);
+  assert.deepEqual(r.cleared.map((x) => [x.id, x.why]), [[a.id, 'hiddenNext']]);
+  assert.equal(readFileSync(a.f, 'utf8').replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*\}\n/g, ''), before.replace(/\{"type":"bridge-session"[^\n]*\}\n/, `${clearLine(a.cli)}\n`), 'in place: the link row is a clear row, nothing is appended');
+  const g = readLedger(w.ctx).linksForgotten[a.cli];
+  assert.equal(g.why, 'foreign-owner');
+  assert.ok(Number.isFinite(g.signInAt) || g.signInAt === null);
+  assert.equal(readdirSync(join(w.acc, 'rc-restore', 'backup')).length, 1, 'a backup came first');
+  // the CLI mints another link stamped with the old owner: the second clear in the same sign-in is refused
+  writeFileSync(a.f, readFileSync(a.f, 'utf8') + L(a.cli, 'cse_f2', FOREIGN) + '\n'); setMtime(a.f, NOW - 3600_000);
+  const again = readFileSync(a.f, 'utf8');
+  const r2 = await pass(w);
+  assert.equal(r2.candidates, 0);
+  assert.equal(readFileSync(a.f, 'utf8'), again);
+  // the switch-time pass ignores the guard and leaves the entry alone
+  const at1 = readLedger(w.ctx).linksForgotten[a.cli].at;
+  const r3 = await pass(w, { switchSweep: true });
+  assert.deepEqual(r3.cleared.map((x) => x.id), [a.id]);
+  assert.equal(readLedger(w.ctx).linksForgotten[a.cli].at, at1, 'the sweep sets no guard');
+  // the next sign-in (another signInAt) allows it again
+  writeFileSync(a.f, readFileSync(a.f, 'utf8') + L(a.cli, 'cse_f3', FOREIGN) + '\n'); setMtime(a.f, NOW - 3600_000);
+  markLinksForgotten(w.ctx, a.cli, { atMs: NOW, signInAt: (g.signInAt ?? 0) - 1000, why: 'foreign-owner' });
+  const r4 = await pass(w);
+  assert.deepEqual(r4.cleared.map((x) => x.id), [a.id]);
+});
+
+test('F25 res.hidden: an idle chat whose live CLI holds the mark; not a running one, not a foreign owner, not the hook\'s own chat, not a guarded one; nothing is written', async () => {
+  const w = world();
+  const mk = (n, o = {}, rec = {}) => chat(w, n, [msg('a'), L(uuid('d', n), `cse_${n}`, { noHistoryBackfill: true, ...OWN, ...o })], { rec });
+  const a = mk(1); const run = mk(2, {}, { isRunning: true }); const fo = mk(3, { ...FOREIGN, noHistoryBackfill: undefined }); const own = mk(4); const gd = mk(5);
+  const snap = [a, run, fo, own, gd].map((x) => readFileSync(x.f, 'utf8'));
+  markLinksForgotten(w.ctx, gd.cli, { atMs: NOW, signInAt: liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW }).foreignCheck.signInStart ?? null, why: 'mark' });
+  const r = await pass(w, { liveCliIds: liveOf(a.cli, run.cli, fo.cli, own.cli, gd.cli), hookCliSessionId: own.cli });
+  assert.deepEqual(r.hidden.map((x) => x.id), [a.id], 'the one idle chat that holds the mark');
+  assert.equal(r.skippedLive, 3, 'a, run and fo are candidates and live; own is the hook itself and gd is guarded');
+  assert.deepEqual([a, run, fo, own, gd].map((x) => readFileSync(x.f, 'utf8')), snap, 'a live chat is never written');
+});
+
+test('F26 deferred-size: a file whose last row is a clear row is not read past the hook\'s cap (outcome deferredSize, no candidate, nothing written, not remembered); the waiter (no cap) finds the link', async () => {
+  const w = world();
+  const a = chat(w, 1, [msg('a'), L(uuid('d', 1), 'cse_f', FOREIGN), clearLine(uuid('d', 1)), msg('x'.repeat(5000))]);   // the link row is far from the end
+  const before = readFileSync(a.f, 'utf8');
+  const capped = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW, maxBytes: 0 });
+  assert.equal(capped.deferredSize, 1);
+  assert.equal(capped.candidates.length, 0);
+  const r = await pass(w, { maxBytes: 0 });
+  assert.equal(r.deferredSize, 1);
+  assert.equal(r.cleared.length, 0);
+  assert.equal(readFileSync(a.f, 'utf8'), before);
+  assert.equal(noLinkKnown(w.ctx, a.f, statSync(a.f)), false, 'an unfinished scan is not "no link"');
+  const free = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW });
+  assert.equal(free.deferredSize, 0);
+  assert.deepEqual(free.candidates.map((x) => x.why), ['hiddenNext']);
+  // maxTotalBytes: the budget is shared by the chats of one pass
+  const b = chat(w, 2, [msg('a'), L(uuid('d', 2), 'cse_f2', FOREIGN), clearLine(uuid('d', 2)), msg('y'.repeat(5000))]);
+  const tot = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW, maxBytes: 100_000, maxTotalBytes: 5000 });
+  assert.equal(tot.candidates.length + tot.deferredSize, 2);
+  assert.equal(tot.deferredSize, 1, 'the second file does not fit the total budget');
+  void b;
+});
+
+test('F27 after a rewrite the file is known to hold no link row (on disk too): a second pass does not read it again, even with a cap that would defer it', async () => {
+  const w = world();
+  const a = chat(w, 1, [msg('x'.repeat(5000)), L(uuid('d', 1), 'cse_f', FOREIGN), msg('y')]);
+  const r = await pass(w);
+  assert.equal(r.cleared.length, 1);
+  const st = statSync(a.f);
+  assert.equal(noLinkKnown(w.ctx, a.f, st), true, 'the rewrite remembered it');
+  noLinkResetMemory();                                  // a fresh process (the hook)
+  assert.equal(noLinkKnown(w.ctx, a.f, st), true, 'from disk');
+  const again = liveRelinkCandidates(w.ctx, { projects: w.projects, rcLog: null, now: NOW, maxBytes: 0 });
+  assert.equal(again.deferredSize, 0, 'not read: not deferred');
+  assert.equal(again.candidates.length, 0);
+  // a file that changed is read again
+  writeFileSync(a.f, readFileSync(a.f, 'utf8') + L(a.cli, 'cse_new', FOREIGN) + '\n'); setMtime(a.f, NOW - 3600_000);
+  assert.equal(noLinkKnown(w.ctx, a.f, statSync(a.f)), false);
 });
