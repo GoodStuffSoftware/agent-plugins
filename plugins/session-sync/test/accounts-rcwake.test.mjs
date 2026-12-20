@@ -10,7 +10,7 @@ import { writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, mkdir
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { makeRoot, addFolder, putRecord, uuid, recordId } from './fixtures/store.mjs';
+import { makeRoot, addFolder, putRecord, uuid, recordId, setMtime } from './fixtures/store.mjs';
 import {
   decideWake, wakeWithRelink, wakeInstruction, WAKE_MESSAGE, WAKE_GROUP, interactiveSession, recordForCliSession, wakeClaimFile, WAKE_BASELINE_MS, RC_DEFAULTS,
   RELINK_OWED_TEXT, relinkOwedFile, restorePassRanBefore, checkRelinkOwed, rcQuitStep,
@@ -404,10 +404,14 @@ test('S3 A, B, A gives two switch claims (one per sign-in change, even 3 minutes
 
 test('S4 a plain claim newer than the switch covers it: no switch claim, no second instruction', async () => {
   const w = world();
-  history(w, [[startOf(w) - 3600_000, OTHER], [startOf(w) + 1, ME]]);   // the switch is recorded before the first prompt of this run
+  // a switch is recorded seconds after the app start and the first prompt comes after that. The test runs in milliseconds, so the claim's file time is set to
+  // where the real timeline puts it. (Left as made, the claim lies inside one tick of the file clock from the lock: ubuntu stamps files from a coarse clock that
+  // lags Date.now() by a few ms, so with the switch at start + 1 ms the claim looked older than the switch and a second instruction was given.)
+  history(w, [[startOf(w) - 3600_000, OTHER], [startOf(w) + 1000, ME]]);   // the switch is recorded before the first prompt of this run
   const first = await started(w);
   assert.equal(first.act, true);
   assert.equal(claims(w).length, 1, 'only the plain claim');
+  setMtime(join(w.acc, claims(w)[0]), startOf(w) + 30_000);   // the first prompt came 30 s after the start, after the switch was recorded
   const d = await decide(w, 2);
   assert.deepEqual([d.act, d.reason], [false, 'claimed']);
   assert.equal(claims(w).length, 1);
