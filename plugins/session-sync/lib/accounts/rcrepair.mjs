@@ -365,6 +365,44 @@ export function queueBouncedRepairs(ctx, bounced, o = {}) {
   return queued;
 }
 
+/**
+ * 0.13.0 (A4): the queue-time busy guard of the waiter. The entries of liveRelinkPass `hidden` and `bounced` carry `{id, cliSessionId, title, link}` and
+ * no transcript path: it is resolved here (resolveSession + findTranscript). A chat that cannot be resolved counts as busy ("cannot tell" is busy).
+ * One guard serves the whole list, so the process list is read at most once (lazily, by the first chat that gets that far) and not at all when
+ * the list is empty or every chat is stopped earlier by a file check. A request already queued is not asked again (queueBouncedRepairs skips it).
+ * The stop itself asks again, with a fresh listing, inside rcRepair.
+ * @param {object} ctx
+ * @param {object[]} list entries {id, cliSessionId, title, link}; duplicates by CLI id are looked at once
+ * @param {{guard?:object, listTree?:Function, acct?:string, projects?:string, now?:number|Function, platform?:string, log?:Function}} o
+ * @returns {Promise<{ready:object[], busy:{entry:object, reason:string, detail?:string}[]}>} never throws
+ */
+export async function filterBusyRepairs(ctx, list, o = {}) {
+  const out = { ready: [], busy: [] };
+  const entries = (Array.isArray(list) ? list : []).filter((e) => e && typeof e === 'object');
+  if (!entries.length) return out;
+  const guard = o.guard ?? makeBusyGuard(ctx, { listTree: o.listTree, now: o.now ?? (() => ctx.now()), platform: o.platform ?? ctx.platform });
+  const seen = new Set();
+  for (const entry of entries) {
+    const cli = String(entry.cliSessionId ?? '').toLowerCase();
+    if (seen.has(cli)) continue;
+    seen.add(cli);
+    const busy = (reason, detail) => out.busy.push({ entry, reason, ...(detail ? { detail } : {}) });
+    try {
+      if (!SAFE_ID.test(cli)) { busy('bad-session'); continue; }
+      if (existsSync(turnEndFile(ctx, cli))) { out.ready.push(entry); continue; }   // already queued: the queue leaves it alone, nothing to ask
+      const acct = o.acct ?? readSignedIn(ctx.userData);
+      const g = acct ? resolveSession(ctx, acct, entry.id ?? cli) ?? resolveSession(ctx, acct, cli) : null;
+      if (!g || String(g.rec.cliSessionId ?? '').toLowerCase() !== cli) { busy('unresolved'); continue; }
+      const transcript = findTranscript(o.projects ?? defaultProjects(), g.rec);
+      if (!transcript) { busy('transcript-unreadable'); continue; }
+      const b = await guard.check({ cliSessionId: cli, transcript }, { ownTurnEnd: false });
+      if (b.busy) busy(b.reason, b.detail); else out.ready.push(entry);
+    } catch { busy('error'); }
+  }
+  for (const b of out.busy) { try { o.log?.(`rc-busy: ${String(b.entry.id ?? b.entry.cliSessionId).replace(/^local_/, '').slice(0, 8)} left alone for now (${b.reason}${b.detail ? `: ${b.detail}` : ''}); asked again on a later pass`); } catch { /* a log never stops the pass */ } }
+  return out;
+}
+
 /* ------------------------------------------------------------------ the report after a switch (0.5.20) */
 
 const shortId = (id) => String(id ?? '').replace(/^local_/, '').slice(0, 8);

@@ -36,7 +36,7 @@ import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
-import { queueBouncedRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
+import { queueBouncedRepairs, filterBusyRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
@@ -435,7 +435,16 @@ export async function runWaiter(ctx, o = {}) {
     try {
       const res = await (o.liveRelinkFn ?? liveRelinkPass)(ctx, { days: c.days, ...sweep, ...(o.rcOpts ?? {}), settings: c, all, log: (l) => o.log?.(l) });
       // 0.5.12: a session that came back from a switch with a random name (idle, its CLI live): the repair is queued for the end of its own turn, never run mid-turn
-      if (res?.bounced?.length) queueBouncedRepairs(ctx, res.bounced, { log: (l) => o.log?.(l) });
+      // 0.13.0 (A4): the same for a chat that shows the mark (`res.hidden`, idle, CLI live). Both routes go through the busy guard first: a chat with work in
+      // the background (a shell, a helper, a waiting question), or one that cannot be told, is not queued now and is asked again on a later pass. One guard
+      // per pass, so at most one process listing, and none when there is nothing to repair. The stop asks again by itself (rcRepair, fresh listing).
+      const wanted = [...(res?.bounced ?? []), ...(res?.hidden ?? [])];
+      if (wanted.length) {
+        const { ready, busy } = await filterBusyRepairs(ctx, wanted, { guard: o.busyGuard, listTree: o.listTree, acct: res.acct ?? undefined, projects: o.rcOpts?.projects, log: (l) => o.log?.(l) });
+        if (busy.length) o.log?.(`waiter: ${busy.length} chat(s) with a hidden history or a random name left alone for now (work in the background or not known)`);
+        if (ready.length) queueBouncedRepairs(ctx, ready, { log: (l) => o.log?.(l) });
+      }
+      // stage 2 adds its two calls here, after the queueing and before the return: the trim step and the owed-list snapshot
       return res;
     } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return { ran: false, reason: 'failed' }; }
   };
