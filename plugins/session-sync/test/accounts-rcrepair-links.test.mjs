@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSy
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { rcRepair, runTurnEnd, serveTurnEndRequest, writeTurnEndRequest, turnEndFile, noteOwedAfterRepair } from '../lib/accounts/rcrepair.mjs';
-import { readLedger } from '../lib/accounts/rclinks.mjs';
+import { readLedger, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
@@ -188,4 +188,18 @@ test('L11 an injected process list is the whole tree: no PowerShell listing is s
   const p = procs([proc(10, 1)]);
   const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, platform: 'linux' });
   assert.equal(r.status, 'cleared', JSON.stringify(r)); assert.deepEqual(p.st.stopped, [10]);
+});
+
+test('L12 a repair dates the links it rewrites in the ledger (rc-links.json links[<id>] = who minted it, first seen), so the live pass can tell them later', async () => {
+  const w = world(); mkdirSync(w.acc, { recursive: true });
+  const OLD = '00000000-0000-4000-8000-0000000000a2'; const DAY = 86400_000; const iso = (ms) => new Date(ms).toISOString();
+  writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(NOW - 30 * DAY), acct: OLD }, { at: iso(NOW - 2 * DAY), acct: ME }]));
+  session(w, 1, [JSON.stringify({ type: 'user', timestamp: iso(NOW - 10 * DAY), message: 'a' }), link(1, 'cse_dated'), JSON.stringify({ type: 'assistant', timestamp: iso(NOW - 9 * DAY), message: 'b' })]);
+  assert.equal(readLedger(w.ctx).links.cse_dated, undefined, 'not dated before the repair');
+  const p = procs([]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids });
+  assert.equal(r.status, 'cleared', JSON.stringify(r));
+  const e = readLedger(w.ctx).links.cse_dated;
+  assert.ok(e, 'the link is in the ledger after the repair');
+  assert.equal(e.acct, OLD); assert.equal(e.firstSeen, iso(NOW - 10 * DAY));
 });
