@@ -10,7 +10,8 @@
  * Writes: backup -> temp file -> recheck mtime and size -> rename. Refuses while a live CLI holds the conversation. Ids are printed as 8-char prefixes only.
  */
 import { existsSync, readFileSync, statSync, openSync, writeSync, closeSync, copyFileSync, mkdirSync, renameSync, unlinkSync, readdirSync, utimesSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join, basename, dirname } from 'node:path';
+import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
 import { makeForeign, noLinkRemember } from './rclinks.mjs';
@@ -166,6 +167,44 @@ let tmpSeq = 0;
 /** A file written this recently may have a CLI the process list cannot name (a plain terminal claude): left alone like a running one. */
 export const QUIET_MS = 15000;
 
+/** R1: a leftover rewrite temp file is cleaned only when it is at least this old (and its process is dead). */
+export const IDENT_TMP_MAX_AGE_MS = 24 * 3600 * 1000;   // (a plain number: this module and rcrestore.mjs import each other)
+
+/**
+ * R1: remove the temp file of a rewrite that was killed before its rename (`<chat>.jsonl.<pid>.<n>.rcident.tmp`, as large as the chat). Only one whose
+ * process is gone and that is at least a day old, and NEVER while the chat file is missing, empty or smaller than the temp file: then the chat may
+ * have been cut short by an in-place write and the temp file is the finished copy (kept; a person or a later pass can restore from it). Other file
+ * names are never touched. `files` = transcripts; each folder is listed once. Returns how many were removed. Never throws.
+ * o: { now, maxAgeMs, pidAlive (seam), log }
+ */
+export function cleanIdentityTemps(files, o = {}) {
+  let removed = 0;
+  try {
+    const alive = o.pidAlive ?? pidAlive;
+    const now = o.now ?? Date.now();
+    const maxAge = o.maxAgeMs ?? IDENT_TMP_MAX_AGE_MS;
+    const dirs = new Map();
+    for (const f of files) { const d = dirname(f); if (!dirs.has(d)) dirs.set(d, new Set()); dirs.get(d).add(basename(f)); }
+    for (const [d, bases] of dirs) {
+      let names; try { names = readdirSync(d); } catch { continue; }
+      for (const n of names) {
+        const m = /^(.+\.jsonl)\.(\d+)\.\d+\.rcident\.tmp$/.exec(n);
+        if (!m || !bases.has(m[1])) continue;
+        if (alive(Number(m[2]))) continue;
+        try {
+          const ts = statSync(join(d, n));
+          if (now - ts.mtimeMs < maxAge) continue;
+          let cs; try { cs = statSync(join(d, m[1])); } catch { continue; }
+          if (cs.size === 0 || cs.size < ts.size) continue;
+          unlinkSync(join(d, n)); removed++;
+          o.log?.(`rc-identity: removed the left-over temp file of a stopped rewrite (${m[1].slice(0, 8)})`);
+        } catch { /* gone, or held */ }
+      }
+    }
+  } catch { /* a cleanup never breaks a pass */ }
+  return removed;
+}
+
 export function rewriteTranscript(file, t, o = {}) {
   const cli = basename(file).replace(/\.jsonl$/i, '').toLowerCase();
   const res = { status: 'unchanged', rows: 0, cli: p8(cli), cliFull: cli };
@@ -182,6 +221,7 @@ export function rewriteTranscript(file, t, o = {}) {
   if (o.live.has(cli)) return { ...res, status: 'refused-live' };
   const quiet = o.quietMs ?? QUIET_MS;
   if (quiet > 0 && (o.now ?? Date.now()) - st0.mtimeMs < quiet) return { ...res, status: 'refused-recent' };
+  cleanIdentityTemps([file], { now: o.now, log: o.log });
   const tmp = `${file}.${process.pid}.${++tmpSeq}.rcident.tmp`;
   try {
     if (o.backupDir !== null) {

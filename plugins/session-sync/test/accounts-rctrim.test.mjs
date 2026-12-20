@@ -5,7 +5,7 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
@@ -315,6 +315,17 @@ test('A6 trimStep removes the dead process\'s temp file of a candidate chat befo
   assert.equal(existsSync(dead), false);
   assert.equal(existsSync(live), true);
   assert.equal(existsSync(file), true);
+});
+
+test('R1 trimStep also removes the old temp file of a dead identity rewrite, but not while the chat is shorter than it', async () => {
+  const w = world();
+  const file = chat(w, 33, 'x'.repeat(500));
+  const old = new Date(Date.now() - 2 * 86400_000);
+  const dead = `${file}.555.1.rcident.tmp`; const cut = `${file}.556.1.rcident.tmp`;
+  for (const f of [dead, cut]) { writeFileSync(f, f === cut ? 'x'.repeat(900) : 'tmp'); utimesSync(f, old, old); }
+  await trimStep(w.ctx, seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 85000 }, force: true, pidAlive: () => false, now: Date.now() }));
+  assert.equal(existsSync(dead), false);
+  assert.equal(existsSync(cut), true, 'larger than its chat: the finished copy of a cut-short chat stays');
 });
 
 test('P6 trimStep passes over a due chat that is live, running or just written; one process listing per step and only when something is due; the throttle starts only for a real attempt; an unreadable list trims nothing', async () => {

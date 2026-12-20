@@ -27,6 +27,7 @@ import { accPath, readJson, writeJsonAtomic, withAccountsLock } from './state.mj
 import { readSignedIn } from './appstate.mjs';
 import { accountRecords, bySession, eligible, findTranscript, defaultProjects, stamp, pruneBackups } from './rcrestore.mjs';
 import { liveCliIds } from './proc.mjs';
+import { cleanIdentityTemps } from './transcript-identity.mjs';
 
 export { RC_TRIM_DEFAULTS };
 
@@ -436,6 +437,7 @@ export async function trimStep(ctx, o = {}) {
     const quiet = o.quietMs ?? TRIM_QUIET_MS;
     const cands = trimCandidates(ctx, acct, o);
     cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
+    cleanIdentityTemps(cands.map((c) => c.file), { now, pidAlive: o.pidAlive, log: o.log });   // R1: the same for a killed identity rewrite (only an old one whose chat is whole)
     for (const c of cands) {
       let e = state.files[c.cli];
       let rows = rowsFor(e, c);
