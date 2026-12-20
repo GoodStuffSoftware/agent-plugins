@@ -369,3 +369,29 @@ test('P6 trimStep passes over a due chat that is live, running or just written; 
   const r5 = await trimStep(w.ctx, { ...o, now: NOW + 62 * 60_000 });
   assert.equal(r5.result.cli, cliOf(30));
 });
+
+test('B a step whose chosen chat turns live before the trim (the picking listing said no, the trim\'s own said yes) was no attempt: the throttle goes back to what it was', async () => {
+  const w = world();
+  const lines = [];
+  for (let i = 0; i < 60_000; i++) lines.push(i % 3 === 0 ? `{"type":"mode","mode":"m${i}"}` : U(i));
+  const text = lines.join('\n') + '\n';
+  const fA = chat(w, 40, text); const fB = chat(w, 41, text + U(1));
+  const base = { projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 } };
+  // 1 no step ran before: the refused attempt leaves no lastStepAt at all
+  let calls = 0;
+  const flip = (cli) => () => { calls++; return calls === 1 ? new Set() : new Set([cli]); };
+  const r1 = await trimStep(w.ctx, seams({ ...base, liveCliIds: flip(cliOf(41)) }));
+  assert.equal(r1.ran, true); assert.deepEqual([r1.result.status, r1.result.reason], ['skipped', 'live']);
+  assert.equal(r1.result.cli, cliOf(41));
+  assert.equal(loadTrimState(w.ctx).lastStepAt, undefined, 'a refused pick starts no throttle');
+  // 2 a real attempt happened earlier: the refused one keeps its time, not its own
+  const r2 = await trimStep(w.ctx, seams({ ...base, force: true, liveCliIds: () => new Set([cliOf(41)]) }));
+  assert.equal(r2.result.status, 'trimmed'); assert.equal(r2.result.cli, cliOf(40));
+  assert.equal(loadTrimState(w.ctx).lastStepAt, NOW);
+  const later = NOW + 31 * 60_000; w.ctx.setNow(later); calls = 0;
+  const r3 = await trimStep(w.ctx, seams({ ...base, now: later, liveCliIds: flip(cliOf(41)) }));
+  assert.deepEqual([r3.result.status, r3.result.reason, r3.result.cli], ['skipped', 'live', cliOf(41)]);
+  assert.equal(loadTrimState(w.ctx).lastStepAt, NOW, 'the throttle is still the time of the real attempt');
+  assert.equal(readFileSync(fB, 'utf8'), text + U(1), 'the live chat is untouched');
+  assert.ok(readFileSync(fA, 'utf8').length < text.length, 'sanity: the first chat was trimmed');
+});
