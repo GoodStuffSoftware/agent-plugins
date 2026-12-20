@@ -32,7 +32,7 @@ import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, overLimitKnown, overLimitRemember, overLimitForget, rowsOverLimit, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
+import { makeForeign, classifyAll, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, overLimitKnown, overLimitRemember, overLimitForget, rowsOverLimit, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
 import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor, LINK_ROW_LIMIT } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
 import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
@@ -479,7 +479,7 @@ export function applyPlan(ctx, plan, o = {}) {
       if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${a.id}: not cleared, the app started`); break; }   // again right before the write: the list is empty only while the app is stopped
       ensureBackupDir();
       const how = forgetLinks(ctx, plan.acct, { transcript: a.transcript, cliSessionId: a.cliSessionId, title: a.title, live: new Set(), backupDir, quietMs: 0, mode: 'auto', now, log,
-        beforeLinks: (ids) => ids.forEach((id) => plan.foreignCheck?.classify?.(id, a.transcript)) });
+        beforeLinks: (ids) => classifyAll(plan.foreignCheck, ids, a.transcript) });
       if (how === 'changed') { res.skipped++; continue; }   // refused or raced: the next pass retries
       if (how === 'failed') { res.relinkFailed++; res.status = 'partial'; continue; }
       res.relinked++;
@@ -1200,7 +1200,7 @@ export async function liveRelinkPass(ctx, o = {}) {
         // 0.13.0: one way for every kind: the link rows are rewritten into clear rows (backup first, the file never half written); the list of CLIs was read just above
         const fo = {};
         const how = forgetLinks(ctx, scan.acct, { transcript: c.transcript, cliSessionId: c.cliSessionId, title: c.title, live: live2, backupDir, quietMs: 0, mode: 'auto', now: nowMs(), log, out: fo,
-          noAppend: c.why === 'hiddenNext', beforeLinks: (ids) => ids.forEach((id) => scan.foreignCheck.classify(id, c.transcript)) });
+          noAppend: c.why === 'hiddenNext', beforeLinks: (ids) => classifyAll(scan.foreignCheck, ids, c.transcript) });
         if (how === 'changed') { res.stale++; mark(c, 'changed'); continue; }
         if (c.why === 'hiddenNext' && fo.overLimit === false) overLimitForget(ctx, c.transcript);   // a look found it under the limit: the memory goes
         if (how === 'skipped') {

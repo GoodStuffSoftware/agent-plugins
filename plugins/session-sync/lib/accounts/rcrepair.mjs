@@ -22,7 +22,7 @@ import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mj
 import { readSignedIn, lockStartedAtMs } from './appstate.mjs';
 import { readOwed, writeOwed, addOwed } from './rcowed.mjs';
 import { accountRecords, bySession, eligible, hasHistorySuppression, findTranscript, lastBridgeEntry, lastLinkedEntry, hiddenNext, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS, isGoneBounce, suppressedMint, suppressedClearable } from './rcrestore.mjs';
-import { makeForeign, markLinksForgotten, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
+import { makeForeign, classifyAll, markLinksForgotten, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
@@ -198,7 +198,7 @@ export async function rcRepair(ctx, o = {}) {
       let identity = null;
       if (idTarget) {
         // 0.13.0: links 'force': every link row becomes a clear row (the CLI skips clear rows when it looks for the last link, so an appended one never helped); the ids that leave are dated first
-        identity = rewriteTranscript(transcript, idTarget, { apply: true, links: 'force', live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, beforeLinks: (ids) => ids.forEach((x) => fc.classify(x, transcript)), ...(o.writeSeams ?? {}) });
+        identity = rewriteTranscript(transcript, idTarget, { apply: true, links: 'force', live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, beforeLinks: (ids) => classifyAll(fc, ids, transcript), ...(o.writeSeams ?? {}) });
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. ${identity.damaged ? `THE TRANSCRIPT MAY BE TRUNCATED: the finished copy is ${identity.tmp}, the original is in ${dir}.` : 'Nothing else was written; run it again.'}`, { ...base, stopped, backup }); return; }
       }
       if (identity && (identity.status === 'changed' || identity.status === 'unchanged')) dropPending(ctx, transcript);   // 0.9.7: fixed here, so the pending list no longer owes it

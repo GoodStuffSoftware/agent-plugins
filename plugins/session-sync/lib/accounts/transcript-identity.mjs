@@ -14,7 +14,7 @@ import { join, basename, dirname } from 'node:path';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
-import { makeForeign, noLinkRemember } from './rclinks.mjs';
+import { makeForeign, classifyAll, noLinkRemember } from './rclinks.mjs';
 import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords, eligible, hiddenNext, clearRow } from './rcrestore.mjs';
 import { writeTurnEndRequest, turnEndFile } from './rcrepair.mjs';   // a cycle with rcrepair.mjs: each uses the other only inside functions
 import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
@@ -308,7 +308,7 @@ export async function identityPass(ctx, o = {}) {
     const fl = o.apply ? fails.get(f) : null;
     if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
     if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
-    const r = rewriteTranscript(f, t, { apply: o.apply, links: 'auto', beforeLinks: fc ? (ids) => ids.forEach((id) => fc.classify(id, f)) : undefined, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+    const r = rewriteTranscript(f, t, { apply: o.apply, links: 'auto', beforeLinks: fc ? (ids) => classifyAll(fc, ids, f) : undefined, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
     if (r.status === 'unchanged') { fails.delete(f); settled.push(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, links: r.links ?? 0, writePath: r.writePath ?? null, file: f });
     if (r.status === 'changed') {
@@ -471,7 +471,7 @@ export async function servePending(ctx, o = {}) {
       if (procsNow === null) { out.unknown = true; out.still++; keep.push(e); continue; }
       for (const p of procsNow) for (const id of p.ids) live.add(lc(id));
       if (live.has(e.cli)) { out.still++; keep.push(e); continue; }
-      const r = rewriteTranscript(e.file, t, { apply: true, links: 'auto', beforeLinks: (ids) => ids.forEach((id) => fc().classify(id, e.file)), live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+      const r = rewriteTranscript(e.file, t, { apply: true, links: 'auto', beforeLinks: (ids) => classifyAll(fc(), ids, e.file), live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
       // 0.13.0: a rewrite that cleared the link rows already did what the appended clear line tried; only the titles are left to settle
       if (r.status === 'changed' && r.links > 0) {
         settleTitle(e.file, e.cli, titleOf(e.cli), ctx);

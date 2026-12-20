@@ -239,6 +239,48 @@ export function firstSeenBounds(file, bridgeId) {
   } catch { return none; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }
 
+const ID_MARK = Buffer.from('"bridgeSessionId":"');
+
+/**
+ * P8: firstSeenBounds for many ids in ONE pass over the file (one search per id reads the whole file when the id is far in, or not there at all:
+ * 60 ids in a 200 MB chat took 3.5 to 6.8 s). Same answer per id as firstSeenBounds: the first `bridge-session` line that carries the id, with the
+ * same bounds; an id that is not valid or not found gets {before:null, after:null}. Returns a Map id -> {before, after}.
+ */
+export function firstSeenBoundsMany(file, ids) {
+  const none = () => ({ before: null, after: null });
+  const out = new Map();
+  const want = new Set();
+  for (const id of ids ?? []) { out.set(id, none()); if (LINK_ID.test(id ?? '')) want.add(id); }
+  if (!want.size) return out;
+  let fd; try { fd = openSync(file, 'r'); } catch { return out; }
+  try {
+    const size = fstatSync(fd).size;
+    const tail = ID_MARK.length + 101;   // a marker, an id of up to 100 characters and its closing quote, from a start inside the block
+    const buf = Buffer.alloc(CHUNK + tail);
+    for (let pos = 0; pos < size && want.size; pos += CHUNK) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+      const view = buf.subarray(0, n);
+      let from = 0;
+      for (;;) {
+        const i = view.indexOf(ID_MARK, from);
+        if (i < 0 || i >= CHUNK) break;
+        from = i + 1;
+        const s0 = i + ID_MARK.length;
+        let e = s0; while (e < n && e - s0 <= 100 && view[e] !== 34) e++;
+        if (e >= n || view[e] !== 34) continue;   // no closing quote inside the block (a too long id, or the file ends)
+        const id = view.latin1Slice(s0, e);
+        if (!want.has(id)) continue;
+        const line = bridgeLineStart(fd, pos + i, ID_MARK.length + (e - s0) + 1, size);
+        if (line === null) continue;
+        out.set(id, { before: timestampBefore(fd, line.start), after: timestampAfter(fd, line.end, size) });
+        want.delete(id);
+        if (!want.size) break;
+      }
+    }
+    return out;
+  } catch { return out; } finally { try { closeSync(fd); } catch { /* ignore */ } }
+}
+
 /** The start and end offsets of the line that holds a match at `abs`, when that line is a short `bridge-session` line; else null. */
 function bridgeLineStart(fd, abs, len, size) {
   const a = Math.max(0, abs - 2048);
@@ -289,6 +331,12 @@ function timestampBefore(fd, ls) {
   return null;
 }
 
+/** P8: date the link ids that leave a transcript: one pass over the file when the check can (classifyMany), else one classify per id (a test double). */
+export function classifyAll(fc, ids, transcript) {
+  if (typeof fc?.classifyMany === 'function') fc.classifyMany(ids, transcript);
+  else for (const id of ids) fc?.classify?.(id, transcript);
+}
+
 /* ------------------------------------------------------------------ the decision */
 
 /**
@@ -310,6 +358,8 @@ export function makeForeign(ctx, acct, o = {}) {
   const signInStart = Number.isFinite(o.signInStart) ? o.signInStart : (list.length >= 2 && list[list.length - 1].acct === cur ? list[list.length - 1].at : null);
   const dates = new Map();
   let undatedStale = 0;   // links whose date could not be told and that were judged by the transcript's modified time instead
+  const preBounds = new Map();   // P8: bounds found by classifyMany's one pass, used once by the classify that follows
+  const boundsOf = (transcript, id) => { const k = `${transcript}\0${id}`; const b = preBounds.get(k); if (b) { preBounds.delete(k); return b; } return firstSeenBounds(transcript, id); };
   /** 'foreign' | 'own' (minted under the signed-in account, or no link) | 'undated' (cannot be told; not foreign). */
   function classify(bridgeId, transcript) {
     if (!bridgeId) return 'own';
@@ -318,7 +368,7 @@ export function makeForeign(ctx, acct, o = {}) {
     const led = links[bridgeId];
     if (led?.acct) r = lower(led.acct) !== cur ? 'foreign' : 'own';
     else if (list.length) {
-      const { before: seen, after } = transcript ? firstSeenBounds(transcript, bridgeId) : { before: null, after: null };
+      const { before: seen, after } = transcript ? boundsOf(transcript, bridgeId) : { before: null, after: null };
       if (seen !== null) {
         const a = acctAt(list, seen, cur);
         // the link may have been minted after the last event before it: when the next event is under another account, it cannot be dated
@@ -333,6 +383,15 @@ export function makeForeign(ctx, acct, o = {}) {
     } else r = 'undated';   // no history at all: nothing to date it by
     cache.set(bridgeId, r);
     return r;
+  }
+  /** P8: classify every id of `ids` (the link ids that leave a transcript), the ones the ledger does not know dated in one pass over the file. Same results as one classify per id. */
+  function classifyMany(ids, transcript) {
+    const need = [...new Set(ids)].filter((id) => id && !cache.has(id) && !links[id]?.acct);
+    if (transcript && list.length && need.length > 1) {
+      const m = firstSeenBoundsMany(transcript, need);
+      for (const [id, b] of m) preBounds.set(`${transcript}\0${id}`, b);
+    }
+    try { return ids.map((id) => classify(id, transcript)); } finally { for (const id of need) preBounds.delete(`${transcript}\0${id}`); }
   }
   const foreign = (bridgeId, transcript) => classify(bridgeId, transcript) === 'foreign';
   /**
@@ -370,7 +429,7 @@ export function makeForeign(ctx, acct, o = {}) {
       observeLinks(ctx, fresh);
     } catch { /* a cache: the next pass rebuilds it */ }
   }
-  return { foreign, classify, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
+  return { foreign, classify, classifyMany, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
 }
 
 /* ------------------------------------------------------------------ 0.9.10: a suppressed mint is cleared at most once */

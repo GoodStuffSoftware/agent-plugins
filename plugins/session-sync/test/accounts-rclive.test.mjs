@@ -12,7 +12,7 @@ import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store
 import {
   rcPlan, rcQuitStep, liveRelinkPass, liveRelinkCandidates, wakeWithRelink, lastBridgeEntry, rcSettings, RC_DEFAULTS, LIVE_QUIET_MS, wakeClaimFile,
 } from '../lib/accounts/rcrestore.mjs';
-import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
+import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, firstSeenBounds, firstSeenBoundsMany, makeForeign, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseCliIds, liveCliIds } from '../lib/accounts/proc.mjs';
 import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
@@ -479,6 +479,40 @@ test('L22e P7 the waiter\'s own pass has no caps: a big chat and a late chat are
   const res = await pass(w, { switchSweep: true, mono: () => 1e12 });
   assert.equal(res.cleared.length, 1);
   assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
+});
+
+test('L22f P8 the ids that leave a chat are dated in one pass over the file, with the answers of one search per id (block edges, other lines, repeats, invalid, absent ids)', () => {
+  const w = world();
+  const d = join(w.projects, 'p8'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const ts = (i) => iso((i >= 5 ? SWITCH : Date.parse('2026-11-01T00:00:00Z')) + i * 3600_000);   // rows 5 and later come after the account switch
+  const row = (i, pad = 100) => JSON.stringify({ type: 'user', uuid: `u${i}`, timestamp: ts(i), message: 'x'.repeat(pad) }) + '\n';
+  const link = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: 's', bridgeSessionId: id, lastSequenceNum: 1, ...extra }) + '\n';
+  const parts = [];
+  let bytes = 0; const push = (t) => { parts.push(t); bytes += Buffer.byteLength(t); };
+  push(row(0));
+  push(JSON.stringify({ type: 'user', uuid: 'q', message: 'a "bridgeSessionId":"cse_quoted" in a message' }) + '\n');   // another kind of line: not a link
+  push(link('cse_first')); push(row(1)); push(link('cse_first')); push(row(2));                                       // a repeat: the first counts
+  push(link('cse_later')); push(link('cse_nostamp', {})); push(row(3));
+  // fill up to just before a 512 KB block edge, then put links across it
+  while (bytes < 512 * 1024 - 60) push(row(4, 800));
+  push(link('cse_edge_a')); push(row(5)); push(link('cse_edge_b'));
+  while (bytes < 1024 * 1024 + 30) push(row(6, 800));
+  push(link('cse_edge_c_with_a_longer_id_than_the_others')); push(row(7)); push(link('cse_last'));
+  writeFileSync(f, parts.join(''));
+  const ids = ['cse_first', 'cse_later', 'cse_nostamp', 'cse_quoted', 'cse_edge_a', 'cse_edge_b', 'cse_edge_c_with_a_longer_id_than_the_others', 'cse_last', 'cse_absent', 'bad id!', '', 'cse_first'];
+  const many = firstSeenBoundsMany(f, ids);
+  for (const id of ids) assert.deepEqual(many.get(id), firstSeenBounds(f, id), `bounds of "${id}"`);
+  assert.notEqual(many.get('cse_edge_b').before, null);
+  assert.deepEqual(many.get('cse_quoted'), { before: null, after: null }, 'a mention in a message is no link');
+  assert.deepEqual(firstSeenBoundsMany(join(d, 'missing.jsonl'), ids).get('cse_first'), { before: null, after: null });
+  // the check's classifyMany answers like one classify per id, whatever the ledger knows
+  const mk = () => { const fc = makeForeign(w.ctx, ME, { rcLog: null }); return fc; };
+  const one = mk(); const all = mk();
+  const want = ids.map((id) => one.classify(id, f));
+  assert.deepEqual([...new Set(want)].sort(), ['foreign', 'own', 'undated'], 'the fixture covers every answer');
+  assert.deepEqual(all.classifyMany(ids, f), want);
+  assert.deepEqual([all.undated, all.undatedStale], [one.undated, one.undatedStale]);
 });
 
 /* ------------------------------------------------------------------ the process list and the settings */
