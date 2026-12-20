@@ -414,6 +414,73 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
   assert.equal(existsSync(wakeClaimFile(w2.ctx, 1)), false);
 });
 
+/** P7: the hook with `n` stale-link chats (2..n+1) besides its own; `size(i)` pads chat i's file to that many bytes (the link row stays at the end). */
+async function hookWorld(n, { size = () => 0, extra = {} } = {}) {
+  const w = world();
+  writeFileSync(join(w.userData, 'lockfile'), '');
+  const now = Date.now();
+  w.ctx.setNow(now);
+  const files = {};
+  const mk = (i) => {
+    const tp = session(w, i, { link: `cse_${i}`, nhb: true, at: iso(now - 86400_000) });
+    putRecord(w.folder.path, i, { lastActivityAt: iso(now - 60_000 * i), title: `S${i}`, remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
+    if (size(i) > 0) writeFileSync(tp, `${JSON.stringify({ type: 'user', message: 'x'.repeat(size(i)) })}\n${readFileSync(tp, 'utf8')}`);
+    setMtime(tp, now - 3600_000);
+    files[i] = tp;
+  };
+  for (let i = 1; i <= n + 1; i++) mk(i);
+  writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(now - 20 * 86400_000), acct: ME }]));
+  const d = await wakeWithRelink(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set(), ...extra });
+  const owed = JSON.parse(readFileSync(join(w.acc, 'rc-owed.json'), 'utf8')).owed;
+  const sidOf = (i) => sid(i);
+  const cleared = (i) => lastBridgeEntry(files[i]).bridgeSessionId === '';
+  return { w, d, files, owed, sidOf, cleared };
+}
+
+test('L22b P7 inside the hook a chat over the per-file cap is left to the waiter whatever way its link was found: not rewritten, back on the list, no counted try', async () => {
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 } });
+  assert.equal(r.cleared(2), false, 'the big chat is not rewritten in the hook');
+  assert.equal(r.cleared(3), true, 'the small one is');
+  assert.equal(r.d.live.sessions.find((s) => s.id === sid(2)).outcome, 'deferred-size');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.d.text.includes(sid(2)), false);
+  assert.equal(r.d.text.includes(sid(3)), true);
+  assert.equal(r.owed[sid(2)].tries, 0, 'no counted try');
+});
+
+test('L22c P7 the files to be rewritten count against the total cap: what does not fit is left to the waiter', async () => {
+  const r = await hookWorld(3, { size: () => 20_000, extra: { maxBytes: 30_000, maxTotalBytes: 50_000 } });
+  const done = [2, 3, 4].filter((i) => r.cleared(i));
+  assert.equal(done.length, 2, 'two chats of about 20 KB fit in 50 KB, the third does not');
+  const left = [2, 3, 4].find((i) => !r.cleared(i));
+  assert.equal(r.d.live.sessions.find((s) => s.id === sid(left)).outcome, 'deferred-size');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.owed[sid(left)].tries, 0);
+});
+
+test('L22d P7 no new rewrite starts once about 15 s of the hook are gone: the rest goes back on the list as deferred', async () => {
+  let t = -9000; let calls = 0;
+  const mono = () => { calls++; t += 9000; return t; };   // the start 0, then 9 s, 18 s, 27 s at each check
+  const r = await hookWorld(3, { extra: { mono } });
+  const done = [2, 3, 4].filter((i) => r.cleared(i));
+  assert.equal(done.length, 1, 'the first check at 9 s starts a rewrite, the next ones (18 s, 27 s) do not');
+  assert.equal(r.d.live.sessions.filter((s) => s.outcome === 'deferred').length, 2);
+  assert.equal(r.d.givenBack, 2);
+  for (const i of [2, 3, 4]) if (!r.cleared(i)) assert.equal(r.owed[sid(i)].tries, 0);
+  assert.ok(calls >= 3);
+});
+
+test('L22e P7 the waiter\'s own pass has no caps: a big chat and a late chat are rewritten', async () => {
+  const w = world();
+  const now = NOW;
+  const tp = session(w, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
+  writeFileSync(tp, `${JSON.stringify({ type: 'user', message: 'x'.repeat(20_000) })}\n${readFileSync(tp, 'utf8')}`);
+  setMtime(tp, NOW - 3600_000);
+  const res = await pass(w, { switchSweep: true, mono: () => 1e12 });
+  assert.equal(res.cleared.length, 1);
+  assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
+});
+
 /* ------------------------------------------------------------------ the process list and the settings */
 
 test('L24 parseCliIds: --resume and --session-id, quoted or with =, lower-cased; an unreadable command line or a missing end marker is unknown', () => {

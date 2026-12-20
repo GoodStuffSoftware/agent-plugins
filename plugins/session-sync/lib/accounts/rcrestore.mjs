@@ -1055,6 +1055,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     const preSwitch = why !== 'noHistoryBackfill' || fc?.staleLink?.(b.bridgeSessionId, tp) === true;
     out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why, preSwitch, running: rec.isRunning === true });
   }
+  out.read = scanOut.read ?? 0;   // P7: the bytes the link search read (the hook's total cap counts the rewrites on top of it)
   return out;
 }
 
@@ -1075,7 +1076,8 @@ export function liveLine(res) {
  *   clear line appended, then the list read once more: a CLI that appeared meanwhile is logged `raced` (benign: retried next pass).
  * No process is ever stopped. At most `liveMax` sessions per pass.
  * o: { settings (rcSettings), dryRun (read only; runs even when the feature is off), all, days, max, quietMs, switchSweep, now, acct, projects, rcLog,
- *      hookCliSessionId, liveCliIds (function, Set or null; tests), cimTimeoutMs, log(line) }
+ *      hookCliSessionId, liveCliIds (function, Set or null; tests), cimTimeoutMs, log(line),
+ *      the hook's caps (the waiter sets none): maxBytes (per file, for the search and the rewrite), maxTotalBytes (search plus rewrites), deadlineAt + mono (no rewrite starts after it) }
  * @returns {Promise<{ran:boolean, reason?:string, dryRun:boolean, acct, candidates:number, cleared:object[], wouldClear:object[],
  *   skippedLive:number, quiet:number, running:number, unknown:number, self:number, raced:number, deferred:number, failed:number, stale:number,
  *   undated:number (links the history could not date: left alone by the foreign check), undatedStale:number (undatable links judged stale by the
@@ -1091,6 +1093,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   if (!ctx.store || !ctx.userData) return { ...res, reason: 'no-store' };
   const nowMs = () => o.now ?? ctx.now();
   const quietMs = o.quietMs ?? LIVE_QUIET_MS;
+  const mono = o.mono ?? (() => performance.now());   // P7: a monotonic clock (ms); a seam for tests
   const switchSweep = o.switchSweep === true;   // 0.5.12: the quiet gate is not applied to a link minted before the switch (the app's own CLI teardown at the switch touched the transcript)
   const max = o.max ?? s.liveMax ?? RC_DEFAULTS.liveMax;
   // the process list can fail while the machine is busy or the app tears its CLIs down (an account switch). `liveBackoffMs` (an array of waits)
@@ -1176,8 +1179,17 @@ export async function liveRelinkPass(ctx, o = {}) {
     if (live2 === null) { res.unknown += batch.length; for (const c of batch) mark(c, 'unknown'); return; }
     const backupDir = accPath(ctx, 'rc-restore', 'backup', stamp(nowMs()));
     const written = [];
+    let spent = scan.read ?? 0;   // P7: inside the hook the bytes read for the search plus the files to be rewritten stay under maxTotalBytes
     for (const c of batch) {
       if (live2.has(lc(c.cliSessionId))) { res.skippedLive++; mark(c, 'live'); continue; }
+      // P7: the hook (30 s) rewrites no file over the per-file cap, no more than the total cap in all, and starts no rewrite after its time budget (o.deadlineAt, mono ms):
+      // the rest goes back on the list without a counted try and the waiter, which has no caps, does it
+      if (o.deadlineAt != null && mono() >= o.deadlineAt) { res.deferred++; mark(c, 'deferred'); continue; }
+      if (o.maxBytes != null) {
+        let sz = 0; try { sz = statSync(c.transcript).size; } catch { /* gone: the checks below say so */ }
+        if (sz > o.maxBytes || spent + sz > (o.maxTotalBytes ?? Infinity)) { res.deferredSize++; mark(c, 'deferred-size'); continue; }
+        spent += sz;
+      }
       try {
         const again = c.why === 'hiddenNext' ? lastLinkedEntry(c.transcript, { ctx }) : lastBridgeEntry(c.transcript);
         if (c.why === 'hiddenNext' ? (!again || again.bridgeSessionId !== c.link || !hiddenNext(again, identityTarget(ctx, scan.acct))) : (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId, scan.foreignCheck.signInStart ?? null) : linkReason(scan.foreignCheck, again, c.transcript) === null))) { res.stale++; mark(c, 'changed'); continue; }
@@ -1228,6 +1240,9 @@ export function rcSweep(ctx, o = {}) {
   return liveRelinkPass(ctx, { liveTries: 3, liveRetryMs: 3000, cimTimeoutMs: 25000, ...rest, settings, max: Number.MAX_SAFE_INTEGER, all: true, signInStart: before });
 }
 
+/** P7: the hook has 30 s (hooks.json); no new rewrite starts after this much of it is gone. */
+const HOOK_REWRITE_BUDGET_MS = 15_000;
+
 /**
  * The wake hook with the live relink in front of it: the prompt that claims the restart (the instruction case and the baseline case) first
  * clears the stale links of the sessions that have no CLI yet (right after an app start none runs), so the sessions the wake then
@@ -1235,17 +1250,19 @@ export function rcSweep(ctx, o = {}) {
  * o: the options of decideWake + { log, liveCliIds, now, ... } for liveRelinkPass
  */
 export async function wakeWithRelink(ctx, o = {}) {
+  const mono = o.mono ?? (() => performance.now());
+  const deadlineAt = mono() + (o.hookBudgetMs ?? HOOK_REWRITE_BUDGET_MS);   // P7: the hook has 30 s (hooks.json); no new rewrite starts after about half of it
   let d;
   try { d = await decideWake(ctx, o); } catch (e) { o.log?.(`rc-wake failed: ${e?.message ?? e}`); return { act: false, reason: 'error' }; }
   const s = o.settings ?? RC_DEFAULTS;
   if ((d.act || d.claimed) && s.liveRelink === 'idle-only') {
     const ids = d.ids ?? [];
     try {
-      d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s, alsoIds: ids, max: Math.max(s.liveMax ?? RC_DEFAULTS.liveMax, ids.length) });
+      d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, mono, deadlineAt, hookCliSessionId: o.sessionId, days: s.days, settings: s, alsoIds: ids, max: Math.max(s.liveMax ?? RC_DEFAULTS.liveMax, ids.length) });
     } catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
     // ids that could not be prepared (the size cap, an unknown process list, a busy lock) leave the text and go back on the list without a counted try
     if (d.live && ids.length) {
-      const notReady = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred').map((x) => x.id)]);
+      const notReady = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred' || x.outcome === 'deferred-size').map((x) => x.id)]);
       const back = ids.filter((id) => notReady.has(id));
       if (back.length) {
         const now = o.now ?? ctx.now();
