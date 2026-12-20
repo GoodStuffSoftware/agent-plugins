@@ -184,9 +184,12 @@ export function batchSize(freeBytes, wakeMax) {
   return Math.min(wakeMax, Math.max(1, Math.floor((freeBytes - FREE_FLOOR) / PER_CHAT)));
 }
 
+/** Is the gap in `nextAt` still running? nextAt is never set further than one gap ahead, so a longer wait means the clock went back since: not trusted. */
+export const gapRunning = (state, now) => !!state && now < state.nextAt && state.nextAt - now <= GAP_MS;
+
 /** Are there entries a batch could still take (the cheap fast-path test)? */
 export function hasDue(state, now) {
-  if (!state || now < state.nextAt) return false;
+  if (!state || gapRunning(state, now)) return false;
   return Object.values(state.owed).some((e) => !e.gaveUp);
 }
 

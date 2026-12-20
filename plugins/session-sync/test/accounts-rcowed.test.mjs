@@ -369,3 +369,12 @@ test('inputs are not changed; state holds no link ids', () => {
   const snap = recordSnapshot(s, base({ recs, live: new Set([cid(1)]), lastLink: links([cid(1)]) })).state;
   assert.ok(!JSON.stringify(snap).includes('link-id-secret'));
 });
+
+test('clock back: a nextAt further away than one gap is not trusted, the list is due again; a normal gap still holds', () => {
+  const s = { v: 1, run: { start: 1, acct: 'a1b2c3d4', since: NOW }, seen: { at: null, ids: [], prevAt: null, prevIds: [] }, owed: { [sid(1)]: { since: NOW, lastSent: null, tries: 0, why: 'x', gaveUp: false } }, runs: 1, nextAt: NOW + 5 * MIN, lastSkip: null };
+  assert.equal(hasDue(s, NOW), false, 'inside the gap');
+  assert.equal(hasDue(s, NOW + 6 * MIN), true, 'after the gap');
+  const far = { ...s, nextAt: NOW + 3 * 86400000 };   // written while the clock was ahead; the clock went back
+  assert.equal(hasDue(far, NOW), true, 'more than one gap away: due');
+  assert.equal(hasDue({ ...s, nextAt: NOW + GAP_MS }, NOW), false, 'exactly one gap: still quiet');
+});

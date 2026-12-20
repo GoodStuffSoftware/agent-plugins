@@ -35,7 +35,7 @@ import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './apps
 import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
 import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
-import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
+import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
 
@@ -903,7 +903,7 @@ export async function decideWake(ctx, o = {}) {
     let state = readOwed(owedFile(ctx));
     // memory first: below the floor nothing is claimed and no process is listed (the next prompt looks again)
     if (!(freeBytes >= FREE_FLOOR)) {
-      if (state && !(state.lastSkip && state.nextAt > now)) {
+      if (state && !(state.lastSkip && gapRunning(state, now))) {
         const freeMb = Math.floor((freeBytes || 0) / 1048576);
         try { writeOwed(owedFile(ctx), { ...state, lastSkip: { at: now, why: 'memory', freeMb }, nextAt: now + GAP_MS }); log(`rc-owed: batch skipped, low memory (${freeMb} MB free), account ${prefix}`); } catch { /* the next prompt looks again */ }
       }
