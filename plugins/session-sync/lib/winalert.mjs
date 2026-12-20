@@ -201,9 +201,9 @@ export function showAlert({ id, appName, icon = '', title, text, tag = '', persi
         end({ shown: false, as: null, reason: `could not start PowerShell: ${e?.message ?? e}` });
       });
       c.on?.('close', () => {
-        const m = /SHOWN (.+)/.exec(out);
+        const m = /^SHOWN (.+)/m.exec(out);
         if (m) return end({ shown: true, as: m[1].trim(), reason: '' });
-        const w = /NOT_SHOWN (.*)/.exec(out);
+        const w = /^NOT_SHOWN (.*)/m.exec(out);
         end({ shown: false, as: null, reason: w ? w[1].trim() : 'PowerShell gave no answer' });
       });
       c.unref?.();

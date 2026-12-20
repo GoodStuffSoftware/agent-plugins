@@ -150,3 +150,30 @@ test('notifyRoutine: "first-run" notifies once, then goes quiet, and persists th
 
   rmSync(root, { recursive: true, force: true });
 });
+
+test('a failed push alerts only after backupAlertHours without a good push, not on every failed attempt', { skip: skipReason }, async () => {
+  const { root, localSrc, manifestFile } = fixture();
+  try {
+    const bad = 'ss-test-doesnotexist:nope/x';
+    const badMap = [{ local: localSrc, remote: bad, excludes: [], label: '~/.claude' }];
+    const healthFile = join(root, 'health.json');
+    const alerts = [];
+    const notifyFn = (title) => { alerts.push(title); };
+    const T0 = Date.parse('2026-12-01T00:00:00Z');
+    let t = T0;
+    const o = { map: badMap, manifestFile, healthFile, seedFile: join(root, 'none.txt'), notifyFn, now: () => t, backupAlertAfterHours: 24 };
+    const first = await push(bad, o);                          // clock starts here
+    assert.equal(first.alerted, false);
+    t = T0 + 3600000;
+    assert.equal((await push(bad, o)).alerted, false, 'one hour of failures is not worth an alert');
+    assert.deepEqual(alerts, []);
+    t = T0 + 25 * 3600000;
+    assert.equal((await push(bad, o)).alerted, true);
+    assert.equal(alerts.length, 1);
+    t = T0 + 26 * 3600000;
+    await push(bad, o);
+    assert.equal(alerts.length, 1, 'at most one a day');
+    const quiet = await push(bad, { ...o, quiet: true, now: () => T0 + 60 * 3600000 });
+    assert.equal(quiet.alerted, false, 'quiet runs never alert');
+  } finally { cleanup(root); }
+});
