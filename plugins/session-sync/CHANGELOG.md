@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 - 2026-12-20
 
 ### Fixed
 
@@ -12,6 +12,7 @@
 
 * **session-sync:** `notifyMode` value `needs-you`: only alerts you must act on are shown, with no routine toast and no "please wait" one.
 * **session-sync:** settings `alertSender`, `alertApp` and `backupAlertHours`.
+* **session-sync:** `assets/icon-512.png`, the app icon for Windows alerts (with its SVG source).
 
 ## 0.13.0 - 2026-12-20
 
