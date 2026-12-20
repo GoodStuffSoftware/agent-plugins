@@ -6,7 +6,7 @@
 import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { rcRepair, runTurnEnd, serveTurnEndRequest, writeTurnEndRequest, turnEndFile, noteOwedAfterRepair } from '../lib/accounts/rcrepair.mjs';
@@ -246,4 +246,64 @@ test('L6c noteOwedAfterRepair: an entry that gave up gets a new chance; a busy a
   try { assert.equal(await noteOwedAfterRepair(w.ctx, cli(1), { sleep: async () => { sleeps++; } }), 'locked'); } finally { held.release(); }
   assert.equal(sleeps, 2, 'three tries, a wait between them');
   assert.equal(await noteOwedAfterRepair(w.ctx, 'no-such-chat'), 'skipped');
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review fix P1: a turn that starts while the busy guard waits */
+
+/** A guard whose check does `during()` (a turn starting in the gap while the fresh listing runs), then answers "not busy". */
+const guardDuring = (p, during) => ({ check: async () => { p.st.order.push('check'); await during(); return { busy: false, reason: null }; } });
+const appendRows = (tp, ...rows) => appendFileSync(tp, rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n') + '\n');
+
+test('P1 a turn that starts while the guard waits is not cut: the record running, or a conversation row appended, refuses with the mid-turn text and nothing is stopped or written', async () => {
+  const MIDTURN = 'That session became active meanwhile. Nothing was changed.';
+  const conv = {
+    'a user prompt': { type: 'user', message: { role: 'user', content: 'again' } },
+    'an assistant row': { type: 'assistant', message: { role: 'assistant', content: 'on it' } },
+    'a queued prompt': { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-11-18T15:00:00.000Z', content: 'next' },
+    'a row that is cut off (no end yet)': '{"type":"user","message":{"role":"us',
+  };
+  for (const [what, row] of Object.entries(conv)) {
+    const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+    const p = procs([proc(10, 1)]);
+    const busyGuard = guardDuring(p, async () => { appendFileSync(tp, typeof row === 'string' ? `${row}` : `${JSON.stringify(row)}\n`); });
+    const mid = readFileSync(tp, 'utf8');
+    const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+    assert.equal(r.reason, 'mid-turn', what); assert.equal(r.status, 'refused', what); assert.equal(r.ok, false, what); assert.equal(r.text, MIDTURN, what);
+    assert.deepEqual(p.st.stopped, [], what);
+    assert.ok(readFileSync(tp, 'utf8').startsWith(mid.trimEnd().slice(0, 40)) && readFileSync(tp, 'utf8').includes('cse_a'), `${what}: the transcript is not rewritten`);
+    assert.deepEqual(backups(w), [], what);
+  }
+  // the record says running by then
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const busyGuard = guardDuring(p, async () => { putRecord(w.folder.path, 1, { title: 'Session 1', cliSessionId: cli(1), cwd: 'C:\\synthetic\\project-1', isRunning: true }); });
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+  assert.equal(r.reason, 'mid-turn'); assert.equal(r.text, MIDTURN); assert.deepEqual(p.st.stopped, []); assert.ok(readFileSync(tp, 'utf8').includes('cse_a'));
+});
+
+test('P1b rows the CLI or a hook writes at a turn end do not block the stop; the stop is the very next step after the last read', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const busyGuard = guardDuring(p, async () => appendRows(tp,
+    { type: 'system', subtype: 'turn_duration', durationMs: 1200 }, { type: 'custom-title', customTitle: 'x', sessionId: cli(1) }, { type: 'agent-name', agentName: 'x', sessionId: cli(1) },
+    { type: 'last-prompt', lastPrompt: 'p', sessionId: cli(1) }, { type: 'file-history-snapshot', snapshot: {} }, { type: 'attachment', attachment: { type: 'hook_success' } },
+    { type: 'mode', mode: 'normal', sessionId: cli(1) }, { type: 'pr-link', prNumber: 1 }));
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+  assert.equal(r.status, 'cleared', JSON.stringify(r));
+  assert.deepEqual(p.st.order, ['check', 'stop']); assert.deepEqual(p.st.stopped, [10]);
+  // a file that did not change at all is the usual case
+  const w2 = world(); session(w2, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p2 = procs([proc(10, 1)]);
+  assert.equal((await run(w2, cli(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true, busyGuard: guardDuring(p2, async () => {}) })).status, 'cleared');
+});
+
+test('P1c a transcript that shrank, or cannot be read, between the two reads cannot be judged: refused as mid-turn, the request stays', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard: guardDuring(p, async () => { writeFileSync(tp, '{"type":"user"}\n'); }) });
+  assert.equal(r.reason, 'mid-turn'); assert.deepEqual(p.st.stopped, []);
+  const w2 = world(); const tp2 = session(w2, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p2 = procs([proc(10, 1)]);
+  const r2 = await run(w2, cli(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true, busyGuard: guardDuring(p2, async () => { rmSync(tp2); }) });
+  assert.equal(r2.reason, 'mid-turn'); assert.deepEqual(p2.st.stopped, []);
 });
