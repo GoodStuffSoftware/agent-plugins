@@ -7,12 +7,13 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { homeCommand, pluginUpdated, newerCopy, cliOfCopy, installedCopies, WAIT_LIFE_MS, UPDATE_MIN_RUN_MS } from '../lib/home/cmd.mjs';
 import { readHome, writeHome, readAck, readAlive, readUpdateSeen } from '../lib/home/state.mjs';
+import { homeRunning } from '../lib/home/route.mjs';
 import { addWatch, writeRegistry, readRegistry } from '../lib/home/comments.mjs';
 import { saveConfig, CONFIG_FILE } from '../lib/config.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
@@ -408,4 +409,79 @@ test('W1d a test run never lists the real processes on its own: without an injec
   const w = world();
   const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { alive: () => assert.fail('no claude process was looked up'), lifeMs: 3600 * 1000 } });
   assert.deepEqual(r.line, { reason: 'timeout', why: 'life-cap' });
+});
+
+/* ---------------------------------------------------------------- 0.13.0 item C: the lock and the heartbeat come before the (slow) process listing */
+
+/** A `home wait` whose process listing stays pending until `release(tree)`; resolves to the exit line once it ends. */
+function pendingWait(w, extraDeps = {}) {
+  let release; const gate = new Promise((res) => { release = res; });
+  const lines = []; let listed = 0;
+  const run = homeCommand('wait', ['--session', SID, '--poll-sec', '60'], {
+    ctx: w.ctx, cfg: CFG, out: (s) => lines.push(s),
+    deps: { pid: 4242, listTree: async () => { listed++; return gate; }, alive: () => true, sleep: async (ms) => w.clock.advance(ms), installed: () => [], lifeMs: 3 * 3600 * 1000, ...extraDeps },
+  });
+  return { run, release, lines, listed: () => listed };
+}
+const realTick = (ms) => new Promise((res) => setTimeout(res, ms));
+const lockFile = (w) => join(w.acc, 'home-wait.lock');
+
+test('C while the process listing runs the waiter already holds the lock and the heartbeat (a second waiter is refused, home show sees one); both are gone on every way out', async () => {
+  for (const [how, finishWith] of [
+    ['the chat process is gone', (p, w) => p.release(tree())],                    // alive() says true below, so make it gone through the listing's pid
+    ['the home moved meanwhile', (p, w) => { rmSync(join(w.acc, 'home.json'), { force: true }); p.release(null); }],
+    ['the listing fails', (p) => p.release(Promise.reject(new Error('boom')))],
+  ]) {
+    const w = world(); const st = { alive: true };
+    const p = pendingWait(w, how === 'the chat process is gone' ? { alive: () => st.alive } : {});
+    await realTick(60);
+    assert.equal(p.listed(), 1, `${how}: the listing was asked for`);
+    const a = readAlive(w.ctx);
+    assert.ok(a && a.pid === process.pid && a.cliSessionId === SID, `${how}: the heartbeat is written before the listing returns`);
+    assert.equal(readFileSync(lockFile(w), 'utf8').trim(), String(process.pid), `${how}: the lock is taken before the listing returns`);
+    assert.equal(homeRunning(w.ctx, readHome(w.ctx), w.clock.now), true, `${how}: home show says a waiter runs`);
+    if (how === 'the chat process is gone') st.alive = false;
+    finishWith(p, w);
+    await p.run;
+    assert.equal(readAlive(w.ctx), null, `${how}: heartbeat removed`);
+    assert.equal(existsSync(lockFile(w)), false, `${how}: lock removed`);
+    const last = JSON.parse(p.lines[p.lines.length - 1]);
+    if (how === 'the chat process is gone') assert.deepEqual(last, { reason: 'cli-gone' });
+    if (how === 'the home moved meanwhile') assert.equal(last.reason, 'moved');
+  }
+});
+
+test('C the heartbeat and the lock are renewed while the listing is slow (they cannot go stale during it)', async () => {
+  const w = world();
+  const p = pendingWait(w, { keepaliveMs: 15 });
+  await realTick(60);
+  const at0 = readAlive(w.ctx).at;
+  w.clock.advance(90_000);
+  await realTick(120);
+  assert.equal(readAlive(w.ctx).at, w.clock.now, 'the heartbeat carries the new time');
+  assert.equal(statSync(lockFile(w)).mtimeMs, w.clock.now, 'the lock too');
+  assert.ok(w.clock.now - at0 === 90_000);
+  p.release(null);
+  w.clock.advance(1);
+  await realTick(30);
+  // the waiter now polls on; end it through a moved home
+  rmSync(join(w.acc, 'home.json'), { force: true });
+  w.clock.advance(60_000); await p.run;
+  assert.equal(readAlive(w.ctx), null); assert.equal(existsSync(lockFile(w)), false);
+});
+
+test('C a second waiter started during the listing is refused (already-running) and leaves the first one\'s files alone', async () => {
+  const w = world();
+  const p = pendingWait(w);
+  await realTick(60);
+  // the first waiter's heartbeat belongs to another process: the second is refused by it
+  const a = readAlive(w.ctx);
+  writeFileSync(join(w.acc, 'home-alive.json'), JSON.stringify({ ...a, pid: process.ppid }));
+  writeFileSync(lockFile(w), String(process.ppid));
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60']);
+  assert.deepEqual(r.line, { reason: 'already-running', pid: process.ppid });
+  assert.equal(readFileSync(lockFile(w), 'utf8').trim(), String(process.ppid));
+  p.release(null);
+  rmSync(join(w.acc, 'home.json'), { force: true });
+  await p.run;
 });

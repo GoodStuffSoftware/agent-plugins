@@ -243,8 +243,12 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
     // A test run (the sandbox preload sets SESSION_SYNC_TEST_SANDBOX, children inherit it) never lists the real processes unless it injects deps.listTree.
     const selfPid = deps.pid ?? process.pid;
     const isAlive = deps.alive ?? ((pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } });
-    let parentPid = null;
-    try { const lt = deps.listTree ?? (process.env.SESSION_SYNC_TEST_SANDBOX ? null : () => listTreeReal()); const tree = lt ? await lt() : null; parentPid = tree ? claudeAncestor(tree, selfPid) : null; } catch { parentPid = null; }
+    let parentPid = null; let parentSought = null;
+    // item C: the listing can take up to 20 s, so it runs AFTER the lock and the heartbeat are taken (a second waiter started meanwhile is refused, `home show` sees this one);
+    // findParent is asked once (a second ask gets the same answer)
+    const findParent = () => parentSought ?? (parentSought = (async () => {
+      try { const lt = deps.listTree ?? (process.env.SESSION_SYNC_TEST_SANDBOX ? null : () => listTreeReal()); const tree = lt ? await lt() : null; parentPid = tree ? claudeAncestor(tree, selfPid) : null; } catch { parentPid = null; }
+    })());
     const parentGone = () => { if (parentPid === null) return false; try { return !isAlive(parentPid); } catch { return false; } };
     // already-running: the heartbeat belongs to the other waiter (clearAlive is pid-guarded too, but this exit never touches it)
     const finish = (obj) => { if (obj.reason !== 'already-running') clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
@@ -258,34 +262,55 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
       cfgSeen = st;
       try { cfg = (deps.loadConfig ?? loadConfig)(); log('home wait: config changed, reloaded'); } catch (e) { log(`home wait: config reload failed: ${e?.message || e}`); }   // the old settings stay
     };
-    if (parentGone()) return finish({ reason: 'cli-gone' });
     // --ack before the first poll, whatever the waiter then does (also when it exits already-running): the keys the home handled in its last wake, or `all`.
-    // Only in the home: a session that is not the home (it exits `moved` below) must not acknowledge the home's items.
-    if (has('--ack') && readHome(ctx)?.cliSessionId === sid) {
-      try {
-        const v = flag('ack');
-        if (v === 'all') ackKeys(null);
-        else if (v) { const given = list('ack'); if (given.length) ackKeys(given); }
-      } catch (e) { log(`home wait: --ack failed: ${e?.message || e}`); }
-    }
+    // Only in the home: a session that is not the home (it exits `moved` below) must not acknowledge the home's items. Once, and only after the chat's process was found alive.
+    let ackDone = false;
+    const ackFirst = () => {
+      if (ackDone) return; ackDone = true;
+      if (has('--ack') && readHome(ctx)?.cliSessionId === sid) {
+        try {
+          const v = flag('ack');
+          if (v === 'all') ackKeys(null);
+          else if (v) { const given = list('ack'); if (given.length) ackKeys(given); }
+        } catch (e) { log(`home wait: --ack failed: ${e?.message || e}`); }
+      }
+    };
     const onSignal = () => { clearAlive(ctx); releaseWaitLock(ctx); process.exit(0); };
     process.once('SIGTERM', onSignal); process.once('SIGINT', onSignal);
-    let locked = false;
+    let locked = false; let keepalive = null;
     try {
       for (let first = true; ; first = false) {
-        if (parentGone()) return finish({ reason: 'cli-gone' });   // the chat's Claude process is gone: nobody hears this exit; nothing is acknowledged or consumed
+        if (!first && parentGone()) return finish({ reason: 'cli-gone' });   // the chat's Claude process is gone: nobody hears this exit; nothing is acknowledged or consumed
         try {
           // the home first (a waiter of a session that is not the home never touches the real heartbeat), then another live waiter
           const home = readHome(ctx);
           if (!home || home.cliSessionId !== sid) return finish({ reason: 'moved', home: home ? home.cliSessionId : null });
           if (first) {
-            const a = readAlive(ctx); if (a && a.pid !== process.pid && homeRunning(ctx, home, now())) return finish({ reason: 'already-running', pid: a.pid });
-            const lock = acquireWaitLock(ctx, aliveWindowMs(pollSec), now());   // two waiters started at once: only one creates the lock
-            if (!lock.ok) return finish({ reason: 'already-running', pid: lock.pid });
+            const a = readAlive(ctx);
+            const lock = a && a.pid !== process.pid && homeRunning(ctx, home, now()) ? { ok: false, pid: a.pid } : acquireWaitLock(ctx, aliveWindowMs(pollSec), now());   // two waiters started at once: only one creates the lock
+            if (!lock.ok) {
+              // refused: the other waiter's files stay as they are; still the same answers as before the listing moved (a gone process first, then the ack)
+              await findParent();
+              if (parentGone()) return finish({ reason: 'cli-gone' });
+              ackFirst();
+              return finish({ reason: 'already-running', pid: lock.pid });
+            }
             locked = true;
           } else touchWaitLock(ctx, now());
         } catch (e) { log(`home wait: poll failed: ${e?.message || e}`); }
         writeAlive(ctx, sid, now(), pollSec);
+        if (first) {
+          // the listing runs with the heartbeat and the lock held and renewed (a slow listing cannot let them go stale)
+          const beat = () => { try { writeAlive(ctx, sid, now(), pollSec); touchWaitLock(ctx, now()); } catch { /* the next beat retries */ } };
+          keepalive = setInterval(beat, deps.keepaliveMs ?? Math.min(5000, Math.max(250, aliveWindowMs(pollSec) / 4)));
+          keepalive.unref?.();
+          try { await findParent(); } finally { clearInterval(keepalive); keepalive = null; }
+          if (parentGone()) return finish({ reason: 'cli-gone' });   // nothing is acknowledged or consumed
+          ackFirst();
+          writeAlive(ctx, sid, now(), pollSec);
+          const home2 = readHome(ctx);   // the home may have moved while the listing ran
+          if (!home2 || home2.cliSessionId !== sid) return finish({ reason: 'moved', home: home2 ? home2.cliSessionId : null });
+        }
         refreshCfg();
         try {
           const acked = new Set(readAck(ctx).keys);
@@ -326,6 +351,7 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
       }
     } finally {
       process.off('SIGTERM', onSignal); process.off('SIGINT', onSignal);
+      if (keepalive) clearInterval(keepalive);
       clearAlive(ctx);
       if (locked) releaseWaitLock(ctx);
     }
