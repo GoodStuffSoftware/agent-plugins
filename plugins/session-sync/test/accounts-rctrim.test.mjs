@@ -59,6 +59,8 @@ function fixture() {
   add('{"type":"mode","mode":"broken'); add('{"type":"bridge-session", nope');                          // rows that do not parse
   for (let i = 0; i < 250; i++) { add('{"type":"queue-operation","operation":"enqueue"}', i < 150); add('{"type":"queue-operation","operation":"dequeue"}', i < 150); } // queue empty after every pair; the cut is the last empty point with >= 200 after it: 500 rows, so the first 150 pairs go
   add('{"type":"queue-operation","operation":"enqueue","uuid":"q"}');
+  // R6: data-flow-records rows (no uuid) are never bookkeeping: all of them stay, in place, byte for byte, between rows that go and rows that stay
+  for (let i = 0; i < 5; i++) { add(`{"type":"data-flow-records","records":[${i}],"n":${i}}`); if (i % 2 === 0) add('{"type":"mode","mode":"between"}', true); }
   add(U(2)); add('{"type":"mode","mode":"last"}');
   return rows;
 }
@@ -71,6 +73,8 @@ test('every drop rule; uuid rows and rows that do not parse are kept; the rest i
   const r = await trimOne(w.ctx, one(w, 1, file), seams());
   assert.equal(r.status, 'trimmed', JSON.stringify(r));
   assert.equal(readFileSync(file, 'utf8'), render(rows));
+  assert.equal(readFileSync(file, 'utf8').split('\n').filter((l) => l.startsWith('{"type":"data-flow-records"')).length, 5, 'R6: every data-flow-records row survived');
+  assert.equal(r.dropped['data-flow-records'], undefined);
   assert.equal(r.rowsBefore, rows.length);
   assert.equal(r.rowsAfter, rows.filter(([, d]) => !d).length);
   assert.deepEqual(Object.keys(r.dropped).sort(), ['agent-name', 'atis-latch', 'bridge-session', 'custom-title', 'frame-link', 'last-prompt', 'mode', 'pr-link', 'queue-operation']);
