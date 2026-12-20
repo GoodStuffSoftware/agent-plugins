@@ -471,7 +471,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
     // has succeeded for backupAlertHours, then at most once a day until one does. See backup-alert.mjs.
     const h = recordPushOutcome({ file: healthFile, ok: false, now: now(), afterMs: alertAfterMs, seedFile });
     onLog(`backup failed (${mins} min): ${h.why}`);
-    if (!quiet && h.alert) notifyFn('Claude backup is FAILING', `No backup has completed for ${Math.floor(h.sinceOkMs / 3600000)} hours. Your data is still safe locally. Check the sync log.`, { persist: true, tag: 'sync' });
+    if (!quiet && h.alert) notifyFn('Claude backup is FAILING', `No backup has completed for ${Math.floor(h.sinceOkMs / 3600000)} hours. Your data is still safe locally. Check the sync log.`, { persist: true, urgent: true, tag: 'sync' });
     return { ok: false, failed, mins, alerted: !quiet && h.alert };
   }
 
@@ -599,7 +599,7 @@ async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 
 
   const secs = Math.round((Date.now() - t0) / 1000);
   if (failed) {
-    if (!quiet) notify('Restore failed', 'Continuing on local data. Check the sync log.', { persist: true, tag: 'sync' });
+    if (!quiet) notify('Restore failed', 'Continuing on local data. Check the sync log.', { persist: true, urgent: true, tag: 'sync' });
     return { ok: false, failed, secs };
   }
   if (conflicts.length) {
@@ -607,7 +607,7 @@ async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 
     if (!quiet) notify(
       `${conflicts.length} conversation(s) differ between machines`,
       `Both versions kept — ${total} message(s) exist only in the local copy. See ${CONFLICT_ROOT}.`,
-      { persist: true, tag: 'sync-conflict' },
+      { persist: true, urgent: true, tag: 'sync-conflict' },
     );
   } else if (!quiet) {
     // Routine success, and NOT a "please wait" warning — persist: true here

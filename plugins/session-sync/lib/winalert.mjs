@@ -103,7 +103,9 @@ try {
       $e = [System.Security.SecurityElement]
       $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
       $scn = ''; $act = ''
-      if ($env:SS_PERSIST -eq '1') { $scn = ' scenario="reminder"'; $act = '<actions><action content="Dismiss" arguments="dismiss" activationType="system"/></actions>' }
+      # urgent: the only kind Windows lets through over a full-screen app (plain and reminder alerts are held back). Exactly one button.
+      if ($env:SS_URGENT -eq '1') { $scn = ' scenario="urgent" duration="long"'; $act = '<actions><action content="Got it" arguments="dismiss" activationType="system"/></actions>' }
+      elseif ($env:SS_PERSIST -eq '1') { $scn = ' scenario="reminder"'; $act = '<actions><action content="Dismiss" arguments="dismiss" activationType="system"/></actions>' }
       $xml.LoadXml('<toast' + $scn + '><visual><binding template="ToastGeneric"><text>' + $e::Escape($s.Prefix + $title) + '</text><text>' + $e::Escape([string]$env:SS_TEXT) + '</text></binding></visual>' + $act + '</toast>')
       $t = New-Object Windows.UI.Notifications.ToastNotification $xml
       if ($env:SS_TAG) { $t.Tag = [string]$env:SS_TAG }
@@ -174,18 +176,20 @@ function runRegistry(script, token, { id, name, icon }, { spawnFn, platformFn, t
  * is recorded even when the caller exits before the child does.
  * The returned promise resolves when the child ends; callers may ignore it.
  * Never throws and never rejects.
- * @param {{id: string, appName: string, icon?: string, title: string, text: string, tag?: string, persist?: boolean, logFile?: string}} a
+ * `urgent` marks an alert the user must act on: scenario="urgent", long, one button. Windows shows only these over a full-screen app,
+ * and asks the user once, on the first one from a new id, whether to allow important notifications (we never write that setting).
+ * @param {{id: string, appName: string, icon?: string, title: string, text: string, tag?: string, persist?: boolean, urgent?: boolean, logFile?: string}} a
  * @param {{spawnFn?: Function, platformFn?: Function, timeoutMs?: number}} deps
  * @returns {Promise<{shown: boolean, as: string|null, reason: string}>}
  */
-export function showAlert({ id, appName, icon = '', title, text, tag = '', persist = false, logFile = '' }, { spawnFn = spawn, platformFn = platform, timeoutMs = SHOW_TIMEOUT_MS } = {}) {
+export function showAlert({ id, appName, icon = '', title, text, tag = '', persist = false, urgent = false, logFile = '' }, { spawnFn = spawn, platformFn = platform, timeoutMs = SHOW_TIMEOUT_MS } = {}) {
   const fail = (reason) => Promise.resolve({ shown: false, as: null, reason });
   if (platformFn() !== 'win32') return fail('not Windows');
   try {
     const env = {
       ...process.env,
       SS_ID: String(id), SS_APP: String(appName), SS_ICON: icon ? String(icon) : '', SS_TITLE: String(title), SS_TEXT: String(text),
-      SS_TAG: String(tag).slice(0, 64), SS_PERSIST: persist ? '1' : '0', SS_LOG: logFile ? String(logFile) : '', SS_FALLBACK_ID: POWERSHELL_APP_ID,
+      SS_TAG: String(tag).slice(0, 64), SS_PERSIST: persist ? '1' : '0', SS_URGENT: urgent ? '1' : '0', SS_LOG: logFile ? String(logFile) : '', SS_FALLBACK_ID: POWERSHELL_APP_ID,
     };
     // Not detached: a detached powershell.exe ignores windowsHide and shows a console. Windows does not kill children with the parent.
     const c = spawnFn('powershell', psArgs(SHOW_SCRIPT), noWindow({ stdio: ['ignore', 'pipe', 'ignore'], env }));

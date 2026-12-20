@@ -231,3 +231,31 @@ test('every PowerShell script parses (checked by the PowerShell parser, nothing 
     assert.equal(r.status, 0, `${n} does not parse: ${r.stdout}`);
   }
 });
+
+// ---- urgent: only alerts the user must act on -----------------------------------------------------------------------------
+
+test('a needs-the-user alert builds urgent XML with exactly one action; a routine alert does not', async () => {
+  // The XML is built inside the PowerShell script from SS_URGENT; check the script's urgent branch and what each kind sends it.
+  const branch = /if \(\$env:SS_URGENT -eq '1'\) \{ \$scn = ' scenario="urgent" duration="long"'; \$act = '(<actions>.*?<\/actions>)' \}/.exec(SHOW_SCRIPT);
+  assert.ok(branch, 'the show script has an urgent branch with scenario="urgent" and duration="long"');
+  assert.equal((branch[1].match(/<action /g) || []).length, 1, 'exactly one button');
+  assert.doesNotMatch(SHOW_SCRIPT.split('elseif')[1].split('\n')[0], /urgent/, 'the persist (reminder) branch is not urgent');
+  const envs = [];
+  const spawnFn = (_c, _a, o) => { envs.push(o.env); return fakeChild('SHOWN n\n'); };
+  await showAlert({ id: 'i', appName: 'n', title: 'T', text: 'B', persist: true, urgent: true }, { spawnFn, platformFn: win32 });
+  await showAlert({ id: 'i', appName: 'n', title: 'T', text: 'B', persist: true }, { spawnFn, platformFn: win32 });
+  await showAlert({ id: 'i', appName: 'n', title: 'T', text: 'B' }, { spawnFn, platformFn: win32 });
+  assert.deepEqual(envs.map((e) => e.SS_URGENT), ['1', '0', '0'], 'routine alerts (even sticky "please wait") are never urgent');
+});
+
+test('notify() passes urgent through, and defaults to not urgent', () => {
+  const got = [];
+  const o = { platformFn: win32, showFn: (a) => { got.push(a); return Promise.resolve({}); }, logFile: join(tmpdir(), 'ss-unused.log') };
+  notify('T', 'B', { urgent: true }, o);
+  notify('T', 'B', {}, o);
+  assert.deepEqual(got.map((a) => a.urgent), [true, false]);
+});
+
+test('the script never writes AllowUrgentNotifications (Windows asks the user once)', () => {
+  assert.doesNotMatch(SHOW_SCRIPT + REGISTER_SCRIPT, /AllowUrgentNotifications|Notifications\\Settings/);
+});

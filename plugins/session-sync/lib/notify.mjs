@@ -31,7 +31,8 @@ export function configureNotify({ senderName: n } = {}) {
 /**
  * @param {string} title
  * @param {string} body
- * @param {{persist?: boolean, tag?: string}} opts
+ * @param {{persist?: boolean, urgent?: boolean, tag?: string}} opts
+ *   urgent  - the user must act: shown as an urgent alert with one button on Windows (gets through over a full-screen app).
  *   persist - stay on screen until dismissed. Use for FAILURES and for
  *             "please wait" messages; a default toast vanishes in ~5s, which
  *             is too fast to read a "restoring, don't type yet" warning.
@@ -39,12 +40,12 @@ export function configureNotify({ senderName: n } = {}) {
  *             the finish REPLACES the start instead of stacking two toasts.
  * @param {{platformFn?: Function, showFn?: Function, spawnFn?: Function, logFile?: string}} deps  test-only
  */
-export function notify(title, body, { persist = false, tag = 'session-sync' } = {}, { platformFn = platform, showFn = showAlert, spawnFn = spawn, logFile = ALERT_LOG } = {}) {
+export function notify(title, body, { persist = false, urgent = false, tag = 'session-sync' } = {}, { platformFn = platform, showFn = showAlert, spawnFn = spawn, logFile = ALERT_LOG } = {}) {
   try {
     const p = platformFn();
     if (p === 'win32') {
       // The PowerShell child writes its own log line (shown as which name, or why not); this promise is only for tests.
-      return showFn({ id: SENDER_ID, appName: senderName, title, text: body, tag, persist, logFile });
+      return showFn({ id: SENDER_ID, appName: senderName, title, text: body, tag, persist, urgent, logFile });
     }
     if (p === 'darwin') { macToast(title, body, spawnFn); appendLine(logFile, `alert sent to osascript (the system gives no answer): ${String(title).slice(0, 70)}`); return; }
     linuxToast(title, body, persist, spawnFn);

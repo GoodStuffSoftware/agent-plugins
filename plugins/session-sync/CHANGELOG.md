@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+* **session-sync:** Windows alerts now appear. The sender name is written to the real Windows registry (through the CIM class `StdRegProv`, outside the Claude app's private registry copy) and counts as registered only when it reads back there. If the name is not in the real registry, the alert goes out as Windows PowerShell with the display name in front of the title. Every alert leaves one line in `alerts.log` in the state folder: shown as which name, or not shown and why.
+* **session-sync:** alerts the user must act on (sync not set up, backup failing, restore failed, conflict, connector sign-in) are sent as urgent alerts with one button, because Windows holds back plain alerts over a full-screen app. The first one makes Windows ask once whether to allow important notifications from the sender; the plugin never sets that itself. Routine alerts stay plain.
+* **session-sync:** the sender icon is copied to the state folder, so it no longer points into a plugin version folder that gets deleted. The marker records the name and icon that were registered; a changed name, a changed icon or the old text marker registers again. After a failed registration the plugin waits an hour.
+* **session-sync:** a failed backup no longer alerts on every failed attempt. It alerts when no push has succeeded for `backupAlertHours` (default 24), then at most once a day until one does.
+
+### Added
+
+* **session-sync:** `notifyMode` value `needs-you`: only alerts you must act on are shown, with no routine toast and no "please wait" one.
+* **session-sync:** settings `senderName`, `senderIcon` and `backupAlertHours`.
+
 ## 0.13.0 - 2026-12-20
 
 ### Changed

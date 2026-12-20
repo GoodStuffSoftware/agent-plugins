@@ -262,7 +262,7 @@ function spawnDetachedSelf(args) {
 }
 
 /**
- * "Claude Session Sync" toasts instead of "Windows PowerShell" — HKCU only,
+ * "Claude Session Sync" toasts instead of "Windows PowerShell": a real-registry write via winalert.mjs,
  * no admin, idempotent (checked-and-skipped after the first successful run).
  * Best-effort: a failure here must never block or fail a sync.
  */
@@ -303,7 +303,7 @@ function remindSetupOnce(reason, missing) {
     notify(
       'Claude conversations are NOT syncing',
       `${reason} Steps to fix: ${instructionsPath} — or run /session-sync:setup in Claude.`,
-      { persist: true, tag: 'session-sync-setup' },
+      { persist: true, urgent: true, tag: 'session-sync-setup' },
     );
     log(`wrote setup instructions to ${instructionsPath}`);
   } catch {}
@@ -444,7 +444,7 @@ function accountsToast(title, body, { needsUser = false } = {}) {
 /** The connector alert toast: honours `notifications` (not `notifyMode`: a failure alert is never a "done" toast). */
 function connectorToast(title, body) {
   if (CFG.notifications === false) return;
-  notify(title, body, { persist: true, tag: 'connectors' });
+  notify(title, body, { persist: true, urgent: true, tag: 'connectors' });
 }
 
 function stampRecent(file, ms, now = Date.now()) {
