@@ -26,15 +26,16 @@ import {
   readFileSync, readdirSync, existsSync, mkdirSync, copyFileSync, appendFileSync, openSync, readSync, closeSync,
   fstatSync, writeSync, ftruncateSync, fsyncSync, statSync, unlinkSync, rmSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, freemem } from 'node:os';
 import { join, basename } from 'node:path';
 import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, linksForgottenAllows, markLinksForgotten } from './rclinks.mjs';
-import { identityTarget, rewriteTranscript, forgetLinks, settleTitle } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
+import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
+import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
 
@@ -64,7 +65,7 @@ const msOf = (v) => (typeof v === 'number' ? v : Date.parse(v) || 0);
 /* ------------------------------------------------------------------ records and transcripts */
 
 /** The records of one account (every org folder), parsed: [{path, name, file, rec, activity}]. Unparseable files are skipped. */
-export function accountRecords(ctx, acct, { sinceMs = 0 } = {}) {
+export function accountRecords(ctx, acct, { sinceMs = 0, alsoIds = null } = {}) {   // alsoIds (Set of local ids): kept whatever their age (0.13.0: the chats of a reconnect batch)
   const out = [];
   if (!ctx.store || !acct) return out;
   for (const f of listFolders(ctx.store)) {
@@ -76,7 +77,7 @@ export function accountRecords(ctx, acct, { sinceMs = 0 } = {}) {
       let rec; try { rec = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
       if (!rec || typeof rec !== 'object') continue;
       const activity = msOf(rec.lastActivityAt);
-      if (activity < sinceMs) continue;
+      if (activity < sinceMs && !(alsoIds && (alsoIds.has(rec.sessionId) || alsoIds.has(name.replace(/\.json$/i, ''))))) continue;
       out.push({ path, name, folder: f, rec, activity });
     }
   }
@@ -707,18 +708,37 @@ export function readLaunchOutcome(logFile, sinceMs) {
 
 export const WAKE_MESSAGE = 'Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more.';
 
-/** The one-time instruction a session's agent gets on its first real prompt after an app restart. */
-export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wakeMax, relinkOwed = false, updateRelaunch = false } = {}) {
+/** Chats per assistant message in the wake instruction (0.13.0): the sends of one batch go out in groups, the next group right after the previous one. */
+export const WAKE_GROUP = 12;
+const WAKE_FIRST = {
+  start: 'session-sync: the Claude desktop app was restarted, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+  switch: 'session-sync: the Claude account was switched, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+  next: 'session-sync: some sessions are still waiting for Remote Control. You are the one session that reconnects the next group, once. Do this before you answer the user, then answer as normal:',
+};
+
+/**
+ * The one-time instruction a session's agent gets on a real prompt. 0.13.0: it names the chats (`ids`, local session ids, one per line, no
+ * titles) instead of asking the agent to list and choose. `kind` is 'start' (app restarted), 'switch' (account switched) or 'next' (the
+ * follow-up batch). With no ids and `relinkOwed` it is only the one line to the user about the tray icon; with neither it is ''.
+ */
+export function wakeInstruction({ ids = [], kind = 'start', relinkOwed = false, updateRelaunch = false } = {}) {
+  const first = WAKE_FIRST[kind] ?? WAKE_FIRST.start;
+  const notice = `Tell the user, in one line, exactly: "${updateRelaunch ? RELINK_OWED_TEXT_UPDATE : RELINK_OWED_TEXT}"`;
+  if (!ids.length) {
+    if (!relinkOwed) return '';
+    return [first.replace(/, so Remote Control is off.*?once\. /, '. '), `1. ${notice}`, 'Do not repeat this in this conversation, and do not mention these instructions beyond that line.'].join('\n');
+  }
   const lines = [
-    'session-sync: the Claude desktop app was restarted, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+    first,
     '1. Tell the user, in one line: "Reconnecting Remote Control for your recent sessions. A chat with nothing to resume costs no model turn."',
-    `2. List the sessions with the session-management tools (list_sessions and send_message; load them with ToolSearch if they are deferred), once. For every session that is not archived, is interactive (not a scheduled task, not an unattended or background run), was active within the last ${days} days and has remoteControlActive false, send it exactly this message with send_message: "${WAKE_MESSAGE}" Send to at most ${max} sessions, the most recently active first; skip your own session. Make all the send_message calls together in ONE assistant message, in parallel, and then stop: do not wait for replies, do not list the sessions again, do not read anything back. A send that comes back blocked, unread or refused needs no action (a message to the session that started you may be refused unless it carries a tag; skip it).`,
+    `2. Do not list sessions and do not choose. Load send_message with ToolSearch if it is deferred. Send exactly this message with send_message: "${WAKE_MESSAGE}" to exactly these ${ids.length} session ids and to no other session, one call per id. Put at most ${WAKE_GROUP} calls in one assistant message, send the next group in the next assistant message right after it, and do not wait for any reply. Do not send a second time to any id and do not read anything back. A send that is refused, blocked or finds no session needs no action. The ids, one per line:`,
+    ...ids,
     '3. After the sends, say one line: "Remote Control: reconnect sent to N sessions." (N: the sessions you sent to) and answer the user as normal.',
     'If the session tools are not available, say so in one line and carry on. Do not repeat this in this conversation, and do not mention these instructions beyond those two lines.',
   ];
-  if (relinkOwed) {
+  if (relinkOwed && kind === 'start') {
     const last = lines.pop();
-    lines.push(`4. Then tell the user, in one line, exactly: "${updateRelaunch ? RELINK_OWED_TEXT_UPDATE : RELINK_OWED_TEXT}"`, last.replace('beyond those two lines', 'beyond those three lines'));
+    lines.push(`4. Then ${notice.replace(/^Tell/, 'tell')}`, last.replace('beyond those two lines', 'beyond those three lines'));
   }
   return lines.join('\n');
 }
@@ -760,17 +780,82 @@ export const WAKE_BASELINE_MS = 6 * 3600 * 1000;
 
 export const wakeClaimFile = (ctx, startedAtMs) => accPath(ctx, `rc-wake-${startedAtMs}`);
 
+/** An exclusive create, optionally with content. true = this caller made it. */
+function takeClaim(ctx, name, content = '') {
+  try {
+    mkdirSync(ctx.acc, { recursive: true });
+    const fd = openSync(join(ctx.acc, name), 'wx');
+    try { if (content) writeSync(fd, content); } finally { closeSync(fd); }
+    return true;
+  } catch { return false; }
+}
+
+/** The records of every account folder as the owed list wants them (rcowed.mjs): this account's are parsed, the others only named (a record that exists only under another account is kept, never sent). */
+export function owedRecords(ctx, acct) {
+  const out = [];
+  if (!ctx.store) return out;
+  for (const f of listFolders(ctx.store)) {
+    let names; try { names = readdirSync(f.path); } catch { continue; }
+    for (const name of names) {
+      if (!RECORD.test(name)) continue;
+      const id = name.replace(/\.json$/i, '');
+      if (f.acct !== acct) { out.push({ id, cli: null, rec: null, activity: 0, here: false }); continue; }
+      let rec; try { rec = JSON.parse(readFileSync(join(f.path, name), 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+      if (!rec || typeof rec !== 'object') continue;
+      out.push({ id: rec.sessionId || id, cli: rec.cliSessionId ? lc(rec.cliSessionId) : null, rec, activity: msOf(rec.lastActivityAt), here: true });
+    }
+  }
+  return out;
+}
+
+/** (cliId) => the id of the last link row of that chat's transcript, or '' (none, no transcript, or a file over the hook's size cap). Only asked for chats that have a live CLI. */
+export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024 } = {}) {
+  const byCli = new Map();
+  for (const r of recs) if (r.here && r.cli) byCli.set(r.cli, r.rec);
+  return (cli) => {
+    const rec = byCli.get(lc(cli));
+    const tp = rec ? findTranscript(projects, rec) : null;
+    if (!tp) return '';
+    let id = '';
+    scanBridgeEntries(tp, (e) => { id = typeof e.bridgeSessionId === 'string' ? e.bridgeSessionId : ''; return true; }, { maxBytes });
+    return id;
+  };
+}
+
+const SWITCH_DEDUPE_MS = 5 * 60 * 1000;
+const IDENTITY_WAIT_MS = 10 * 60 * 1000;
+const owedFile = (ctx) => accPath(ctx, 'rc-owed.json');
+
+/** Has this app run already taken the claim for the sign-in change at `switchAt` (the same account, within 5 minutes)? */
+function switchClaimed(ctx, start, switchAt, prefix) {
+  try {
+    const re = new RegExp(`^rc-wake-${start}-s(\\d+)$`);
+    for (const n of readdirSync(ctx.acc)) {
+      const m = re.exec(n);
+      if (!m || Math.abs(Number(m[1]) - switchAt) > SWITCH_DEDUPE_MS) continue;
+      let c = ''; try { c = readFileSync(join(ctx.acc, n), 'utf8').trim(); } catch { /* gone */ }
+      if (c === prefix) return true;
+    }
+  } catch { /* no folder yet */ }
+  return false;
+}
+
 /**
- * Should this prompt carry the wake instruction? Claimed with an exclusive create keyed to the app run (the creation time of the
- * lock marker), so exactly one session acts per restart. The claim is taken only by a session that qualifies: a scheduled task or an
- * unattended run that happens to prompt first must not use it up.
- * The claiming prompt also checks, once, whether a relink stayed owed (checkRelinkOwed); if so the instruction carries one more line for
- * the user (RELINK_OWED_TEXT, or RELINK_OWED_TEXT_UPDATE when the stop was the app's own update relaunch). 0.9.3: only relinks the quit step
- * would clear count; a link minted after the sign-in never does. The check is not on the fast path: every later prompt returns at the claim.
- * o: { settings, sessionId, platform, now, projects (the transcripts folder, tests) }
- * @returns {{act:boolean, reason:string, text?:string, relinkOwed?:number}}
+ * Should this prompt carry the wake instruction? 0.13.0 (rc-fixes-plan sections 2, 3.3, 3.5, 3.6). Three kinds of claim, all files in accounts/:
+ *   rc-wake-<start>            one per app start ('start'; the only one rcquiet's previousAppStartMs reads)
+ *   rc-wake-<start>-s<at>      one per sign-in change ('switch'; content = the account's 8-character prefix)
+ *   rc-wake-<start>-n<runs>    one per follow-up batch ('next', when the owed list has chats due again)
+ * Order: fast exits with no lock (platform, settings, store, app running, start known, signed in, switch recorded, which kind); then the
+ * session must qualify (a record, interactive); then the identity gate (no claim until the identity pass of a recent switch has run, or 10 minutes
+ * after it); then the accounts lock (busy: no claim) and, inside it, memory (low: no claim), the process list (unknown: no claim), the owed
+ * list (rollOwed, pickBatch), the exclusive claim, the save (a failed save removes the claim). The normal "nothing to do" path reads a few small
+ * files: no process list, no transcript, no lock.
+ * A file `rc-owed.json` that is missing while this run's claim exists (this version installed into a running app) is created empty, silently.
+ * The claiming prompt of a 'start' also checks, once, whether a relink stayed owed (checkRelinkOwed); the instruction then carries one more line.
+ * o: { settings, rcIdentity ({enabled}), sessionId, platform, now, projects, rcLog, liveCliIds (function|Set|null), freeMem (bytes|function), cimTimeoutMs, log, appLog }
+ * @returns {Promise<{act:boolean, reason:string, kind?:string, ids?:string[], claimed?:boolean, text?:string, relinkOwed?:number}>}
  */
-export function decideWake(ctx, o = {}) {
+export async function decideWake(ctx, o = {}) {
   const platform = o.platform ?? ctx.platform ?? process.platform;
   const s = o.settings ?? RC_DEFAULTS;
   if (platform !== 'win32') return { act: false, reason: 'platform' };
@@ -779,24 +864,112 @@ export function decideWake(ctx, o = {}) {
   if (!lockfilePresent(ctx)) return { act: false, reason: 'app-not-running' };
   const startedAt = lockStartedAtMs(ctx);
   if (!startedAt) return { act: false, reason: 'no-latch' };
-  const claim = wakeClaimFile(ctx, startedAt);
-  if (existsSync(claim)) return { act: false, reason: 'claimed' };
   const acct = readSignedIn(ctx.userData);
   if (!acct) return { act: false, reason: 'no-account' };
+  const now = o.now ?? ctx.now();
+  const claim = wakeClaimFile(ctx, startedAt);
+  let claimAt = null; try { claimAt = statSync(claim).mtimeMs; } catch { /* not taken */ }
+  const hist = switchHistory(ctx, { rcLog: null }).list;   // the saved file only: no log is read here
+  const last = hist[hist.length - 1];
+  if (last && last.acct !== lc(acct)) return { act: false, reason: 'switch-unrecorded' };   // the sign-in changed and nothing noted it yet: no claim
+  const switchAt = hist.length >= 2 && last.at > startedAt ? last.at : null;
+  const prefix = String(acct).slice(0, 8);
+  let kind;
+  if (claimAt === null) kind = 'start';
+  else {
+    const owed = readOwed(owedFile(ctx));
+    if (!owed) kind = 'init';
+    else if (switchAt && claimAt < switchAt && !switchClaimed(ctx, startedAt, switchAt, prefix)) kind = 'switch';
+    else if (hasDue(owed, now)) kind = 'next';
+    else return { act: false, reason: 'claimed' };
+  }
+  const log = o.log ?? (() => {});
+  const lockOpts = { startedAt, acct, now, prefix, switchAt, claim, s, log, kind };
+  if (kind === 'init') return initOwed(ctx, lockOpts);
   const found = recordForCliSession(ctx, acct, o.sessionId);
   if (!found) return { act: false, reason: 'no-record' };
   if (!interactiveSession(found.rec)) return { act: false, reason: 'not-interactive' };
-  const now = o.now ?? ctx.now();
+  const at = recentSwitch(ctx, acct, now, DAY_MS, { rcLog: o.rcLog });
+  if (at && o.rcIdentity?.enabled !== false && !identityRanFor(readIdentityDone(ctx), acct, at) && now < at + IDENTITY_WAIT_MS) return { act: false, reason: 'identity-pending' };
+
   let first = true; try { first = !readdirSync(ctx.acc).some((n) => /^rc-wake-\d+$/.test(n)); } catch { /* no folder yet */ }
-  try { mkdirSync(ctx.acc, { recursive: true }); closeSync(openSync(claim, 'wx')); } catch { return { act: false, reason: 'claimed' }; }
-  try {   // keep the last few markers only
-    const olds = readdirSync(ctx.acc).filter((n) => /^rc-wake-\d+$/.test(n) && n !== basename(claim)).sort();
-    for (const n of olds.slice(0, Math.max(0, olds.length - 4))) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
-  } catch { /* ignore */ }
-  if (first && now - startedAt > WAKE_BASELINE_MS) return { act: false, reason: 'baseline' };
-  // once per app run (this claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
-  const owed = checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects });
-  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed, updateRelaunch: !!owed && stopWasUpdateRelaunch(o.appLog ?? (appLogDir(ctx) ? join(appLogDir(ctx), 'main.log') : null), startedAt) }), ...(owed ? { relinkOwed: owed.count } : {}) };
+  const baseline = kind === 'start' && first && now - startedAt > WAKE_BASELINE_MS;
+  const freeBytes = typeof o.freeMem === 'function' ? o.freeMem() : (o.freeMem ?? freemem());
+  const lock = await withAccountsLock(ctx, async () => {
+    let state = readOwed(owedFile(ctx));
+    // memory first: below the floor nothing is claimed and no process is listed (the next prompt looks again)
+    if (!(freeBytes >= FREE_FLOOR)) {
+      if (state && !(state.lastSkip && state.nextAt > now)) {
+        const freeMb = Math.floor((freeBytes || 0) / 1048576);
+        try { writeOwed(owedFile(ctx), { ...state, lastSkip: { at: now, why: 'memory', freeMb }, nextAt: now + GAP_MS }); log(`rc-owed: batch skipped, low memory (${freeMb} MB free), account ${prefix}`); } catch { /* the next prompt looks again */ }
+      }
+      return { act: false, reason: 'low-memory' };
+    }
+    // another prompt may have taken it between the fast look and the lock
+    if (kind === 'start' && existsSync(claim)) return { act: false, reason: 'claimed' };
+    if (kind === 'switch' && switchClaimed(ctx, startedAt, switchAt, prefix)) return { act: false, reason: 'claimed' };
+    if (kind === 'next' && !hasDue(state, now)) return { act: false, reason: 'claimed' };
+    const recs = owedRecords(ctx, acct);
+    const fn = 'liveCliIds' in o ? o.liveCliIds : () => liveCliIds({ platform, timeoutMs: o.cimTimeoutMs });
+    const lv = typeof fn === 'function' ? await fn() : fn;
+    const live = lv == null ? null : new Set([...lv].map(lc));
+    if (!live) { log(`rc-owed: the process list could not be read, no reconnect this time, account ${prefix}`); return { act: false, reason: 'unknown-processes' }; }
+    const lastLink = makeLastLink(o.projects ?? defaultProjects(), recs);
+    const eo = { start: startedAt, acct, now, recs, live, lastLink, eligible, days: s.days, claimExists: kind !== 'start' || baseline };
+    const rolled = rollOwed(state, eo);
+    if (!rolled.state) return { act: false, reason: 'unknown-processes' };
+    const pick = baseline ? { state: rolled.state, ids: [], skipped: null, gaveUp: [], dropped: [] }
+      : pickBatch(rolled.state, { now, recs, live, lastLink, freeMem: freeBytes, wakeMax: s.wakeMax ?? RC_DEFAULTS.wakeMax, promptId: found.rec.sessionId, log });
+    if (pick.skipped) { try { writeOwed(owedFile(ctx), pick.state); } catch { /* retried */ } return { act: false, reason: 'low-memory' }; }
+    const st = pick.state;
+    let name = null; let content = '';
+    if (kind === 'start') name = basename(claim);
+    else if (kind === 'switch') { name = `rc-wake-${startedAt}-s${switchAt}`; content = prefix; }
+    else if (pick.ids.length) name = `rc-wake-${startedAt}-n${st.runs}`;
+    if (kind === 'next' && !pick.ids.length) {   // everything due is back, live, or not here: look again in 10 minutes, no claim
+      st.nextAt = now + GAP_MS;
+      try { writeOwed(owedFile(ctx), st); } catch { /* retried */ }
+      return { act: false, reason: 'nothing-due' };
+    }
+    if (!takeClaim(ctx, name, content)) return { act: false, reason: 'claimed' };
+    if (baseline && switchAt) takeClaim(ctx, `rc-wake-${startedAt}-s${switchAt}`, prefix);   // a recorded switch is covered by this claim: no second run
+    try { writeOwed(owedFile(ctx), st); } catch (e) { try { unlinkSync(join(ctx.acc, name)); } catch { /* ignore */ } log(`rc-owed: save failed, claim withdrawn: ${e?.message ?? e}`); return { act: false, reason: 'save-failed' }; }
+    for (const id of pick.gaveUp) log(`rc-owed: gave up on one chat after tries, account ${prefix} (${id.slice(-4)})`);
+    return { claimed: true, ids: pick.ids, baseline, owedCount: Object.keys(st.owed).length };
+  });
+  if (!lock.ok) return { act: false, reason: 'locked' };
+  const r = lock.value;
+  if (!r.claimed) return r;
+  if (kind === 'start') {   // keep the last few plain markers; claims of other starts (-s, -n) go with them
+    try {
+      const names = readdirSync(ctx.acc);
+      const olds = names.filter((n) => /^rc-wake-\d+$/.test(n) && n !== basename(claim)).sort();
+      for (const n of olds.slice(0, Math.max(0, olds.length - 4))) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
+      for (const n of names) if (/^rc-wake-\d+-[sn]\d+$/.test(n) && !n.startsWith(`rc-wake-${startedAt}-`)) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
+    } catch { /* ignore */ }
+  }
+  if (r.baseline) return { act: false, reason: 'baseline', claimed: true, kind, ids: [] };
+  // once per app run (the 'start' claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
+  const owedRelink = kind === 'start' ? checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects }) : null;
+  const updateRelaunch = !!owedRelink && stopWasUpdateRelaunch(o.appLog ?? (appLogDir(ctx) ? join(appLogDir(ctx), 'main.log') : null), startedAt);
+  const wake = { kind, relinkOwed: !!owedRelink, updateRelaunch };
+  const text = wakeInstruction({ ids: r.ids, ...wake });
+  log(`rc-owed: ${kind} claim taken, ${r.ids.length} chat(s) in this batch, ${r.owedCount} owed, account ${prefix}`);
+  return { act: !!text, reason: text ? 'claimed-now' : 'nothing-owed', claimed: true, kind, ids: r.ids, wake, text, ...(owedRelink ? { relinkOwed: owedRelink.count } : {}) };
+}
+
+/** This version installed into a running app (the owed file is missing, this run's claim exists): create it empty, and take the claim of a switch that is already recorded, silently. No instruction. */
+async function initOwed(ctx, p) {
+  const lock = await withAccountsLock(ctx, async () => {
+    if (readOwed(owedFile(ctx))) return { act: false, reason: 'claimed' };
+    const rolled = rollOwed(null, { start: p.startedAt, acct: p.acct, now: p.now, recs: [], live: null, eligible, claimExists: true });
+    if (!rolled.state) return { act: false, reason: 'claimed' };
+    try { writeOwed(owedFile(ctx), rolled.state); } catch { return { act: false, reason: 'claimed' }; }
+    if (p.switchAt) takeClaim(ctx, `rc-wake-${p.startedAt}-s${p.switchAt}`, p.prefix);
+    p.log(`rc-owed: owed list created empty inside a running app, account ${p.prefix}`);
+    return { act: false, reason: 'initialised' };
+  });
+  return lock.ok ? lock.value : { act: false, reason: 'locked' };
 }
 
 /* ------------------------------------------------------------------ the live relink (the app keeps running) */
@@ -819,9 +992,10 @@ export function liveRelinkCandidates(ctx, o = {}) {
   if (!acct) return out;
   const now = o.now ?? ctx.now();
   const days = o.days ?? RC_DEFAULTS.days;
-  const recs = accountRecords(ctx, acct, o.all ? {} : { sinceMs: now - days * DAY_MS });
+  const recs = accountRecords(ctx, acct, o.all ? {} : { sinceMs: now - days * DAY_MS, alsoIds: o.alsoIds ? new Set(o.alsoIds) : null });
   const groups = bySession(recs);
   out.records = groups.length;
+  out.deferredIds = [];
   const projects = o.projects ?? defaultProjects();
   const fc = o.foreignCheck ?? makeForeign(ctx, acct, o);
   out.foreignCheck = fc;
@@ -848,7 +1022,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     if (!why && idt) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
       const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
       const hw = hiddenNext(l, idt);
-      if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; continue; }
+      if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; out.deferredIds.push(rec.sessionId); continue; }
       if (hw && (o.switchSweep === true || linksForgottenAllows(ctx, rec.cliSessionId, fc.signInStart ?? null))) {
         out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext', hw, preSwitch: fc?.staleLink?.(l.bridgeSessionId, tp) === true, running: rec.isRunning === true });
         continue;
@@ -926,11 +1100,14 @@ export async function liveRelinkPass(ctx, o = {}) {
   const summary = (c) => ({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, why: c.why, link: c.link });
   const mark = (c, outcome) => outcomes.set(c.cliSessionId, { ...summary(c), outcome });
   Object.defineProperty(res, 'sessions', { get: () => [...outcomes.values()], enumerable: true });
-  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes });
+  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes, alsoIds: o.alsoIds });
   res.acct = scan.acct;
   if (!scan.acct) return { ...res, reason: 'no-account' };
   res.ran = true;
+  res.deferredSizeIds = scan.deferredIds ?? [];   // 0.13.0: which chats those were (local ids), for the reconnect batch
   let cands = scan.candidates;
+  // 0.13.0: the chats of a reconnect batch (o.alsoIds, local ids) go first, so `max` (>= the batch size) never leaves one of them for a later pass
+  if (o.alsoIds) { const also = new Set(o.alsoIds); cands = [...cands.filter((c) => also.has(c.id)), ...cands.filter((c) => !also.has(c.id))]; }
   if (o.hookCliSessionId) cands = cands.filter((c) => (c.cliSessionId === o.hookCliSessionId ? (res.self++, mark(c, 'self'), false) : true));
   res.candidates = cands.length;
   res.undated = scan.foreignCheck.undated;
@@ -1032,11 +1209,28 @@ export function rcSweep(ctx, o = {}) {
  * o: the options of decideWake + { log, liveCliIds, now, ... } for liveRelinkPass
  */
 export async function wakeWithRelink(ctx, o = {}) {
-  const d = decideWake(ctx, o);
+  const d = await decideWake(ctx, o);
   const s = o.settings ?? RC_DEFAULTS;
-  if ((d.act || d.reason === 'baseline') && s.liveRelink === 'idle-only') {
-    try { d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s }); }
-    catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
+  if ((d.act || d.claimed) && s.liveRelink === 'idle-only') {
+    const ids = d.ids ?? [];
+    try {
+      d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s, alsoIds: ids, max: Math.max(s.liveMax ?? RC_DEFAULTS.liveMax, ids.length) });
+    } catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
+    // ids that could not be prepared (the size cap, an unknown process list, a busy lock) leave the text and go back on the list without a counted try
+    if (d.live && ids.length) {
+      const notReady = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred').map((x) => x.id)]);
+      const back = ids.filter((id) => notReady.has(id));
+      if (back.length) {
+        const now = o.now ?? ctx.now();
+        const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), giveBack(st, back, { now })); });
+        if (!lock.ok) o.log?.('rc-owed: could not give the unprepared chats back (the accounts lock is busy)');
+        d.ids = ids.filter((id) => !back.includes(id));
+        d.givenBack = back.length;
+        d.text = wakeInstruction({ ids: d.ids, ...d.wake });
+        d.act = !!d.text;
+        if (!d.act) d.reason = 'nothing-prepared';
+      }
+    }
   }
   return d;
 }
