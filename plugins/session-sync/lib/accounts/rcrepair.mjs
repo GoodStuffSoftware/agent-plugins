@@ -383,7 +383,11 @@ export function queueBouncedRepairs(ctx, bounced, o = {}) {
       if (!SAFE_ID.test(cli) || existsSync(turnEndFile(ctx, cli))) continue;
       writeTurnEndRequest(ctx, { cliSessionId: cli, session: b.id ?? null, now: o.now ?? ctx.now() });
       queued.push(cli);
-      o.log?.(`rc-bounce: ${String(b.id ?? cli).replace(/^local_/, '').slice(0, 8)} came back with a random name (link ${b.link}); repair queued for the end of its turn`);
+      const short = String(b.id ?? cli).replace(/^local_/, '').slice(0, 8);
+      // 0.13.0: an entry of liveRelinkPass `hidden` (the waiter tags it `hidden: true`) shows the hidden-history mark; it is no random name, so it gets its own words
+      o.log?.(b.hidden === true
+        ? `rc-bounce: ${short} has its history hidden (link ${b.link}); repair queued for the end of its turn`
+        : `rc-bounce: ${short} came back with a random name (link ${b.link}); repair queued for the end of its turn`);
     } catch (e) { try { o.log?.(`rc-bounce: queue failed ${e?.message ?? e}`); } catch { /* never throws */ } }
   }
   return queued;

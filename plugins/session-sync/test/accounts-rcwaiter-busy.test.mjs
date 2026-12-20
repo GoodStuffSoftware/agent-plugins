@@ -160,3 +160,26 @@ test('B8 filterBusyRepairs: empty list, a record of another CLI id, the signed-i
   assert.deepEqual(ok.ready.map((e) => e.cliSessionId), [cli(1)]);
   assert.equal(listings, 1);
 });
+
+test('B9 the queue line has its own words for a hidden history and for a random name', async () => {
+  const w = world(); chat(w, 1); chat(w, 2);
+  const r = await watch(w, { live: () => ({ hidden: [entry(1)], bounced: [entry(2)] }), tree: () => listing([1, 2]) });
+  const line = (n) => r.logs.filter((l) => l.startsWith('rc-bounce: ') && (n === 1 ? /hidden/ : /random name/).test(l));   // both ids start with the same 8 characters
+  assert.equal(line(1).length, 1, 'one line for the hidden chat');
+  assert.match(line(1)[0], /has its history hidden \(link cse_a\); repair queued for the end of its turn$/);
+  assert.doesNotMatch(line(1)[0], /random name/, 'a hidden history is not called a random name');
+  assert.equal(line(2).length, 1);
+  assert.match(line(2)[0], /came back with a random name \(link cse_a\); repair queued/);
+  assert.doesNotMatch(line(2)[0], /hidden/);
+  assert.equal(queued(w, 1) && queued(w, 2), true);
+});
+
+test('B10 queueBouncedRepairs on its own: an untagged entry keeps the random-name words, a tagged one gets the hidden-history words, and both are queued once', async () => {
+  const { queueBouncedRepairs } = await import('../lib/accounts/rcrepair.mjs');
+  const w = world(); const logs = [];
+  assert.deepEqual(queueBouncedRepairs(w.ctx, [entry(1), { ...entry(2), hidden: true }], { log: (l) => logs.push(l) }), [cli(1), cli(2)]);
+  assert.match(logs[0], /came back with a random name/);
+  assert.match(logs[1], /has its history hidden/);
+  assert.deepEqual(queueBouncedRepairs(w.ctx, [{ ...entry(1), hidden: true }], { log: (l) => logs.push(l) }), [], 'a request already there is left alone, and nothing is logged for it');
+  assert.equal(logs.length, 2);
+});

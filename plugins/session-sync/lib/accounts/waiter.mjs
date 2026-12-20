@@ -440,7 +440,7 @@ export async function runWaiter(ctx, o = {}) {
       // 0.13.0 (A4): the same for a chat that shows the mark (`res.hidden`, idle, CLI live). Both routes go through the busy guard first: a chat with work in
       // the background (a shell, a helper, a waiting question), or one that cannot be told, is not queued now and is asked again on a later pass. One guard
       // per pass, so at most one process listing, and none when there is nothing to repair. The stop asks again by itself (rcRepair, fresh listing).
-      const wanted = [...(res?.bounced ?? []), ...(res?.hidden ?? [])];
+      const wanted = [...(res?.bounced ?? []), ...(res?.hidden ?? []).map((h) => ({ ...h, hidden: true }))];   // the tag only picks the wording of the queue's log line
       // 0.13.0: the chats this pass cleared, queued or wanted to repair: the trim step leaves them for a later pass
       for (const x of [...(res?.cleared ?? []), ...wanted]) if (x?.cliSessionId) w.touched.add(String(x.cliSessionId).toLowerCase());
       if (wanted.length) {
