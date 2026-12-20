@@ -160,7 +160,7 @@ test('O1 a session that still needs a relink and no restore pass ran for the las
 test('O2 nothing owed (no relink needed): the instruction is the plain wake, no sentence, no record', () => {
   const w = world();
   put(w, 1, {});
-  transcript(w, 1, { noHistoryBackfill: false, ownerAccountUuid: ME });   // a titled link of this account
+  transcript(w, 1, { noHistoryBackfill: false, ownerAccountUuid: ME, ownerOrganizationUuid: ORG });   // a titled link of this account (0.13.0: owner and org both the loaded account's, or the next link would start hidden)
   const d = decide(w, 1);
   assert.equal(d.act, true);
   assert.equal(d.relinkOwed, undefined);
@@ -204,8 +204,9 @@ test('O5 each app run is one owed state: a later restart with the relink still o
   writeFileSync(wakeClaimFile(w.ctx, run - 60_000), '');   // an earlier run's claim: not a baseline
   assert.equal(decide(w, 1).relinkOwed, 1);
   assert.equal(existsSync(relinkOwedFile(w.ctx)), true);
-  // the quit step settles it (the clearing line appended by rcrestore, as the real step does) -> the record goes with the next check
-  writeFileSync(tp, `${readFileSync(tp, 'utf8')}${JSON.stringify({ type: 'bridge-session', sessionId: sid(1), bridgeSessionId: '', lastSequenceNum: 0 })}\n`);
+  // the quit step settles it (0.13.0: every link row rewritten into a clear row in place, as the real step does) -> the record goes with the next check
+  const clearRow = JSON.stringify({ type: 'bridge-session', sessionId: sid(1), bridgeSessionId: '', lastSequenceNum: 0 });
+  writeFileSync(tp, readFileSync(tp, 'utf8').split('\n').map((l) => (l.includes('"type":"bridge-session"') ? clearRow : l)).join('\n'));
   unlinkSync(wakeClaimFile(w.ctx, run));
   const again = decide(w, 1);
   assert.equal(again.act, true);

@@ -57,7 +57,7 @@ function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-15T10:00:00.
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - ageMs), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
   const dated = Number.isFinite(Date.parse(at));
-  const bl = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: id, lastSequenceNum: 7, ownerAccountUuid: ME, ...extra });
+  const bl = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: id, lastSequenceNum: 7, ownerAccountUuid: ME, ownerOrganizationUuid: ORG, ...extra });
   const lines = [
     JSON.stringify({ type: 'user', ...(dated ? { timestamp: at } : {}), message: 'hello' }),
     JSON.stringify({ type: 'assistant', ...(dated ? { timestamp: at } : {}), message: 'hi' }),
@@ -247,18 +247,19 @@ test('S11 a mid-turn record and a recently written transcript are skipped (the l
 
 /* ------------------------------------------------------------------ the gone-bounce loop guard */
 
-test('S12 a noHistoryBackfill link after a different link is cleared; after a clear line, or in a history-suppression transcript, it is left', async () => {
+test('S12 a noHistoryBackfill link after a different link is cleared as a gone-bounce; one after a clear line, a first one, and one in a history-suppression transcript are cleared once as hiddenNext (0.13.0: the mark hides the history; the suppression row goes with the rewrite)', async () => {
   const w = world();
   const bounce = session(w, 1, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'] });
   const afterClear = session(w, 2, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev', ''] });
   const first = session(w, 3, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z' });
   const tainted = session(w, 4, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'], suppress: true });
   const r = await sweep(w);
-  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'suppressedMint'], [sid(3), 'suppressedMint']].sort(), '0.9.10: a clean suppressed mint is cleared once');
-  assert.equal(r.guarded, 1);
+  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'hiddenNext'], [sid(3), 'hiddenNext'], [sid(4), 'hiddenNext']].sort(), 'a suppressed mint is cleared once');
+  assert.equal(r.guarded, 0);
   assert.equal(lastBridgeEntry(bounce).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, '');
-  assert.equal(lastBridgeEntry(tainted).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(tainted).bridgeSessionId, '');
+  assert.equal(readFileSync(tainted, 'utf8').includes('history-suppression'), false);
   assert.equal(lastBridgeEntry(first).bridgeSessionId, '');
 });
 

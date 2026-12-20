@@ -857,7 +857,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     if (!why) {
       if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
         // 0.9.10: a suppressed mint whose transcript no longer names another sign-in is clearable, once (the live gate and the CLI check still apply)
-        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId)) {
+        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId, fc?.signInStart ?? null)) {
           out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why: 'suppressedMint', preSwitch: false, running: rec.isRunning === true });
         } else out.guarded++;
       }
