@@ -421,11 +421,12 @@ test('E13 an explicit "RC off" is never switched back on; sessions with the flag
   assert.deepEqual(rcPlan(w2.ctx, { projects: w2.projects }).targets.map((t) => t.id), [3, 1, 2].map((n) => `local_${uuid('c', n)}`));
 });
 
-test('S2 rcSettings wakeMax: default 4, 1 to 50, a bad value falls back', () => {
+test('S2 rcSettings wakeMax: default 4, 1 to 60, a bad value falls back', () => {
   assert.equal(rcSettings({}).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 10 } }).wakeMax, 10);
+  assert.equal(rcSettings({ rcRestore: { wakeMax: 60 } }).wakeMax, 60);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 0 } }).wakeMax, 4);
-  assert.equal(rcSettings({ rcRestore: { wakeMax: 51 } }).wakeMax, 4);
+  assert.equal(rcSettings({ rcRestore: { wakeMax: 61 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 2.5 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 'many' } }).wakeMax, 4);
 });
