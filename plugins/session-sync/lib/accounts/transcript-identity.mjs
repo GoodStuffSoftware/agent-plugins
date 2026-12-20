@@ -346,6 +346,7 @@ export function forgetLinks(ctx, acct, o) {
     Object.assign(out, r);
     if (r.status === 'changed' && r.links > 0) { settleTitle(o.transcript, cli, o.title, ctx); return 'cleared'; }
     if (r.status === 'aborted' || String(r.status).startsWith('refused-')) return 'changed';
+    if (o.noAppend && (r.overLimit || r.status === 'unchanged')) return 'skipped';   // hiddenNext: an appended clear row never helped, so nothing is appended
     if (r.status === 'error') return 'failed';
   }
   try {

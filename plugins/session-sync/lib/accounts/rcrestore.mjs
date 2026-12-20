@@ -815,7 +815,7 @@ const lc = (s) => String(s ?? '').toLowerCase();
  */
 export function liveRelinkCandidates(ctx, o = {}) {
   const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
-  const out = { acct, records: 0, noTranscript: 0, guarded: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
+  const out = { acct, records: 0, noTranscript: 0, guarded: 0, deferredSize: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
   if (!acct) return out;
   const now = o.now ?? ctx.now();
   const days = o.days ?? RC_DEFAULTS.days;
@@ -825,6 +825,8 @@ export function liveRelinkCandidates(ctx, o = {}) {
   const projects = o.projects ?? defaultProjects();
   const fc = o.foreignCheck ?? makeForeign(ctx, acct, o);
   out.foreignCheck = fc;
+  const idt = identityTarget(ctx, acct);
+  const scanOut = {};
   for (const r of groups) {
     const rec = r.rec;
     if (rec.isArchived === true || rec.movedToCloud || (rec.backend && rec.backend.kind && rec.backend.kind !== 'local') || !rec.cliSessionId) continue;
@@ -834,7 +836,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     const why = linkReason(fc, b, tp);
     if (!why && b && !b.bridgeSessionId) {
       // 0.5.12: the last entry is a clear line; was it the CLI's own, right after a bounce minted after the switch? (liveRelinkPass checks the CLI is live and idle)
-      const p = bounceBeforeClear(tp);
+      const p = bounceBeforeClear(tp, { ctx });
       if (p && fc?.staleLink?.(p.bridgeSessionId, tp) !== true && fc?.foreign?.(p.bridgeSessionId, tp) !== true) out.bounceTrail.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: p.bridgeSessionId, running: rec.isRunning === true });
     }
     // 0.9.3: a suppressed mint is reported whatever the dating says (a link line carries no timestamp, so the foreign/stale check may call it
@@ -842,6 +844,15 @@ export function liveRelinkCandidates(ctx, o = {}) {
     if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
       const sm = suppressedMint(tp, b, fc?.signInStart, fc);
       if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
+    }
+    if (!why && idt) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
+      const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
+      const hw = hiddenNext(l, idt);
+      if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; continue; }
+      if (hw && (o.switchSweep === true || linksForgottenAllows(ctx, rec.cliSessionId, fc.signInStart ?? null))) {
+        out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext', hw, preSwitch: fc?.staleLink?.(l.bridgeSessionId, tp) === true, running: rec.isRunning === true });
+        continue;
+      }
     }
     if (!why) {
       if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
@@ -889,7 +900,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   const s = o.settings ?? RC_DEFAULTS;
   const dry = o.dryRun === true;
   const log = o.log ?? (() => {});
-  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [] };
+  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [], hidden: [], deferredSize: 0 };
   if (!dry && (s.enabled === false || s.liveRelink !== 'idle-only')) return { ...res, reason: 'disabled' };
   if (!ctx.store || !ctx.userData) return { ...res, reason: 'no-store' };
   const nowMs = () => o.now ?? ctx.now();
@@ -915,7 +926,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   const summary = (c) => ({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, why: c.why, link: c.link });
   const mark = (c, outcome) => outcomes.set(c.cliSessionId, { ...summary(c), outcome });
   Object.defineProperty(res, 'sessions', { get: () => [...outcomes.values()], enumerable: true });
-  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart });
+  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes });
   res.acct = scan.acct;
   if (!scan.acct) return { ...res, reason: 'no-account' };
   res.ran = true;
@@ -925,6 +936,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   res.undated = scan.foreignCheck.undated;
   res.undatedStale = scan.foreignCheck.undatedStale;   // links judged stale by the transcript's modified time because they could not be dated
   res.records = scan.records;
+  res.deferredSize = scan.deferredSize;   // chats whose link rows could not be read inside the hook's size cap: the waiter (no cap) does them
   res.guarded = scan.guarded;   // noHistoryBackfill links left alone because they are no gone-bounce (a clear line before them, or a history-suppression line)
   res.cutoff = scan.foreignCheck.signInStart;           // ms: links minted before it are stale; null when no switch is known (only foreign and noHistoryBackfill links count)
   // the ledger and the history are a cache of what this pass just learned (atomic, add-only): kept by every pass that may write, so a
@@ -943,6 +955,8 @@ export async function liveRelinkPass(ctx, o = {}) {
   for (const c of cands) {
     if (live.has(lc(c.cliSessionId))) {
       res.skippedLive++; mark(c, 'live');
+      // 0.13.0: an idle chat whose live CLI still holds a link that hides the history (the mark): the waiter's turn-end route stops it and repairs the file (it never stops a chat mid-turn)
+      if (c.why === 'hiddenNext' && c.hw === 'mark' && !c.running && c.cliSessionId !== o.hookCliSessionId) res.hidden.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
       // 0.5.12: an idle session whose CLI minted a gone-bounce link AFTER the switch: its random name stays until the link is cleared and the CLI restarts
       if (c.why === 'noHistoryBackfill' && !c.preSwitch && !c.running && res.cutoff != null) res.bounced.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
       continue;
@@ -968,22 +982,26 @@ export async function liveRelinkPass(ctx, o = {}) {
     for (const c of batch) {
       if (live2.has(lc(c.cliSessionId))) { res.skippedLive++; mark(c, 'live'); continue; }
       try {
-        const again = lastBridgeEntry(c.transcript);
-        if (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId) : linkReason(scan.foreignCheck, again, c.transcript) === null)) { res.stale++; mark(c, 'changed'); continue; }
+        const again = c.why === 'hiddenNext' ? lastLinkedEntry(c.transcript, { ctx }) : lastBridgeEntry(c.transcript);
+        if (c.why === 'hiddenNext' ? (!again || again.bridgeSessionId !== c.link || !hiddenNext(again, identityTarget(ctx, scan.acct))) : (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId, scan.foreignCheck.signInStart ?? null) : linkReason(scan.foreignCheck, again, c.transcript) === null))) { res.stale++; mark(c, 'changed'); continue; }
         const m2 = statSync(c.transcript).mtimeMs;
         // 0.5.12: a pre-switch link inside a switch sweep is not held to the quiet window, but a transcript written since this pass first saw it (a CLI that
         // started meanwhile, a long batch) is: left for the next pass
         if (switchSweep && c.preSwitch ? m2 !== c.seenMtime : nowMs() - m2 < quietMs) { res.quiet++; mark(c, 'quiet'); continue; }
-        mkdirSync(backupDir, { recursive: true });
-        copyFileSync(c.transcript, join(backupDir, `${c.cliSessionId}.jsonl`));
-        appendClearLine(c.transcript, c.cliSessionId);
-        appendTitleRows(c.transcript, c.cliSessionId, c.title);
+        // 0.13.0: one way for every kind: the link rows are rewritten into clear rows (backup first, the file never half written); the list of CLIs was read just above
+        const how = forgetLinks(ctx, scan.acct, { transcript: c.transcript, cliSessionId: c.cliSessionId, title: c.title, live: live2, backupDir, quietMs: 0, mode: 'auto', now: nowMs(), log,
+          noAppend: c.why === 'hiddenNext', beforeLinks: (ids) => ids.forEach((id) => scan.foreignCheck.classify(id, c.transcript)) });
+        if (how === 'changed') { res.stale++; mark(c, 'changed'); continue; }
+        if (how === 'skipped') { res.overLimit = (res.overLimit ?? 0) + 1; mark(c, 'over-limit'); continue; }
+        if (how === 'failed') { res.failed++; mark(c, 'failed'); continue; }
+        if (c.why === 'hiddenNext' && !switchSweep) { try { markLinksForgotten(ctx, c.cliSessionId, { atMs: nowMs(), signInAt: scan.foreignCheck.signInStart ?? null, why: c.hw }); } catch { /* a guard: a missing entry only allows one more clear */ } }
         if (c.why === 'suppressedMint') { try { markSuppressedCleared(ctx, c.cliSessionId, c.link, nowMs()); } catch { /* the ledger is a guard: a missing entry only allows one more clear */ } }
         written.push(c); res.cleared.push(summary(c)); mark(c, 'cleared');
       } catch (e) { res.failed++; mark(c, 'failed'); log(`rc-live: ${c.id}: relink FAILED ${e?.message ?? e}`); }
     }
     if (written.length) {
       const after = await readLive();                                    // a CLI that loaded the pointer before or after the write
+      try { scan.foreignCheck.flush(); } catch { /* a cache */ }
       if (after) for (const c of written) if (after.has(lc(c.cliSessionId))) res.raced++;
       pruneBackups(ctx, nowMs());
     }
@@ -1017,7 +1035,7 @@ export async function wakeWithRelink(ctx, o = {}) {
   const d = decideWake(ctx, o);
   const s = o.settings ?? RC_DEFAULTS;
   if ((d.act || d.reason === 'baseline') && s.liveRelink === 'idle-only') {
-    try { d.live = await liveRelinkPass(ctx, { ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s }); }
+    try { d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s }); }
     catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
   }
   return d;
