@@ -824,6 +824,7 @@ export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024 } = {}
 
 const SWITCH_DEDUPE_MS = 5 * 60 * 1000;
 const IDENTITY_WAIT_MS = 10 * 60 * 1000;
+const UNRECORDED_WAIT_MS = 10 * 60 * 1000;   // how long a sign-in the history does not show yet may hold back the start claim
 const owedFile = (ctx) => accPath(ctx, 'rc-owed.json');
 
 /** Has this app run already taken the claim for the sign-in change at `switchAt` (the same account, within 5 minutes)? */
@@ -871,8 +872,11 @@ export async function decideWake(ctx, o = {}) {
   let claimAt = null; try { claimAt = statSync(claim).mtimeMs; } catch { /* not taken */ }
   const hist = switchHistory(ctx, { rcLog: null }).list;   // the saved file only: no log is read here
   const last = hist[hist.length - 1];
-  if (last && last.acct !== lc(acct)) return { act: false, reason: 'switch-unrecorded' };   // the sign-in changed and nothing noted it yet: no claim
-  const switchAt = hist.length >= 2 && last.at > startedAt ? last.at : null;
+  // the sign-in changed and nothing noted it yet: no claim. Bounded, for the start claim only: with no claim of this app run and the run
+  // 10 minutes old, the history is taken as stale (a dead waiter) and the start goes ahead with no switch time (0.12.0 did it on any start)
+  const unrecorded = !!last && last.acct !== lc(acct);
+  if (unrecorded && (claimAt !== null || now - startedAt < UNRECORDED_WAIT_MS)) return { act: false, reason: 'switch-unrecorded' };
+  const switchAt = !unrecorded && hist.length >= 2 && last.at > startedAt ? last.at : null;
   const prefix = String(acct).slice(0, 8);
   let kind;
   if (claimAt === null) kind = 'start';

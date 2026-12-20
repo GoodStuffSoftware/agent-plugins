@@ -125,7 +125,7 @@ test('L4b the app starts between two relinks: the done one stays done, the rest 
   const before2 = readFileSync(tp2, 'utf8');
   let calls = 0;
   const lines = [];
-  const r = await rcLogonStep(w.ctx, { projects: w.projects, readApp: () => STOPPED, stopped: () => ++calls <= 3, log: (l) => lines.push(l) });
+  const r = await rcLogonStep(w.ctx, { projects: w.projects, readApp: () => STOPPED, stopped: () => ++calls <= 3, log: (l) => lines.push(l) }); // 0.13.0: three looks stay true (before the run, before the first chat, again right before its write); the second chat's look fails
   assert.equal(r.res.status, 'partial');
   assert.equal(r.res.relinked, 1);
   assert.equal(lastLine(w.tp).bridgeSessionId, '', 'the first session was relinked whole');
