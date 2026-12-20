@@ -1,0 +1,191 @@
+/**
+ * rc-repair, 0.13.0 stage 1: hidden history. The repair rewrites every link row into a clear row (links 'force'), settles the title rows, remembers the clear
+ * (rc-links.json linksForgotten), reports link rows in the dry run, calls the owed-list seam after a stop, and never stops a CLI that has work in the
+ * background (rcbusy.mjs). Synthetic stores and transcripts; the process lists and the stopper are injected.
+ */
+import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test.mjs)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
+import { rcRepair, runTurnEnd, serveTurnEndRequest, writeTurnEndRequest, turnEndFile, noteOwedAfterRepair } from '../lib/accounts/rcrepair.mjs';
+import { readLedger } from '../lib/accounts/rclinks.mjs';
+import { parseTree } from '../lib/accounts/rcbusy.mjs';
+
+const ME = '00000000-0000-4000-8000-0000000000a1';
+const ORG = uuid('f', 1);
+const NOW = Date.parse('2026-11-18T15:00:00Z');
+const cli = (n) => uuid('d', n);
+const keyOf = (n) => `C:\\synthetic\\project-${n}`.replace(/[^a-zA-Z0-9]/g, '-');
+const HEALTHY = { ownerAccountUuid: ME, ownerOrganizationUuid: ORG };
+const link = (n, id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), lastSequenceNum: 3, bridgeSessionId: id, ...extra });
+const clear = (n) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: '', lastSequenceNum: 0 });
+const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');
+
+function world() {
+  const r = makeRoot('replinks');
+  writeFileSync(join(r.userData, 'config.json'), JSON.stringify({ lastKnownAccountUuid: ME }));
+  const projects = join(r.root, 'projects'); mkdirSync(projects, { recursive: true });
+  const folder = addFolder(r.store, ME, ORG);
+  r.ctx.platform = 'win32'; r.ctx.setNow(NOW);
+  return { ...r, projects, folder };
+}
+/** A session whose transcript holds `rows` (strings) between a user and an assistant row. */
+function session(w, n, rows, rec = {}) {
+  putRecord(w.folder.path, n, { title: `Session ${n}`, cliSessionId: cli(n), cwd: `C:\\synthetic\\project-${n}`, ...rec });
+  mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
+  const tp = join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
+  writeFileSync(tp, [JSON.stringify({ type: 'user', message: 'hi' }), ...rows, JSON.stringify({ type: 'assistant', message: 'yo' })].join('\n') + '\n');
+  return tp;
+}
+function procs(initial) {
+  const st = { list: initial, stopped: [], order: [] };
+  return {
+    st,
+    listProcs: async () => st.list.map((p) => ({ ...p })),
+    stopPids: (pids) => { st.order.push('stop'); st.stopped.push(...pids); st.list = st.list.filter((p) => !pids.includes(p.pid)); return pids; },
+  };
+}
+const proc = (pid, n) => ({ pid, ids: [cli(n)], resume: [cli(n)] });
+const run = (w, id, o = {}) => rcRepair(w.ctx, { id, projects: w.projects, ...o });
+const backups = (w) => { const root = join(w.acc, 'rc-restore', 'backup'); return existsSync(root) ? readdirSync(root) : []; };
+/** A process tree text: claude pid 10 for chat 1, plus [pid, ppid, name, cmd] rows. */
+const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${cli(1)}`], ...rows].map(([pid, ppid, name, cmd]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}`).join('\n') + '\nok-end\n');
+
+test('L1 a link with no owner (hidden next) is stale on its own; a healthy owned link is not; the last row may be a clear row', async () => {
+  const w = world();
+  const noOwner = session(w, 1, [link(1, 'cse_a')]);
+  const owned = session(w, 2, [link(2, 'cse_b', HEALTHY)]);
+  const earlierMark = session(w, 3, [link(3, 'cse_c', { noHistoryBackfill: true, ...HEALTHY }), clear(3)]);   // a clear row came after: the CLI skips it, so the mark still shows
+  const p = procs([]);
+  const o = { listProcs: p.listProcs, stopPids: p.stopPids };
+  assert.equal((await run(w, cli(2), o)).reason, 'not-stale');
+  const a = await run(w, cli(1), o);
+  assert.equal(a.status, 'cleared'); assert.match(a.text, /1 link row/);
+  assert.ok(!readFileSync(noOwner, 'utf8').includes('cse_a'));
+  const c = await run(w, cli(3), o);
+  assert.equal(c.status, 'cleared', JSON.stringify(c));
+  assert.ok(!readFileSync(earlierMark, 'utf8').includes('cse_c'), 'the earlier id row is gone');
+  assert.ok(readFileSync(owned, 'utf8').includes('cse_b'), 'the owned chat was left alone');
+});
+
+test('L2 every link row becomes a clear row in place, nothing is appended, the title rows follow, the mtime is not moved up by more than 2 s, one backup', async () => {
+  const w = world();
+  const tp = session(w, 1, [link(1, 'cse_old1', HEALTHY), JSON.stringify({ type: 'user', message: 'again' }), link(1, 'cse_old2', { noHistoryBackfill: true })]);
+  const before = readFileSync(tp, 'utf8');
+  const t0 = statSync(tp).mtimeMs;
+  const p = procs([]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids });
+  assert.equal(r.status, 'cleared'); assert.equal(r.linkRows, 2);
+  const now = readFileSync(tp, 'utf8');
+  assert.equal(noTitle(now), before.replace(link(1, 'cse_old1', HEALTHY), clear(1)).replace(link(1, 'cse_old2', { noHistoryBackfill: true }), clear(1)));
+  assert.match(now, /"type":"custom-title"[^\n]*Session 1/);
+  assert.ok(statSync(tp).mtimeMs - t0 <= 2500, 'the title rows did not move the mtime up');
+  assert.equal(backups(w).length, 1);
+  assert.equal(readFileSync(join(w.acc, 'rc-restore', 'backup', backups(w)[0], `${cli(1)}.jsonl`), 'utf8'), before);
+});
+
+test('L3 the clear is remembered per sign-in (linksForgotten), so the live pass does not repeat it', async () => {
+  const w = world(); session(w, 1, [link(1, 'cse_a')]);
+  const p = procs([]);
+  await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids });
+  const e = readLedger(w.ctx).linksForgotten?.[cli(1)];
+  assert.ok(e, 'an entry'); assert.equal(e.why, 'no-owner'); assert.equal(e.at, new Date(NOW).toISOString());
+  assert.ok('signInAt' in e);
+});
+
+test('L4 --dry-run reports the link rows it would rewrite and writes nothing (no backup, no ledger entry, no title rows)', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a'), link(1, 'cse_b', { noHistoryBackfill: true })]);
+  const before = readFileSync(tp, 'utf8'); const m = statSync(tp).mtimeMs;
+  const p = procs([proc(4242, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, dryRun: true });
+  assert.equal(r.status, 'dry-run'); assert.equal(r.linkRows, 2); assert.match(r.text, /rewrite 2 link row/);
+  assert.equal(readFileSync(tp, 'utf8'), before); assert.equal(statSync(tp).mtimeMs, m);
+  assert.deepEqual(backups(w), []); assert.equal(readLedger(w.ctx).linksForgotten?.[cli(1)], undefined);
+  assert.deepEqual(p.st.stopped, []);
+});
+
+test('L5 with no identity target the old way stays: one clear row appended', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const before = readFileSync(tp, 'utf8');
+  const p = procs([]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, identity: false });
+  assert.equal(r.status, 'cleared'); assert.equal(r.linkRows, 0);
+  assert.equal(noTitle(readFileSync(tp, 'utf8')), before + clear(1) + '\n');
+  assert.equal(readLedger(w.ctx).linksForgotten?.[cli(1)], undefined, 'nothing was forgotten by a plain append');
+});
+
+test('L6 noteOwedAfterRepair(ctx, cli) is a no-op seam, called after a repair that stopped a process (and only then)', async () => {
+  const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]); session(w, 2, [link(2, 'cse_b', { noHistoryBackfill: true })]);
+  assert.equal(noteOwedAfterRepair(w.ctx, cli(1)), undefined);
+  const calls = [];
+  const p = procs([proc(4242, 1)]);
+  const a = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, noteOwed: (ctx, c) => calls.push([ctx === w.ctx, c]) });
+  assert.equal(a.status, 'cleared'); assert.deepEqual(calls, [[true, cli(1)]]);
+  const b = await run(w, cli(2), { listProcs: p.listProcs, stopPids: p.stopPids, noteOwed: (ctx, c) => calls.push([ctx === w.ctx, c]) });
+  assert.equal(b.status, 'cleared'); assert.equal(calls.length, 1, 'no process was stopped: not owed');
+  // a throwing seam never fails the repair
+  session(w, 3, [link(3, 'cse_c', { noHistoryBackfill: true })]);
+  const p3 = procs([proc(4343, 3)]);
+  assert.equal((await run(w, cli(3), { listProcs: p3.listProcs, stopPids: p3.stopPids, stopCli: true, noteOwed: () => { throw new Error('x'); } })).status, 'cleared');
+});
+
+test('L7 a CLI with a shell below it is not stopped: busy-background, nothing written, no backup, asked right before the stop', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]); const before = readFileSync(tp, 'utf8');
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, listTree: async () => tree([11, 10, 'bash.exe', 'bash -c "npm run dev"']) });
+  assert.equal(r.reason, 'busy-background'); assert.equal(r.ok, false); assert.equal(r.busy, 'child-process');
+  assert.deepEqual(p.st.stopped, []); assert.equal(readFileSync(tp, 'utf8'), before); assert.deepEqual(backups(w), []);
+  assert.equal(readLedger(w.ctx).linksForgotten?.[cli(1)], undefined);
+});
+
+test('L8 an unknown tree is busy too (no stop, no write); an idle one stops; the guard is asked once, fresh, after the lock and before the stop; a chat with no CLI asks nothing', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]); const before = readFileSync(tp, 'utf8');
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, listTree: async () => null });
+  assert.equal(r.reason, 'busy-background'); assert.equal(r.busy, 'unknown-processes'); assert.deepEqual(p.st.stopped, []); assert.equal(readFileSync(tp, 'utf8'), before);
+  const seen = [];
+  const busyGuard = { check: async (chat, c) => { seen.push({ chat, c }); p.st.order.push('check'); return { busy: false, reason: null }; } };
+  const ok = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+  assert.equal(ok.status, 'cleared');
+  assert.deepEqual(p.st.order, ['check', 'stop'], 'asked, then stopped');
+  assert.equal(seen.length, 1); assert.equal(seen[0].c.fresh, true); assert.equal(seen[0].c.ownTurnEnd, false);
+  assert.deepEqual(seen[0].chat, { cliSessionId: cli(1), transcript: tp });
+  // no CLI running: nothing to stop, nothing to ask
+  session(w, 2, [link(2, 'cse_b', { noHistoryBackfill: true })]);
+  seen.length = 0;
+  assert.equal((await run(w, cli(2), { listProcs: p.listProcs, stopPids: p.stopPids, busyGuard })).status, 'cleared');
+  assert.equal(seen.length, 0);
+});
+
+test('L9 the guard also covers the transcript: an open tool call (a question waits) refuses the stop', async () => {
+  const w = world();
+  const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true }), JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'q1', name: 'AskUserQuestion', input: {} }] } })]);
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true });
+  assert.equal(r.reason, 'busy-background'); assert.equal(r.busy, 'open-tool-use'); assert.deepEqual(p.st.stopped, []);
+  assert.ok(readFileSync(tp, 'utf8').includes('cse_a'));
+});
+
+test('L10 the Stop hook\'s helper (ownTurnEnd) does not count the chat\'s own hook processes; the waiter\'s serve does; the refusal keeps the request', async () => {
+  const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\u\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook'];
+  const mk = (extra = {}) => { const p = procs([proc(10, 1)]); return { p, o: { cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, listTree: async () => tree(hook), sleep: async () => {}, ...extra } }; };
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: `local_${uuid('c', 1)}`, now: NOW });
+  const a = mk();
+  const rw = await serveTurnEndRequest(w.ctx, cli(1), { ...a.o, quietMs: 0 });   // the waiter: the hook process counts
+  assert.equal(rw.result.reason, 'busy-background'); assert.equal(rw.kept, true); assert.ok(existsSync(turnEndFile(w.ctx, cli(1))), 'the request stays for the next try');
+  assert.deepEqual(a.p.st.stopped, []);
+  const b = mk();
+  const rh = await runTurnEnd(w.ctx, b.o);   // the chat's own turn end: its own hook is not background work
+  assert.equal(rh.result.status, 'cleared', JSON.stringify(rh.result)); assert.deepEqual(b.p.st.stopped, [10]);
+  assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
+});
+
+test('L11 an injected process list is the whole tree: no PowerShell listing is started (a non-Windows platform would make the real one unknown, so busy)', async () => {
+  const w = world(); w.ctx.platform = 'linux'; session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, platform: 'linux' });
+  assert.equal(r.status, 'cleared', JSON.stringify(r)); assert.deepEqual(p.st.stopped, [10]);
+});

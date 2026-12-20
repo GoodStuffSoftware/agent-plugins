@@ -20,12 +20,13 @@ import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
 import { readSignedIn } from './appstate.mjs';
-import { accountRecords, bySession, eligible, hasHistorySuppression, findTranscript, lastBridgeEntry, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS, isGoneBounce, suppressedMint, suppressedClearable } from './rcrestore.mjs';
-import { makeForeign, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
+import { accountRecords, bySession, eligible, hasHistorySuppression, findTranscript, lastBridgeEntry, lastLinkedEntry, hiddenNext, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS, isGoneBounce, suppressedMint, suppressedClearable } from './rcrestore.mjs';
+import { makeForeign, markLinksForgotten, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
 import { liveCliProcs, stopPids as realStopPids } from './proc.mjs';
 import { launchViaHelper } from './launcher.mjs';
-import { identityTarget, rewriteTranscript, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { identityTarget, rewriteTranscript, settleTitle, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
+import { makeBusyGuard, treeFromProcs } from './rcbusy.mjs';
 import { pendingCount, dropPending, readPending } from './identity-pending.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -86,7 +87,14 @@ export async function rcRepair(ctx, o = {}) {
   const entry = lastBridgeEntry(transcript);
   // stale: noHistoryBackfill, minted under another account, or minted before this sign-in began (read only: nothing is kept). An explicit
   // repair does not apply the automatic passes' gone-bounce guard (isGoneBounce): the user asked for this session.
-  const reason = entry?.bridgeSessionId ? linkReason(makeForeign(ctx, acct, { rcLog: o.rcLog }), entry, transcript, { guard: false }) : null;
+  const fc = makeForeign(ctx, acct, { rcLog: o.rcLog });
+  const linkWhy = entry?.bridgeSessionId ? linkReason(fc, entry, transcript, { guard: false }) : null;
+  // 0.13.0: also stale when the next link would start with the history hidden (the mark, no owner, another owner): judged on the last row WITH an id, because
+  // a clear row appended after it never helped (the CLI skips clear rows). 0.9.5: the transcript's credential_org rows must name the loaded account too.
+  const idTarget = o.identity === false ? null : identityTarget(ctx, acct);
+  const linked = entry?.bridgeSessionId ? entry : (idTarget ? lastLinkedEntry(transcript, { ctx }) : null);
+  const hid = hiddenNext(linked, idTarget);
+  const reason = linkWhy ?? (hid ? `hidden history (${hid})` : null);
   const stale = reason !== null;
   if (!stale && o.force !== true) {
     const why = !entry ? 'has no link line' : !entry.bridgeSessionId ? 'is already cleared' : 'is healthy (not noHistoryBackfill, not minted before this sign-in)';
@@ -111,23 +119,27 @@ export async function rcRepair(ctx, o = {}) {
   if (live.length && toStop.length < live.length) {
     return refuse('cli-not-stoppable', `A CLI for that conversation (pid ${live.filter((p) => !p.resume.includes(cli)).map((p) => p.pid).join(', ')}) does not name it with --resume, so it is not stopped here. Nothing was changed.`, { ...base, pids: live.map((p) => p.pid) });
   }
-  // 0.9.5: the transcript's credential_org rows must name the loaded account, or the restarted CLI mints a link without history
-  const idTarget = o.identity === false ? null : identityTarget(ctx, acct);
   if (o.dryRun) {
-    const idDry = idTarget ? rewriteTranscript(transcript, idTarget, { apply: false }) : null;
-    const idRows = idDry?.rows ?? 0; const hsRows = idDry?.hs ?? 0;
-    return { ok: true, status: 'dry-run', ...base, identityRows: idRows, historySuppressionRows: hsRows, link: entry?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
-      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and append the clear line (last link ${entry?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).${idRows ? ` ${idRows} identity row(s) would be rewritten to the loaded account.` : ''}${hsRows ? ` ${hsRows} history-suppression row(s) would be deleted.` : ''}` };
+    const idDry = idTarget ? rewriteTranscript(transcript, idTarget, { apply: false, links: 'force' }) : null;
+    const idRows = idDry?.rows ?? 0; const hsRows = idDry?.hs ?? 0; const linkRows = idDry?.links ?? 0;
+    return { ok: true, status: 'dry-run', ...base, identityRows: idRows, historySuppressionRows: hsRows, linkRows, link: entry?.bridgeSessionId ?? linked?.bridgeSessionId ?? null, why: reason, wouldStop: toStop, wouldClear: true, forced: !stale,
+      text: `Dry run: would ${toStop.length ? `stop pid ${toStop.join(', ')}, ` : ''}back up the transcript and ${linkRows ? `rewrite ${linkRows} link row(s) into clear rows` : 'append the clear line'} (last link ${entry?.bridgeSessionId || linked?.bridgeSessionId || '(none)'}${stale ? `, ${reason}` : ', forced'}).${idRows ? ` ${idRows} identity row(s) would be rewritten to the loaded account.` : ''}${hsRows ? ` ${hsRows} history-suppression row(s) would be deleted.` : ''}` };
   }
 
   // the lock is taken before the stop, so a held lock leaves the CLI running; a stop is always reported, whatever follows
   let result = null;
   let stopped = [];
+  // 0.13.0: the busy guard; with an injected process list the tree is that list (claude pids only, no children), so a test never starts PowerShell
+  const guard = o.busyGuard ?? makeBusyGuard(ctx, { listTree: o.listTree ?? (o.listProcs ? async () => treeFromProcs(procs) : undefined), now: nowMs, platform: o.platform ?? ctx.platform });
   const lock = await withAccountsLock(ctx, async () => {
     try {
       const g2 = resolveSession(ctx, acct, o.id);
       if (g2?.rec.isRunning === true) { result = refuse('mid-turn', 'That session became active meanwhile. Nothing was changed.', base); return; }
       if (live.length) {
+        // 0.13.0 (A4): never stop a CLI that has work in the background (a shell, a helper, a waiting question); asked again right here, after the lock, with a fresh listing.
+        // "Cannot tell" is busy. The request stays (RETRY_REASONS): the next turn end or the waiter asks again.
+        const b = await guard.check({ cliSessionId: cli, transcript }, { ownTurnEnd: o.ownTurnEnd === true, fresh: true });
+        if (b.busy) { result = refuse('busy-background', `That session still has work in the background (${b.reason}${b.detail ? `: ${b.detail}` : ''}), or that cannot be told. The CLI was not stopped and nothing was written.`, { ...base, busy: b.reason }); return; }
         stopped = stopFn(toStop) ?? [];
         procs = await list();
         if (procs == null) { result = refuse('unknown-processes', `The process list could not be read after stopping the CLI (stopped pid ${stopped.join(', ') || 'none'}). Nothing was written.`, { ...base, stopped }); return; }
@@ -143,25 +155,38 @@ export async function rcRepair(ctx, o = {}) {
       // the backup above already holds the original, so the rewrite takes none (backupDir null); the CLI is stopped, so live is an empty set
       let identity = null;
       if (idTarget) {
-        identity = rewriteTranscript(transcript, idTarget, { apply: true, live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, ...(o.writeSeams ?? {}) });
+        // 0.13.0: links 'force': every link row becomes a clear row (the CLI skips clear rows when it looks for the last link, so an appended one never helped); the ids that leave are dated first
+        identity = rewriteTranscript(transcript, idTarget, { apply: true, links: 'force', live: new Set(), backupDir: null, quietMs: 0, ctx, now: nowMs(), log, beforeLinks: (ids) => ids.forEach((x) => fc.classify(x, transcript)), ...(o.writeSeams ?? {}) });
         if (identity.status === 'aborted' || identity.status === 'error') { result = refuse('identity-failed', `The identity rewrite failed (${identity.reason ?? identity.status})${stopped.length ? `; the CLI was already stopped, pid ${stopped.join(', ')}` : ''}. ${identity.damaged ? `THE TRANSCRIPT MAY BE TRUNCATED: the finished copy is ${identity.tmp}, the original is in ${dir}.` : 'Nothing else was written; run it again.'}`, { ...base, stopped, backup }); return; }
       }
       if (identity && (identity.status === 'changed' || identity.status === 'unchanged')) dropPending(ctx, transcript);   // 0.9.7: fixed here, so the pending list no longer owes it
       const identityRows = identity?.status === 'changed' ? identity.rows : 0;
       const hsRows = identity?.status === 'changed' ? (identity.hs ?? 0) : 0;
-      appendClearLine(transcript, cli);
-      appendTitleRows(transcript, cli, rec.title);   // 0.9.10: order is rewrite, clear, title rows; the next mint reads the title from the tail
+      const linkRows = identity?.status === 'changed' ? (identity.links ?? 0) : 0;
+      if (linkRows > 0) {
+        settleTitle(transcript, cli, rec.title, ctx);   // the link rows are clear rows now: only the title rows go in the tail (the mtime is put back)
+        try { fc.flush(); } catch { /* dating the ids is a nicety */ }
+        try { markLinksForgotten(ctx, cli, { atMs: nowMs(), signInAt: fc.signInStart ?? null, why: hid ?? 'repair' }); } catch { /* a guard: a missing entry only allows one more clear */ }
+      } else {
+        appendClearLine(transcript, cli);
+        appendTitleRows(transcript, cli, rec.title);   // 0.9.10: order is rewrite, clear, title rows; the next mint reads the title from the tail
+      }
       try { pruneBackups(ctx, nowMs()); } catch { /* best effort */ }
       log(`rc-repair: ${rec.sessionId}: cleared ${entry?.bridgeSessionId ?? '(none)'}; stopped ${stopped.length ? stopped.join(',') : 'none'}; backup ${dir}`);
-      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, writePath: identity?.writePath ?? null,
-        text: `Cleared the link ${entry?.bridgeSessionId || '(none)'}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}${hsRows ? `; ${hsRows} history-suppression row(s) deleted` : ''}${identity?.writePath === 'in-place' ? ' (written in place after the rename was refused)' : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
+      result = { ok: true, status: 'cleared', ...base, link: entry?.bridgeSessionId ?? null, stopped, backup, identityRows, historySuppressionRows: hsRows, linkRows, writePath: identity?.writePath ?? null,
+        text: `Cleared the link ${entry?.bridgeSessionId || linked?.bridgeSessionId || '(none)'}${linkRows ? ` (${linkRows} link row(s) rewritten into clear rows)` : ''}${stopped.length ? ` after stopping pid ${stopped.join(', ')}` : ''}${identityRows ? `; ${identityRows} identity row(s) rewritten to the loaded account` : ''}${hsRows ? `; ${hsRows} history-suppression row(s) deleted` : ''}${identity?.writePath === 'in-place' ? ' (written in place after the rename was refused)' : ''}; backup ${backup}. Next: wake the session and turn Remote Control on, then run rc-repair --verify.` };
     } catch (err) {
       result = refuse('failed', `The repair failed: ${String(err?.message ?? err).slice(0, 200)}${stopped.length ? ` (the CLI was already stopped, pid ${stopped.join(', ')})` : ''}.`, { ...base, stopped });
     }
   });
   if (!lock.ok) return refuse('locked', 'Another accounts pass holds the lock. Nothing was written; run it again.', { ...base, stopped });
+  // 0.13.0: a repair that stopped a process leaves the chat without a CLI, whether or not the write then succeeded: it is owed a wake (the owed list, stage 2, hooks in here). Never throws.
+  if (stopped.length) { try { (o.noteOwed ?? noteOwedAfterRepair)(ctx, cli); } catch { /* the owed list is a help, not part of the repair */ } }
   return result;
 }
+
+/** The seam for the owed list (stage 2): called after a repair that stopped a process, with the chat's CLI session id. A no-op until the owed list exists. */
+export function noteOwedAfterRepair(ctx, cli) { void ctx; void cli; }
 
 /* ------------------------------------------------------------------ relink at the end of the session's own turn (0.5.10) */
 
@@ -225,7 +250,7 @@ export function turnEndHook(ctx, input, o = {}) {
 }
 
 /** Refusals that leave the request in place, so the next Stop hook tries again (bounded by TURN_END_MAX_LAUNCHES). */
-const RETRY_REASONS = new Set(['locked', 'unknown-processes', 'cli-still-live', 'failed', 'changed', 'mid-turn']);
+const RETRY_REASONS = new Set(['locked', 'unknown-processes', 'cli-still-live', 'failed', 'changed', 'mid-turn', 'busy-background']);
 
 /**
  * The helper: wait, then the existing `--stop-cli` repair for the request's conversation, then delete the request. A mid-turn refusal (the
@@ -249,7 +274,8 @@ export async function runTurnEnd(ctx, o = {}) {
   let r = null; let lockWaited = 0; let lockTries = 0; let backoff = 1000;
   for (;;) {
     for (let i = 0; i < Math.max(1, o.midTurnTries ?? 5); i++) {
-      r = await rcRepair(ctx, { ...seams, id, stopCli: true, force: req.force === true, log });
+      // 0.13.0: ownTurnEnd (default: the Stop hook's helper): the chat's own short-lived hook processes are not background work; the waiter's serve passes false
+      r = await rcRepair(ctx, { ...seams, ownTurnEnd: o.ownTurnEnd ?? true, id, stopCli: true, force: req.force === true, log });
       if (r.reason !== 'mid-turn') break;
       await sleep(o.delayMs ?? TURN_END_DELAY_MS);
     }
@@ -307,7 +333,7 @@ export function dueTurnEndRequests(ctx, o = {}) {
  * helper starts (the accounts lock serializes them). Bounded by TURN_END_MAX_AGE_MS, 3 hook launches and TURN_END_WAITER_MAX_TRIES: accepted.
  */
 export async function serveTurnEndRequest(ctx, id, o = {}) {
-  const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });
+  const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ownTurnEnd: false, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });   // 0.13.0: the waiter is not the chat's own turn end
   try {
     if (r.kept && r.result?.reason !== 'mid-turn') {
       const req = readJson(turnEndFile(ctx, id), null);

@@ -426,7 +426,7 @@ test('T6 the helper waits, stops that session\'s CLI, clears the link after a ba
   assert.equal(r.result.status, 'cleared');
   assert.deepEqual(waits[0], 2000, 'it waits about 2 s first');
   assert.deepEqual(p.st.stopped, [111], 'only that session\'s CLI');
-  assert.equal(noTitle(readFileSync(tp, "utf8").slice(before.length)), `${CLEAR(cli(1))}\n`);
+  { const now = noTitle(readFileSync(tp, "utf8")); assert.ok(now.includes(CLEAR(cli(1))) && !now.includes("cse_"), "0.13.0: the link row became the clear row in place"); }
   assert.equal(backups(w).length, 1);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.ok(logs.some((l) => /cleared/.test(l)), logs.join('\n'));
@@ -515,8 +515,8 @@ test('T11 two helpers end at once and contend for the accounts lock: the one ref
   assert.equal(b.result.status, 'cleared', JSON.stringify(b.result));
   assert.ok(logs.some((l) => /the accounts lock was busy/.test(l)), logs.join('\n'));
   assert.ok(waits.includes(1000), `a lock retry waited with the first backoff: ${waits}`);
-  assert.equal(noTitle(readFileSync(t1, "utf8").slice(b1.length)), `${CLEAR(cli(1))}\n`);
-  assert.equal(noTitle(readFileSync(t2, "utf8").slice(b2.length)), `${CLEAR(cli(2))}\n`);
+  { const n1 = noTitle(readFileSync(t1, "utf8")); assert.ok(n1.includes(CLEAR(cli(1))) && !n1.includes("cse_"), "0.13.0: rewritten in place"); }
+  { const n2 = noTitle(readFileSync(t2, "utf8")); assert.ok(n2.includes(CLEAR(cli(2))) && !n2.includes("cse_"), "0.13.0: rewritten in place"); }
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(2))), false);
 });
