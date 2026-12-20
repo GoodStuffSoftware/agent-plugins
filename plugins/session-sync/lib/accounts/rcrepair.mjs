@@ -362,6 +362,8 @@ export const TURN_END_LOCK_WAIT_MS = 90 * 1000;
 export const TURN_END_WAITER_MAX_TRIES = 5;
 /** The waiter looks at a kept request again no sooner than this after its own try (the waiter keeps the time in memory). */
 export const TURN_END_WAITER_GAP_MS = 2 * 60 * 1000;
+/** 0.13.0 (review R5): a request whose chat still had work in the background (or whose turn began in the gap) is not a try, but each such look lists the processes, so it is not due again for this long (kept in the request: `busyAt`). */
+export const TURN_END_BUSY_GAP_MS = 10 * 60 * 1000;
 
 /**
  * 0.5.20: the requests the waiter may serve now. A request that is kept (its helper was refused, or no turn of that session ended since it
@@ -382,6 +384,7 @@ export function dueTurnEndRequests(ctx, o = {}) {
       if (!(now - req.at < TURN_END_MAX_AGE_MS)) { removeTurnEndRequest(ctx, id); continue; }
       if ((req.waiterTries ?? 0) >= TURN_END_WAITER_MAX_TRIES) continue;
       if (now - (req.launchedAt ?? 0) < TURN_END_GAP_MS) continue;
+      if (Number.isFinite(req.busyAt) && now - req.busyAt < TURN_END_BUSY_GAP_MS) continue;   // asked a moment ago: still busy then
       due.push({ id, at: req.at });
     }
   } catch { /* no folder: nothing is queued */ }
@@ -400,9 +403,13 @@ export function dueTurnEndRequests(ctx, o = {}) {
 export async function serveTurnEndRequest(ctx, id, o = {}) {
   const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ownTurnEnd: false, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });   // 0.13.0: the waiter is not the chat's own turn end
   try {
+    // a refusal for work in the background (busy-background) or a turn that began meanwhile (mid-turn) is no try; the first one is spaced by busyAt (a mid-turn look lists nothing: its own Stop hook serves it)
     if (r.kept && r.result?.reason !== 'mid-turn') {
       const req = readJson(turnEndFile(ctx, id), null);
-      if (req && req.cliSessionId === String(id).toLowerCase()) writeJsonAtomic(turnEndFile(ctx, id), { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+      if (req && req.cliSessionId === String(id).toLowerCase()) {
+        const busy = r.result?.reason === 'busy-background';
+        writeJsonAtomic(turnEndFile(ctx, id), busy ? { ...req, busyAt: o.now ?? ctx.now() } : { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+      }
     }
   } catch { /* the count is a bound, not a promise */ }
   return r;

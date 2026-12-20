@@ -307,3 +307,38 @@ test('P1c a transcript that shrank, or cannot be read, between the two reads can
   const r2 = await run(w2, cli(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true, busyGuard: guardDuring(p2, async () => { rmSync(tp2); }) });
   assert.equal(r2.reason, 'mid-turn'); assert.deepEqual(p2.st.stopped, []);
 });
+
+/* ---------------------------------------------------------------- 0.13.0 review R5: a busy chat does not use up the waiter's tries */
+
+test('R5 busy-background and a turn that began in the gap are not waiter tries: the request stays due until it expires, no sooner than the busy gap apart; another refusal still counts', async () => {
+  const { dueTurnEndRequests, serveTurnEndRequest: serve, TURN_END_BUSY_GAP_MS, TURN_END_WAITER_MAX_TRIES, TURN_END_MAX_AGE_MS } = await import('../lib/accounts/rcrepair.mjs');
+  const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const o = (extra = {}) => ({ cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, listTree: async () => tree([11, 10, 'bash.exe', 'bash -c "npm run dev"']), sleep: async () => {}, quietMs: 0, ...extra });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: `local_${uuid('c', 1)}`, now: NOW });
+  const tries = () => JSON.parse(readFileSync(turnEndFile(w.ctx, cli(1)), 'utf8')).waiterTries ?? 0;
+  let t = NOW;
+  for (let i = 0; i < TURN_END_WAITER_MAX_TRIES + 3; i++) {
+    t += TURN_END_BUSY_GAP_MS;
+    w.ctx.setNow(t);
+    assert.deepEqual(dueTurnEndRequests(w.ctx), [cli(1)], `due again on round ${i}`);
+    const r = await serve(w.ctx, cli(1), o());
+    assert.equal(r.result.reason, 'busy-background'); assert.equal(r.kept, true);
+    assert.equal(tries(), 0, 'not a try');
+    // right after a busy look it is not due: the waiter does not list processes for it on every poll
+    w.ctx.setNow(t + 60_000);
+    assert.deepEqual(dueTurnEndRequests(w.ctx), [], 'spaced');
+  }
+  // a turn that began in the gap is not a try either
+  t += TURN_END_BUSY_GAP_MS; w.ctx.setNow(t);
+  const appendUser = { check: async () => { appendFileSync(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), `${JSON.stringify({ type: 'user', message: 'again' })}\n`); return { busy: false, reason: null }; } };
+  const m = await serve(w.ctx, cli(1), o({ busyGuard: appendUser }));
+  assert.equal(m.result.reason, 'mid-turn'); assert.equal(tries(), 0);
+  // another kept refusal (the process list cannot be read) is a try
+  t += TURN_END_BUSY_GAP_MS; w.ctx.setNow(t);
+  const u = await serve(w.ctx, cli(1), o({ listProcs: async () => null }));
+  assert.equal(u.result.reason, 'unknown-processes'); assert.equal(tries(), 1);
+  // the request expires as before
+  w.ctx.setNow(NOW + TURN_END_MAX_AGE_MS + 1);
+  assert.deepEqual(dueTurnEndRequests(w.ctx), []); assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
+});
