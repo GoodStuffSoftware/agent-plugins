@@ -15,7 +15,7 @@
  *
  * Test seams: o.listProcs (async () => [{pid, ids, resume}] | null), o.stopPids ((pids) => any), o.acct, o.projects, o.now, o.rcLog.
  */
-import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
@@ -33,6 +33,43 @@ import { pendingCount, dropPending, readPending } from './identity-pending.mjs';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const refuse = (reason, text, extra = {}) => ({ ok: false, status: 'refused', reason, text, ...extra });
+
+/** The refusal text of a turn that began while the repair was waiting (the same wherever it is noticed). */
+const BECAME_ACTIVE = 'That session became active meanwhile. Nothing was changed.';
+
+/** Size and mtime of the transcript now, or null when it cannot be read. */
+function noteTranscript(file) { try { const st = statSync(file); return { size: st.size, mtimeMs: st.mtimeMs }; } catch { return null; } }
+
+const CONVERSATION_ROWS = new Set(['user', 'assistant', 'queue-operation']);
+const APPENDED_MAX = 4 * 1024 * 1024;
+/**
+ * 0.13.0 (review P1): was a conversation row (user, assistant, queued prompt) appended to the transcript since `before` (noteTranscript)? Rows the CLI or its hooks write at a turn end
+ * (system, custom-title, agent-name, last-prompt, bridge-session, mode, file-history-snapshot, attachment, ...) are bookkeeping and do not count. Anything that cannot be judged counts as
+ * a turn: no earlier note, a file that shrank or cannot be read, a row cut off at the end, a row that does not parse, more than APPENDED_MAX appended. Synchronous and short.
+ */
+function conversationSince(file, before) {
+  if (!before) return true;
+  let fd = -1;
+  try {
+    const size = statSync(file).size;
+    if (size === before.size) return false;      // nothing was appended (a touched mtime alone is no turn)
+    if (size < before.size || size - before.size > APPENDED_MAX) return true;
+    fd = openSync(file, 'r');
+    const buf = Buffer.alloc(size - before.size + (before.size > 0 ? 1 : 0));
+    let got = 0;
+    while (got < buf.length) { const n = readSync(fd, buf, got, buf.length - got, (before.size > 0 ? before.size - 1 : 0) + got); if (n <= 0) break; got += n; }
+    if (got < buf.length) return true;
+    let text = buf.toString('utf8');
+    if (before.size > 0) { if (text[0] !== '\n') return true; text = text.slice(1); }   // the file ended inside a row when it was noted
+    if (!text.endsWith('\n')) return true;                                    // the last appended row is not finished
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { return true; }
+      if (!o || typeof o !== 'object' || CONVERSATION_ROWS.has(o.type)) return true;
+    }
+    return false;
+  } catch { return true; } finally { if (fd >= 0) { try { closeSync(fd); } catch { /* done */ } } }
+}
 
 /** The record (newest copy) of a local session id (`local_<uuid>`) or a CLI session id, or null. */
 export function resolveSession(ctx, acct, id) {
@@ -135,12 +172,16 @@ export async function rcRepair(ctx, o = {}) {
   const lock = await withAccountsLock(ctx, async () => {
     try {
       const g2 = resolveSession(ctx, acct, o.id);
-      if (g2?.rec.isRunning === true) { result = refuse('mid-turn', 'That session became active meanwhile. Nothing was changed.', base); return; }
+      if (g2?.rec.isRunning === true) { result = refuse('mid-turn', BECAME_ACTIVE, base); return; }
       if (live.length) {
         // 0.13.0 (A4): never stop a CLI that has work in the background (a shell, a helper, a waiting question); asked again right here, after the lock, with a fresh listing.
         // "Cannot tell" is busy. The request stays (RETRY_REASONS): the next turn end or the waiter asks again.
+        const noted = noteTranscript(transcript);   // review P1: the guard's fresh listing can take up to 20 s, and a turn may start in that gap
         const b = await guard.check({ cliSessionId: cli, transcript }, { ownTurnEnd: o.ownTurnEnd === true, fresh: true });
         if (b.busy) { result = refuse('busy-background', `That session still has work in the background (${b.reason}${b.detail ? `: ${b.detail}` : ''}), or that cannot be told. The CLI was not stopped and nothing was written.`, { ...base, busy: b.reason }); return; }
+        // the record and the transcript once more, as the last reads before the stop: a turn that began meanwhile is not cut. The request stays (RETRY_REASONS: mid-turn). Nothing slow goes between here and stopFn.
+        const g3 = resolveSession(ctx, acct, o.id);
+        if (g3?.rec.isRunning === true || conversationSince(transcript, noted)) { result = refuse('mid-turn', BECAME_ACTIVE, base); return; }
         stopped = stopFn(toStop) ?? [];
         procs = await list();
         if (procs == null) { result = refuse('unknown-processes', `The process list could not be read after stopping the CLI (stopped pid ${stopped.join(', ') || 'none'}). Nothing was written.`, { ...base, stopped }); return; }
@@ -321,6 +362,8 @@ export const TURN_END_LOCK_WAIT_MS = 90 * 1000;
 export const TURN_END_WAITER_MAX_TRIES = 5;
 /** The waiter looks at a kept request again no sooner than this after its own try (the waiter keeps the time in memory). */
 export const TURN_END_WAITER_GAP_MS = 2 * 60 * 1000;
+/** 0.13.0 (review R5): a request whose chat still had work in the background (or whose turn began in the gap) is not a try, but each such look lists the processes, so it is not due again for this long (kept in the request: `busyAt`). */
+export const TURN_END_BUSY_GAP_MS = 10 * 60 * 1000;
 
 /**
  * 0.5.20: the requests the waiter may serve now. A request that is kept (its helper was refused, or no turn of that session ended since it
@@ -341,6 +384,7 @@ export function dueTurnEndRequests(ctx, o = {}) {
       if (!(now - req.at < TURN_END_MAX_AGE_MS)) { removeTurnEndRequest(ctx, id); continue; }
       if ((req.waiterTries ?? 0) >= TURN_END_WAITER_MAX_TRIES) continue;
       if (now - (req.launchedAt ?? 0) < TURN_END_GAP_MS) continue;
+      if (Number.isFinite(req.busyAt) && now - req.busyAt < TURN_END_BUSY_GAP_MS) continue;   // asked a moment ago: still busy then
       due.push({ id, at: req.at });
     }
   } catch { /* no folder: nothing is queued */ }
@@ -359,9 +403,13 @@ export function dueTurnEndRequests(ctx, o = {}) {
 export async function serveTurnEndRequest(ctx, id, o = {}) {
   const r = await runTurnEnd(ctx, { quietMs: LIVE_QUIET_MS, ownTurnEnd: false, ...o, cliSessionId: id, delayMs: 0, midTurnTries: 1 });   // 0.13.0: the waiter is not the chat's own turn end
   try {
+    // a refusal for work in the background (busy-background) or a turn that began meanwhile (mid-turn) is no try; the first one is spaced by busyAt (a mid-turn look lists nothing: its own Stop hook serves it)
     if (r.kept && r.result?.reason !== 'mid-turn') {
       const req = readJson(turnEndFile(ctx, id), null);
-      if (req && req.cliSessionId === String(id).toLowerCase()) writeJsonAtomic(turnEndFile(ctx, id), { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+      if (req && req.cliSessionId === String(id).toLowerCase()) {
+        const busy = r.result?.reason === 'busy-background';
+        writeJsonAtomic(turnEndFile(ctx, id), busy ? { ...req, busyAt: o.now ?? ctx.now() } : { ...req, waiterTries: (req.waiterTries ?? 0) + 1 });
+      }
     }
   } catch { /* the count is a bound, not a promise */ }
   return r;

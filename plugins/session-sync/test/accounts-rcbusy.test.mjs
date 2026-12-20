@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, uuid } from './fixtures/store.mjs';
-import { makeBusyGuard, parseTree, treeFromProcs, listTreeReal, hasOpenToolUse, SUBAGENT_RECENT_MS } from '../lib/accounts/rcbusy.mjs';
+import { makeBusyGuard, parseTree, treeFromProcs, listTreeReal, hasOpenToolUse, claudeAncestor, SUBAGENT_RECENT_MS } from '../lib/accounts/rcbusy.mjs';
 
 const NOW = Date.parse('2026-12-20T12:00:00Z');
 const cli = (n) => uuid('d', n);
@@ -90,13 +90,13 @@ test('B6 an MCP server (and what it started) is not background work', async () =
 
 test('B7 own turn end: the chat\'s own hook processes are not background work, anything else below them is judged as usual; a repair from the waiter counts them', async () => {
   const w = world(); const tp = w.transcript(1);
-  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\Users\\x\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook'];
-  const t = treeOf([claude(10, 1), hook, [12, 11, 'node.exe', 'node x.mjs']]);
+  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\Users\\x\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook', NOW - 2000];   // created two seconds ago: shown to be a hook of this turn end
+  const t = treeC([claude(10, 1), hook, [12, 11, 'node.exe', 'node x.mjs']]);
   assert.equal((await guardOf(w, t).check(chat(1, tp), { ownTurnEnd: true })).busy, false);
   assert.equal((await guardOf(w, t).check(chat(1, tp), { ownTurnEnd: false })).busy, true);
   assert.equal((await guardOf(w, t).check(chat(1, tp))).busy, true, 'default: counted');
   // a dev server is not skipped by ownTurnEnd
-  const t2 = treeOf([claude(10, 1), hook, [13, 10, 'bash.exe', 'bash -c "npm run dev"']]);
+  const t2 = treeC([claude(10, 1), hook, [13, 10, 'bash.exe', 'bash -c "npm run dev"']]);
   assert.equal((await guardOf(w, t2).check(chat(1, tp), { ownTurnEnd: true })).busy, true);
 });
 
@@ -187,4 +187,73 @@ test('B15 a helper folder that cannot be listed (not "no such folder") is busy',
   const g = (code) => makeBusyGuard(w.ctx, { listTree: async () => treeOf([claude(10, 1)]), now: NOW, readdirFn: err(code) });
   assert.deepEqual(await g('EACCES').check(chat(1, tp)), { busy: true, reason: 'subagents-unreadable' });
   assert.equal((await g('ENOENT').check(chat(1, tp))).busy, false);
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review fixes: P2 (what counts as an MCP server or a hook) */
+
+/** A listing with creation times: [pid, ppid, name, cmd, createdMs?]; a creation time is the line's `\t@<ms>` tail. */
+const listingC = (rows) => rows.map(([pid, ppid, name, cmd = '', created]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}${created === undefined ? '' : `\t@${created}`}`).join('\r\n') + '\r\nok-end\r\n';
+const treeC = (rows) => parseTree(listingC(rows));
+const SNAP = 'C:\\Users\\x\\.claude\\shell-snapshots\\snapshot-bash-1700000000-abc.sh';
+const HOOK_CMD = 'node C:\\Users\\x\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook';
+
+test('P2a a background shell is never taken for an MCP server, whatever its command line names; cmd, node and python still are', async () => {
+  const w = world(); const tp = w.transcript(1);
+  for (const [name, cmd] of [['bash.exe', 'bash -c "cd /c/dev/mcp-tools && npm run dev"'], ['sh.exe', 'sh -c "run-mcp-inspector"'], ['powershell.exe', 'powershell -Command "Set-Location C:\\dev\\mcp; npm start"'], ['pwsh.exe', 'pwsh -c "watch modelcontextprotocol-docs"']]) {
+    const r = await guardOf(w, treeC([claude(10, 1), [11, 10, name, cmd]])).check(chat(1, tp));
+    assert.deepEqual([name, r.busy, r.reason], [name, true, 'child-process']);
+  }
+  // the exempt launchers stay exempt (an MCP server starts through them on Windows)
+  for (const [name, cmd] of [['cmd.exe', 'cmd /c npx -y @playwright/mcp@latest'], ['node.exe', 'node C:/x/server-mcp.js'], ['python.exe', 'python -m some_mcp_server']]) {
+    assert.equal((await guardOf(w, treeC([claude(10, 1), [11, 10, name, cmd]])).check(chat(1, tp))).busy, false, name);
+  }
+  // an MCP server started through a shell is not told from background work: busy (the safe answer)
+  assert.equal((await guardOf(w, treeC([claude(10, 1), [11, 10, 'bash.exe', 'bash -c "npx @playwright/mcp"']])).check(chat(1, tp))).busy, true);
+});
+
+test('P2b only a process shown to be a hook of this turn end is exempt: not a shell of the Bash tool (shell-snapshots), not an old process, not one of unknown age', async () => {
+  const w = world(); const tp = w.transcript(1);
+  const own = { ownTurnEnd: true };
+  const at = (rows) => guardOf(w, treeC(rows)).check(chat(1, tp), own);
+  // a hook that just started: exempt
+  assert.equal((await at([claude(10, 1), [11, 10, 'cmd.exe', `cmd /c ${HOOK_CMD}`, NOW - 3000]])).busy, false);
+  // the same line, old: a background process of the model
+  assert.deepEqual((await at([claude(10, 1), [11, 10, 'cmd.exe', `cmd /c ${HOOK_CMD}`, NOW - 60 * 60 * 1000]])).reason, 'child-process');
+  // unknown creation time: cannot be told, busy
+  assert.deepEqual((await at([claude(10, 1), [11, 10, 'cmd.exe', `cmd /c ${HOOK_CMD}`]])).reason, 'child-process');
+  // a shell the Bash tool started carries its snapshot: busy even when it is new and names plugins/cache
+  const bg = await at([claude(10, 1), [11, 10, 'bash.exe', `bash -c "source ${SNAP} && cd /c/Users/x/.claude/plugins/cache/a && npm run watch"`, NOW - 1000]]);
+  assert.deepEqual([bg.busy, bg.reason], [true, 'child-process']);
+  // a hook run through a shell of its own (no snapshot) and fresh is exempt; an old one is not
+  assert.equal((await at([claude(10, 1), [11, 10, 'bash.exe', `bash -c "${HOOK_CMD}"`, NOW - 2000]])).busy, false);
+  assert.equal((await at([claude(10, 1), [11, 10, 'bash.exe', `bash -c "${HOOK_CMD}"`, NOW - 10 * 60 * 1000]])).busy, true);
+  // a creation time in the future (clock skew) is not "just started"
+  assert.equal((await at([claude(10, 1), [11, 10, 'cmd.exe', `cmd /c ${HOOK_CMD}`, NOW + 10 * 60 * 1000]])).busy, true);
+});
+
+test('P2c parseTree: an optional creation time at the end of a line; a bad one is a bad listing; the command line is still never kept', () => {
+  const t = treeC([claude(10, 1), [11, 10, 'bash.exe', `bash -c "run ${SECRET}"`, 1766232000000], [12, 10, 'node.exe', 'node x.js']]);
+  assert.equal(t.procs.get(11).created, 1766232000000);
+  assert.equal(t.procs.get(12).created, null, 'no time: null');
+  assert.ok(!JSON.stringify([...t.procs.values()]).includes(SECRET));
+  assert.equal(parseTree('P\t11\t10\tbash.exe\tcmd\t@12x\nok-end\n'), null);
+  assert.equal(parseTree('P\t11\t10\tbash.exe\tcmd\t@1\textra\nok-end\n'), null);
+});
+
+test('P2d the real script asks for CreationDate as epoch milliseconds, after the command line', async () => {
+  let script = '';
+  await listTreeReal({ platform: 'win32', execFileFn: (file, args, opts, cb) => { script = args.join(' '); cb(null, listingC([claude(10, 1)])); } });
+  assert.match(script, /CreationDate/); assert.match(script, /ToUnixTimeMilliseconds/);
+});
+
+test('W1 claudeAncestor: the nearest claude above a process; null for an unknown pid, no claude above, or a broken chain', () => {
+  const t = treeC([[1, 0, 'System', ''], claude(10, 1), [11, 10, 'bash.exe', `bash -c "source ${SNAP}"`], [12, 11, 'node.exe', 'node cli.mjs home wait'], [20, 1, 'explorer.exe', 'explorer'], [21, 20, 'node.exe', 'node x'], [30, 99, 'node.exe', 'node orphan']]);
+  assert.equal(claudeAncestor(t, 12), 10);
+  assert.equal(claudeAncestor(t, 11), 10);
+  assert.equal(claudeAncestor(t, 21), null, 'no claude above it');
+  assert.equal(claudeAncestor(t, 30), null, 'the parent is gone from the listing');
+  assert.equal(claudeAncestor(t, 777), null, 'not in the listing');
+  assert.equal(claudeAncestor(null, 12), null);
+  const loop = treeC([[5, 6, 'node.exe', 'a'], [6, 5, 'node.exe', 'b']]);
+  assert.equal(claudeAncestor(loop, 5), null, 'a cycle ends');
 });

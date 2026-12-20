@@ -172,3 +172,26 @@ test('0.13.0 A6: the temp file of a transcript trim is excluded from the scan (s
     assert.ok(resolveAll().excludes.includes('**/*.trim-*.tmp'), 'the rclone list excludes it too (full copies and pulls)');
   } finally { cleanup(root); }
 });
+
+test('0.13.0 P9: the temp file of a transcript identity rewrite is excluded from the scan (so from the incremental push list); every temp name written next to a transcript is covered by the scan list AND the rclone list', () => {
+  const { root, write } = fakeClaudeHome();
+  try {
+    const ex = resolveAll().excludes;
+    // every temp name the plugin writes next to a transcript (a .jsonl in projects/<key>/): [sample name, the rclone glob that covers it]
+    //   transcript-identity.mjs: `${file}.${pid}.${n}.rcident.tmp`      rctrim.mjs: `${file}.trim-${pid}.tmp`
+    // (backups, the owed list and every other file of the plugin live under session-sync/, which both lists exclude as a whole)
+    const TEMPS = [['x.jsonl.4242.1.rcident.tmp', '**/*.rcident.tmp'], ['x.jsonl.31337.12.rcident.tmp', '**/*.rcident.tmp'], ['x.jsonl.trim-4242.tmp', '**/*.trim-*.tmp']];
+    write('projects/p/x.jsonl', '{}');
+    write('projects/p/notes.tmp', 'k');                 // another .tmp name is real data here
+    write('projects/p/rcident.tmp', 'k');               // no ".rcident.tmp" suffix after a dot
+    for (const [name] of TEMPS) { write(`projects/p/${name}`, '{}'); write(`projects/p/sub/${name}`, '{}'); }
+    const tree = scanTree(root, SCAN_EXCLUDES);
+    assert.ok(tree['projects/p/x.jsonl'], 'the transcript stays');
+    for (const [name, glob] of TEMPS) {
+      assert.equal(tree[`projects/p/${name}`], undefined, `${name}: never sent by the incremental push`);
+      assert.equal(tree[`projects/p/sub/${name}`], undefined, `${name}: at any depth`);
+      assert.ok(ex.includes(glob), `${name}: the rclone list has ${glob}`);
+    }
+    assert.ok(tree['projects/p/notes.tmp'] && tree['projects/p/rcident.tmp'], 'only the plugin\'s own temp names are excluded');
+  } finally { cleanup(root); }
+});

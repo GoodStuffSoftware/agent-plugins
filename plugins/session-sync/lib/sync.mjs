@@ -90,7 +90,8 @@ export const SCAN_EXCLUDES = Object.freeze({
                  '.deckhand-bus-token', '.deckhand-machine-oauth.json'],
   // 0.13.0 (A6): the temp file of a transcript trim, `<chat>.jsonl.trim-<pid>.tmp`; mirrors '**/*.trim-*.tmp' in paths.mjs. The incremental push sends the scan's list
   // (rclone refuses --exclude with --files-from), so without this a push during a trim would upload a file of up to the size of the chat.
-  excludeFilePatterns: [/\.trim-[^/\\]*\.tmp$/],
+  // The temp file of a transcript identity rewrite, `<chat>.jsonl.<pid>.<n>.rcident.tmp` (transcript-identity.mjs), is covered the same way: a half-written copy must not be uploaded; mirrors '**/*.rcident.tmp' in paths.mjs.
+  excludeFilePatterns: [/\.trim-[^/\\]*\.tmp$/, /\.rcident\.tmp$/],
 });
 
 /** Write an rclone --files-from list (one relative path per line). */

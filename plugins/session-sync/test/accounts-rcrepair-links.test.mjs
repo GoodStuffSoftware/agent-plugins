@@ -6,7 +6,7 @@
 import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, utimesSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { rcRepair, runTurnEnd, serveTurnEndRequest, writeTurnEndRequest, turnEndFile, noteOwedAfterRepair } from '../lib/accounts/rcrepair.mjs';
@@ -51,7 +51,7 @@ const proc = (pid, n) => ({ pid, ids: [cli(n)], resume: [cli(n)] });
 const run = (w, id, o = {}) => rcRepair(w.ctx, { id, projects: w.projects, ...o });
 const backups = (w) => { const root = join(w.acc, 'rc-restore', 'backup'); return existsSync(root) ? readdirSync(root) : []; };
 /** A process tree text: claude pid 10 for chat 1, plus [pid, ppid, name, cmd] rows. */
-const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${cli(1)}`], ...rows].map(([pid, ppid, name, cmd]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}`).join('\n') + '\nok-end\n');
+const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${cli(1)}`], ...rows].map(([pid, ppid, name, cmd, created]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}${created === undefined ? '' : `\t@${created}`}`).join('\n') + '\nok-end\n');
 
 test('L1 a link with no owner (hidden next) is stale on its own; a healthy owned link is not; the last row may be a clear row', async () => {
   const w = world();
@@ -169,7 +169,7 @@ test('L9 the guard also covers the transcript: an open tool call (a question wai
 
 test('L10 the Stop hook\'s helper (ownTurnEnd) does not count the chat\'s own hook processes; the waiter\'s serve does; the refusal keeps the request', async () => {
   const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
-  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\u\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook'];
+  const hook = [11, 10, 'cmd.exe', 'cmd /c node C:\\u\\.claude\\plugins\\cache\\a\\session-sync\\bin\\x.mjs rc-turn-end --from-hook', NOW - 3000];   // started three seconds before the check: shown to be a hook of this turn end
   const mk = (extra = {}) => { const p = procs([proc(10, 1)]); return { p, o: { cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, listTree: async () => tree(hook), sleep: async () => {}, ...extra } }; };
   writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: `local_${uuid('c', 1)}`, now: NOW });
   const a = mk();
@@ -246,4 +246,99 @@ test('L6c noteOwedAfterRepair: an entry that gave up gets a new chance; a busy a
   try { assert.equal(await noteOwedAfterRepair(w.ctx, cli(1), { sleep: async () => { sleeps++; } }), 'locked'); } finally { held.release(); }
   assert.equal(sleeps, 2, 'three tries, a wait between them');
   assert.equal(await noteOwedAfterRepair(w.ctx, 'no-such-chat'), 'skipped');
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review fix P1: a turn that starts while the busy guard waits */
+
+/** A guard whose check does `during()` (a turn starting in the gap while the fresh listing runs), then answers "not busy". */
+const guardDuring = (p, during) => ({ check: async () => { p.st.order.push('check'); await during(); return { busy: false, reason: null }; } });
+const appendRows = (tp, ...rows) => appendFileSync(tp, rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n') + '\n');
+
+test('P1 a turn that starts while the guard waits is not cut: the record running, or a conversation row appended, refuses with the mid-turn text and nothing is stopped or written', async () => {
+  const MIDTURN = 'That session became active meanwhile. Nothing was changed.';
+  const conv = {
+    'a user prompt': { type: 'user', message: { role: 'user', content: 'again' } },
+    'an assistant row': { type: 'assistant', message: { role: 'assistant', content: 'on it' } },
+    'a queued prompt': { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-11-18T15:00:00.000Z', content: 'next' },
+    'a row that is cut off (no end yet)': '{"type":"user","message":{"role":"us',
+  };
+  for (const [what, row] of Object.entries(conv)) {
+    const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+    const p = procs([proc(10, 1)]);
+    const busyGuard = guardDuring(p, async () => { appendFileSync(tp, typeof row === 'string' ? `${row}` : `${JSON.stringify(row)}\n`); });
+    const mid = readFileSync(tp, 'utf8');
+    const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+    assert.equal(r.reason, 'mid-turn', what); assert.equal(r.status, 'refused', what); assert.equal(r.ok, false, what); assert.equal(r.text, MIDTURN, what);
+    assert.deepEqual(p.st.stopped, [], what);
+    assert.ok(readFileSync(tp, 'utf8').startsWith(mid.trimEnd().slice(0, 40)) && readFileSync(tp, 'utf8').includes('cse_a'), `${what}: the transcript is not rewritten`);
+    assert.deepEqual(backups(w), [], what);
+  }
+  // the record says running by then
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const busyGuard = guardDuring(p, async () => { putRecord(w.folder.path, 1, { title: 'Session 1', cliSessionId: cli(1), cwd: 'C:\\synthetic\\project-1', isRunning: true }); });
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+  assert.equal(r.reason, 'mid-turn'); assert.equal(r.text, MIDTURN); assert.deepEqual(p.st.stopped, []); assert.ok(readFileSync(tp, 'utf8').includes('cse_a'));
+});
+
+test('P1b rows the CLI or a hook writes at a turn end do not block the stop; the stop is the very next step after the last read', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const busyGuard = guardDuring(p, async () => appendRows(tp,
+    { type: 'system', subtype: 'turn_duration', durationMs: 1200 }, { type: 'custom-title', customTitle: 'x', sessionId: cli(1) }, { type: 'agent-name', agentName: 'x', sessionId: cli(1) },
+    { type: 'last-prompt', lastPrompt: 'p', sessionId: cli(1) }, { type: 'file-history-snapshot', snapshot: {} }, { type: 'attachment', attachment: { type: 'hook_success' } },
+    { type: 'mode', mode: 'normal', sessionId: cli(1) }, { type: 'pr-link', prNumber: 1 }));
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard });
+  assert.equal(r.status, 'cleared', JSON.stringify(r));
+  assert.deepEqual(p.st.order, ['check', 'stop']); assert.deepEqual(p.st.stopped, [10]);
+  // a file that did not change at all is the usual case
+  const w2 = world(); session(w2, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p2 = procs([proc(10, 1)]);
+  assert.equal((await run(w2, cli(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true, busyGuard: guardDuring(p2, async () => {}) })).status, 'cleared');
+});
+
+test('P1c a transcript that shrank, or cannot be read, between the two reads cannot be judged: refused as mid-turn, the request stays', async () => {
+  const w = world(); const tp = session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const r = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, busyGuard: guardDuring(p, async () => { writeFileSync(tp, '{"type":"user"}\n'); }) });
+  assert.equal(r.reason, 'mid-turn'); assert.deepEqual(p.st.stopped, []);
+  const w2 = world(); const tp2 = session(w2, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p2 = procs([proc(10, 1)]);
+  const r2 = await run(w2, cli(1), { listProcs: p2.listProcs, stopPids: p2.stopPids, stopCli: true, busyGuard: guardDuring(p2, async () => { rmSync(tp2); }) });
+  assert.equal(r2.reason, 'mid-turn'); assert.deepEqual(p2.st.stopped, []);
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review R5: a busy chat does not use up the waiter's tries */
+
+test('R5 busy-background and a turn that began in the gap are not waiter tries: the request stays due until it expires, no sooner than the busy gap apart; another refusal still counts', async () => {
+  const { dueTurnEndRequests, serveTurnEndRequest: serve, TURN_END_BUSY_GAP_MS, TURN_END_WAITER_MAX_TRIES, TURN_END_MAX_AGE_MS } = await import('../lib/accounts/rcrepair.mjs');
+  const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]);
+  const p = procs([proc(10, 1)]);
+  const o = (extra = {}) => ({ cliSessionId: cli(1), projects: w.projects, rcLog: null, listProcs: p.listProcs, stopPids: p.stopPids, listTree: async () => tree([11, 10, 'bash.exe', 'bash -c "npm run dev"']), sleep: async () => {}, quietMs: 0, ...extra });
+  writeTurnEndRequest(w.ctx, { cliSessionId: cli(1), session: `local_${uuid('c', 1)}`, now: NOW });
+  const tries = () => JSON.parse(readFileSync(turnEndFile(w.ctx, cli(1)), 'utf8')).waiterTries ?? 0;
+  let t = NOW;
+  for (let i = 0; i < TURN_END_WAITER_MAX_TRIES + 3; i++) {
+    t += TURN_END_BUSY_GAP_MS;
+    w.ctx.setNow(t);
+    assert.deepEqual(dueTurnEndRequests(w.ctx), [cli(1)], `due again on round ${i}`);
+    const r = await serve(w.ctx, cli(1), o());
+    assert.equal(r.result.reason, 'busy-background'); assert.equal(r.kept, true);
+    assert.equal(tries(), 0, 'not a try');
+    // right after a busy look it is not due: the waiter does not list processes for it on every poll
+    w.ctx.setNow(t + 60_000);
+    assert.deepEqual(dueTurnEndRequests(w.ctx), [], 'spaced');
+  }
+  // a turn that began in the gap is not a try either
+  t += TURN_END_BUSY_GAP_MS; w.ctx.setNow(t);
+  const appendUser = { check: async () => { appendFileSync(join(w.projects, keyOf(1), `${cli(1)}.jsonl`), `${JSON.stringify({ type: 'user', message: 'again' })}\n`); return { busy: false, reason: null }; } };
+  const m = await serve(w.ctx, cli(1), o({ busyGuard: appendUser }));
+  assert.equal(m.result.reason, 'mid-turn'); assert.equal(tries(), 0);
+  // another kept refusal (the process list cannot be read) is a try
+  t += TURN_END_BUSY_GAP_MS; w.ctx.setNow(t);
+  const u = await serve(w.ctx, cli(1), o({ listProcs: async () => null }));
+  assert.equal(u.result.reason, 'unknown-processes'); assert.equal(tries(), 1);
+  // the request expires as before
+  w.ctx.setNow(NOW + TURN_END_MAX_AGE_MS + 1);
+  assert.deepEqual(dueTurnEndRequests(w.ctx), []); assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
 });
