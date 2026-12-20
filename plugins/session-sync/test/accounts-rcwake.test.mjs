@@ -6,7 +6,7 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -374,6 +374,17 @@ test('S2 the 5-minute tolerance applies to the same account only', async () => {
   assert.equal(claims(w).length, 3);
 });
 
+test('S2b the same account more than 5 minutes after an earlier claim is a new sign-in change: it gets its own claim', async () => {
+  const w = world();
+  await started(w);
+  const at = Date.now() + 10 * MIN;
+  history(w, [[startOf(w) - 3600_000, OTHER], [at, ME]]);
+  writeFileSync(join(w.acc, `rc-wake-${startOf(w)}-s${at - 6 * MIN}`), ME.slice(0, 8));   // the same account, 6 minutes before
+  const d = await decide(w, 2, { now: w.now + 11 * MIN });
+  assert.deepEqual([d.kind, d.claimed], ['switch', true]);
+  assert.equal(existsSync(join(w.acc, `rc-wake-${startOf(w)}-s${at}`)), true);
+});
+
 test('S3 A, B, A gives two switch claims (one per sign-in change, even 3 minutes apart)', async () => {
   const w = world();
   await started(w);
@@ -466,6 +477,16 @@ test('S6b a switch that stays unrecorded (a dead waiter) holds back the start cl
   const sw = await decide(w, 2, { now: st + 13 * MIN });
   assert.deepEqual([sw.act, sw.kind], [true, 'switch']);
   assert.equal(claims(w).some((n) => n === `rc-wake-${st}-s${st + 12 * MIN}`), true);
+});
+
+test('S6c an unrecorded switch that is let go after 10 minutes has no switch time: not even the baseline takes a switch claim for it', async () => {
+  const w = world();
+  for (let i = 1; i <= 3; i++) put(w, i);
+  const st = startOf(w);
+  history(w, [[st - 3600_000, ME], [st + 1, OTHER]]);
+  const d = await decide(w, 1, { now: st + 7 * 3600_000 });   // the first claim on this machine, from an old app run: the baseline
+  assert.deepEqual([d.act, d.reason, d.kind], [false, 'baseline', 'start']);
+  assert.deepEqual(claims(w), [`rc-wake-${st}`]);
 });
 
 test('S7 this version installed into a running app: the owed list is created empty and a recorded switch is claimed, silently, no instruction ever', async () => {
@@ -601,6 +622,19 @@ test('S12 the hook never breaks a prompt: a throw inside decideWake gives act fa
   const d = await wakeWithRelink(ctx, { settings: RC_DEFAULTS, sessionId: sid(1), now: w.now, log: (l) => logged.push(l) });
   assert.deepEqual([d.act, d.reason], [false, 'error']);
   assert.ok(logged.some((l) => l.includes('boom')));
+});
+
+test('S13 a failed save of the owed list withdraws the claim: no instruction, and the next prompt tries again', async () => {
+  const w = world();
+  for (let i = 1; i <= 3; i++) put(w, i);
+  mkdirSync(join(w.acc, 'rc-owed.json'), { recursive: true });   // the file cannot be written (a folder is in its place)
+  const logged = [];
+  const d = await decide(w, 1, { log: (l) => logged.push(l) });
+  assert.deepEqual([d.act, d.reason], [false, 'save-failed']);
+  assert.equal(claims(w).length, 0, 'the claim was taken back');
+  assert.ok(logged.some((l) => /save failed, claim withdrawn/.test(l)));
+  rmSync(join(w.acc, 'rc-owed.json'), { recursive: true });
+  assert.equal((await decide(w, 1)).act, true, 'the next prompt goes ahead');
 });
 
 /* ------------------------------------------------------------------ the command */

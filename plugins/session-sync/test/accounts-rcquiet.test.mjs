@@ -267,6 +267,11 @@ test('R14b 0.13.0: the per-switch (-s) and per-batch (-n) claims of a run do not
   assert.deepEqual([previousAppStartMs(d, 1796831316520), previousAppStartMs(d, 1796880629652), previousAppStartMs(d, 1796513833358)], before);
   assert.deepEqual(before, [1796513833358, 1796831316520, 1796334217497]);
   assert.equal(previousAppStartMs(d, 1796334217497), 0, 'only claims of other starts exist below it');
+  // a -s or -n claim alone (no plain claim of that run) is no app start at all
+  const e = tmp();
+  writeFileSync(join(e, 'rc-wake-1796334217497-s1796334817497'), 'a1b2c3d4');
+  writeFileSync(join(e, 'rc-wake-1796513833358-n2'), '');
+  assert.equal(previousAppStartMs(e, 1796831316520), 0);
 });
 
 // ---- 0.10.0 final: stopped notices, completions written twice, timers ----
