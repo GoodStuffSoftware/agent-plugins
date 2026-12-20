@@ -10,12 +10,17 @@ import { writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, mkdir
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
+import { makeRoot, addFolder, putRecord, uuid, recordId } from './fixtures/store.mjs';
 import {
-  decideWake, wakeInstruction, WAKE_MESSAGE, interactiveSession, recordForCliSession, wakeClaimFile, WAKE_BASELINE_MS, RC_DEFAULTS,
+  decideWake, wakeWithRelink, wakeInstruction, WAKE_MESSAGE, WAKE_GROUP, interactiveSession, recordForCliSession, wakeClaimFile, WAKE_BASELINE_MS, RC_DEFAULTS,
   RELINK_OWED_TEXT, relinkOwedFile, restorePassRanBefore, checkRelinkOwed, rcQuitStep,
 } from '../lib/accounts/rcrestore.mjs';
 import { lockStartedAtMs } from '../lib/accounts/appstate.mjs';
+import { readOwed, writeOwed, GB } from '../lib/accounts/rcowed.mjs';
+import { acquireLock } from '../lib/lock.mjs';
+import { accPath } from '../lib/accounts/state.mjs';
+import { writeIdentityDone } from '../lib/accounts/transcript-identity.mjs';
+import { freemem } from 'node:os';
 
 const ME = uuid('a', 1);
 const ORG = uuid('f', 1);
@@ -29,8 +34,20 @@ function world({ lock = true } = {}) {
   return { ...r, folder, now: Date.now() };
 }
 const sid = (n) => uuid('d', n);
-const put = (w, n, over = {}) => putRecord(w.folder.path, n, { lastActivityAt: new Date(w.now - 60_000).toISOString(), ...over });
-const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: sid(n), now: w.now, projects: join(w.root, 'projects'), ...extra });
+// 0.13.0: a chat is owed (named in the instruction) when it is eligible: Remote Control was on for it. The seams keep the tests off the process list and the machine's memory.
+const put = (w, n, over = {}) => putRecord(w.folder.path, n, { lastActivityAt: new Date(w.now - 60_000).toISOString(), remoteControlUserEnabled: true, ...over });
+const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: sid(n), now: w.now, projects: join(w.root, 'projects'), liveCliIds: () => new Set(), freeMem: 16 * GB, rcLog: null, rcIdentity: { enabled: false }, ...extra });
+const lid = (n) => recordId(n);   // the local session id the instruction names
+const claims = (w) => readdirSync(w.acc).filter((x) => x.startsWith('rc-wake-')).sort();
+const MIN = 60_000;
+const startOf = (w) => lockStartedAtMs(w.ctx);
+/** The saved switch history: [[atMs, acct], ...] oldest first. */
+function history(w, list) {
+  mkdirSync(w.acc, { recursive: true });
+  writeFileSync(join(w.acc, 'switch-history.json'), JSON.stringify(list.map(([at, acct]) => ({ at: new Date(at).toISOString(), acct }))));
+}
+const OTHER = uuid('b', 2);
+const idsOf = (text) => text.split('\n').filter((l) => /^local_[0-9a-f-]{36}$/.test(l));
 /** A transcript for session n whose last bridge-session entry is `bridge` (noHistoryBackfill:true is a link that needs a relink). */
 function transcript(w, n, bridge = { noHistoryBackfill: true }) {
   const dir = join(w.root, 'projects', 'proj');

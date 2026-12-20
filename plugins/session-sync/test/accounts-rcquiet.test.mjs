@@ -256,6 +256,19 @@ test('R14 the previous app start: the newest rc-wake claim older than the runnin
   assert.equal(reconnectDecision({ prompt: WAKE_MESSAGE, transcript: file([at(DAY0, user('hi')), at(DAY0, asstTool(true)), at(DAY1, asstDone()), THIS]), sinceMs: SINCE }).block, true);
 });
 
+test('R14b 0.13.0: the per-switch (-s) and per-batch (-n) claims of a run do not change the previous app start', () => {
+  const d = tmp();
+  for (const n of [1796334217497, 1796513833358, 1796831316520]) writeFileSync(join(d, `rc-wake-${n}`), '');
+  const before = [previousAppStartMs(d, 1796831316520), previousAppStartMs(d, 1796880629652), previousAppStartMs(d, 1796513833358)];
+  for (const n of [1796334217497, 1796513833358, 1796831316520, 1796880629652]) {
+    writeFileSync(join(d, `rc-wake-${n}-s${n + 600_000}`), 'a1b2c3d4');
+    writeFileSync(join(d, `rc-wake-${n}-n2`), '');
+  }
+  assert.deepEqual([previousAppStartMs(d, 1796831316520), previousAppStartMs(d, 1796880629652), previousAppStartMs(d, 1796513833358)], before);
+  assert.deepEqual(before, [1796513833358, 1796831316520, 1796334217497]);
+  assert.equal(previousAppStartMs(d, 1796334217497), 0, 'only claims of other starts exist below it');
+});
+
 // ---- 0.10.0 final: stopped notices, completions written twice, timers ----
 const notifyUser = (status, id = 't1') => line({ type: 'user', isSidechain: false, message: { role: 'user', content: `<task-notification><tool-use-id>${id}</tool-use-id><status>${status}</status></task-notification>` } });
 const notifyQueue = (status, id = 't1') => line({ type: 'queue-operation', operation: 'enqueue', content: `<task-notification><tool-use-id>${id}</tool-use-id><status>${status}</status></task-notification>` });
