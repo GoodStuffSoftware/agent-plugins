@@ -42,6 +42,8 @@ export const TRIM_REGROW = 5000;
 export const TRIM_BRIDGE_KEEP = 100;
 export const TRIM_QUEUE_AFTER = 200;
 export const TRIM_MTIME_BUMP_MS = 2000;
+/** Final round (T2): after the n-th error in a row on the same unchanged chat it is passed over for this long (the last value for every later error). */
+export const TRIM_ERROR_WAIT_MS = [60 * 60 * 1000, 4 * 60 * 60 * 1000, 24 * 60 * 60 * 1000];
 
 export const trimStateFile = (ctx) => accPath(ctx, 'rc-trim.json');
 
@@ -208,6 +210,16 @@ const rowsFor = (e, c) => {
   if (e.size === c.size && e.mtimeMs === c.mtimeMs) { const r = Number.isFinite(e.rowsAfter) ? e.rowsAfter : e.rowsBefore; return Number.isFinite(r) ? r : null; }
   return null;
 };
+
+/**
+ * T2: is this chat still being passed over for an error? entry.fail = { at, n, size, mtimeMs } is written by trimStep after an error on an unchanged file; it counts
+ * only while the file has the size it had then (a changed size forgets it), and for TRIM_ERROR_WAIT_MS[n - 1] from `at`.
+ */
+export function trimErrorHold(entry, c, now) {
+  const f = entry?.fail;
+  if (!f || !Number.isFinite(f.at) || !Number.isFinite(f.n) || f.size !== c.size) return false;
+  return now - f.at < TRIM_ERROR_WAIT_MS[Math.min(Math.max(f.n, 1), TRIM_ERROR_WAIT_MS.length) - 1];
+}
 
 /** Is a chat with `rows` rows due, given its last state entry? (the retry rules of the plan) */
 export function trimDue(entry, rows, settings = RC_TRIM_DEFAULTS) {
@@ -450,6 +462,8 @@ export async function trimStep(ctx, o = {}) {
         state.files[c.cli] = e; dirty = true;
       }
       if (!trimDue(e, rows, settings)) continue;
+      if (e?.fail && e.fail.size !== c.size) { delete e.fail; dirty = true; }   // T2: the file changed size since the error: forgotten
+      if (trimErrorHold(e, c, now)) continue;   // T2: an error that stays must not hold up the chats after it
       // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
       if (o.dryRun !== true) {
         if (live === undefined) live = await readLive(ctx, o);
@@ -469,6 +483,14 @@ export async function trimStep(ctx, o = {}) {
     // a gate that refused after all (the chat became live or was written meanwhile) was no attempt: the throttle goes back
     const gated = result.status === 'skipped' && ['running', 'recent', 'live', 'unknown-processes', 'no-transcript'].includes(result.reason);
     if (gated) { if (Number.isFinite(prevStep)) s2.lastStepAt = prevStep; else delete s2.lastStepAt; } else s2.lastStepAt = now;
+    // T2: an error (or a swap that stays busy) is remembered with its time and number; a success or a changed file forgets it (remember() replaces the entry)
+    const failed = result.status === 'error' || (result.status === 'busy' && !['file-changed', 'locked'].includes(result.reason));
+    if (failed) {
+      const ent = s2.files[pick.cli] ?? { size: pick.size, mtimeMs: pick.mtimeMs, rowsBefore: pick.rows, rowsAfter: null, at: now, status: 'counted' };
+      const prevN = prevEntry?.fail && prevEntry.fail.size === pick.size ? prevEntry.fail.n : 0;
+      ent.fail = { at: now, n: (Number.isFinite(prevN) ? prevN : 0) + 1, size: pick.size, mtimeMs: pick.mtimeMs };
+      s2.files[pick.cli] = ent;
+    }
     let firstReport = false;
     if (result.status === 'over-limit') { const ent = s2.files[pick.cli]; if (ent && !ent.reported && !prevEntry?.reported) { ent.reported = true; firstReport = true; } }
     saveTrimState(ctx, s2);

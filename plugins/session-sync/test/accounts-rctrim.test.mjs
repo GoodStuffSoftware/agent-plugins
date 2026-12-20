@@ -395,3 +395,48 @@ test('B a step whose chosen chat turns live before the trim (the picking listing
   assert.equal(readFileSync(fB, 'utf8'), text + U(1), 'the live chat is untouched');
   assert.ok(readFileSync(fA, 'utf8').length < text.length, 'sanity: the first chat was trimmed');
 });
+
+/* ---- final round, T2: an error that never goes away must not hold up the other chats ---- */
+
+const MINUTE = 60_000;
+const rowsText = (n, pad = '') => Array.from({ length: n }, (_, i) => (i % 3 === 0 ? `{"type":"mode","mode":"m${i}${pad}"}` : U(i))).join('\n') + '\n';
+
+test('T2 a chat whose trim keeps failing is passed over for 1 h, then 4 h, then 24 h, and the next chat is trimmed meanwhile; a changed size or a success forgets it', async () => {
+  const w = world();
+  const fA = chat(w, 30, rowsText(60_000, 'x'.repeat(40)));   // the biggest
+  const fB = chat(w, 31, rowsText(60_000));
+  const textB = readFileSync(fB, 'utf8');
+  const log = [];
+  let failA = true;
+  const o = (now) => seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, now, log: (l) => log.push(l), afterRead: (f) => { if (failA && f === fA) throw Object.assign(new Error('EPERM: made up'), { code: 'EIO' }); } });
+  const step = async (min) => { w.ctx.setNow(NOW + min * MINUTE); return trimStep(w.ctx, { ...o(NOW + min * MINUTE) }); };
+  const failOf = () => loadTrimState(w.ctx).files[cliOf(30)]?.fail;
+
+  const r0 = await step(0);
+  assert.equal(r0.result.status, 'error', 'the biggest chat is tried first and fails');
+  assert.deepEqual([failOf().n, failOf().at], [1, NOW]);
+  const r1 = await step(31);
+  assert.equal(r1.result.status, 'trimmed', '31 minutes later the failing chat is passed over and the next one is trimmed');
+  assert.notEqual(readFileSync(fB, 'utf8'), textB);
+  assert.equal(readFileSync(fA, 'utf8').length > 0 && existsSync(fA), true);
+  const r2 = await step(62 + 5);   // 67 min after the first error: an hour has passed
+  assert.equal(r2.result?.status, 'error', 'after an hour it is tried again');
+  assert.equal(failOf().n, 2);
+  const r3 = await step(67 + 31);
+  assert.equal(r3.reason, 'none-due', '4 h interval after the second error: passed over, and nothing else is due');
+  const r4 = await step(67 + 4 * 60 + 1);
+  assert.equal(r4.result?.status, 'error', 'after 4 h it is tried again');
+  assert.equal(failOf().n, 3);
+  const r5 = await step(67 + 4 * 60 + 1 + 23 * 60);
+  assert.equal(r5.reason, 'none-due', 'a third error: 24 h');
+  // the file changes size: forgotten, tried at the next step
+  writeFileSync(fA, `${readFileSync(fA, 'utf8')}${U(1)}\n`); setMtime(fA, OLD);
+  const r6 = await step(67 + 4 * 60 + 1 + 23 * 60 + 31);
+  assert.equal(r6.result?.status, 'error', 'a changed file is looked at again at once');
+  assert.equal(failOf().n, 1, 'the count starts again');
+  // a success forgets it
+  failA = false;
+  const r7 = await step(67 + 4 * 60 + 1 + 23 * 60 + 31 + 61);
+  assert.equal(r7.result?.status, 'trimmed');
+  assert.equal(loadTrimState(w.ctx).files[cliOf(30)].fail, undefined);
+});
