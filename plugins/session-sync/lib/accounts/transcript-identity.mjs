@@ -187,7 +187,7 @@ export function rewriteTranscript(file, t, o = {}) {
     if (o.backupDir !== null) {
       const dir = o.backupDir ?? accPath(o.ctx, 'rc-restore', 'backup', stamp(o.now ?? o.ctx.now()));
       mkdirSync(dir, { recursive: true });
-      const b = join(dir, o.backupName ?? `${cli}.identity.jsonl`);
+      const b = join(dir, o.backupName ?? (linkRows ? `${cli}.jsonl` : `${cli}.identity.jsonl`));
       copyFileSync(file, b);
       if (statSync(b).size !== st0.size) return { ...res, status: 'error', reason: 'backup-size-mismatch' };
       res.backup = dir;
@@ -261,6 +261,7 @@ export async function identityPass(ctx, o = {}) {
   const fails = o.failures instanceof Map ? o.failures : new Map();   // file -> {n, until}: a file that keeps failing is tried a few times with growing gaps, then left
   const days = o.days ?? 30;
   let recs = null;
+  const recsOf = () => { if (!recs) { recs = new Map(); for (const g of accountRecords(ctx, t.acct)) if (g.rec.cliSessionId) recs.set(lc(g.rec.cliSessionId), g.rec); } return recs; };
   const skipped = []; const settled = [];   // 0.9.7: files a CLI held (recorded as pending) and files fixed or already right (dropped from the pending list)
   for (const f of recentTranscripts(o.projects ?? defaultProjects(), o.days ?? 30, now)) {
     await new Promise((res) => setImmediate(res));
@@ -270,7 +271,10 @@ export async function identityPass(ctx, o = {}) {
     const r = rewriteTranscript(f, t, { apply: o.apply, links: 'auto', beforeLinks: fc ? (ids) => ids.forEach((id) => fc.classify(id, f)) : undefined, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
     if (r.status === 'unchanged') { fails.delete(f); settled.push(f); continue; }
     out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, links: r.links ?? 0, writePath: r.writePath ?? null, file: f });
-    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.linkRows += r.links ?? 0; out.changedFiles++; settled.push(f); }
+    if (r.status === 'changed') {
+      out.changed += r.rows; out.hsRows += r.hs ?? 0; out.linkRows += r.links ?? 0; out.changedFiles++; settled.push(f);
+      if (r.links > 0) { try { recsOf(); settleTitle(f, r.cliFull, recs.get(r.cliFull)?.title, ctx); } catch { /* the titles are a nicety */ } }   // the names come from the title rows: put them back in the tail
+    }
     else if (r.status === 'refused-live' || r.status === 'refused-recent') {
       out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) + (r.links ?? 0) });
       if (o.apply) {
@@ -315,9 +319,13 @@ export async function identityPass(ctx, o = {}) {
 /* ------------------------------------------------------------------ 0.13.0: forget the links (hidden history) */
 
 /** Append the title rows, then put the mtime back to what it was (an append must not make the file look "just written"). Never throws; returns the rows appended. */
-export function settleTitle(file, cli, title) {
+export function settleTitle(file, cli, title, ctx) {
   let st = null; try { st = statSync(file); } catch { return []; }
-  try { return appendTitleRows(file, cli, title); } catch { return []; } finally { try { utimesSync(file, st.atime, st.mtime); } catch { /* best effort */ } }
+  try { return appendTitleRows(file, cli, title); } catch { return []; } finally {
+    try { utimesSync(file, st.atime, st.mtime); } catch { /* best effort */ }
+    // the link rows are gone and the title rows hold none: remember the finished file as "no link row", so no pass reads it whole again
+    if (ctx) { try { noLinkRemember(ctx, file, statSync(file)); } catch { /* a cache */ } }
+  }
 }
 
 /**
@@ -336,7 +344,7 @@ export function forgetLinks(ctx, acct, o) {
   if (t) {
     r = rewriteTranscript(o.transcript, t, { apply: true, links: o.mode ?? 'auto', live: o.live, backupDir: o.backupDir, backupName: `${cli}.jsonl`, quietMs: o.quietMs, ctx, now: o.now, log: o.log, beforeLinks: o.beforeLinks, ...(o.writeSeams ?? {}) });
     Object.assign(out, r);
-    if (r.status === 'changed' && r.links > 0) { settleTitle(o.transcript, cli, o.title); return 'cleared'; }
+    if (r.status === 'changed' && r.links > 0) { settleTitle(o.transcript, cli, o.title, ctx); return 'cleared'; }
     if (r.status === 'aborted' || String(r.status).startsWith('refused-')) return 'changed';
     if (r.status === 'error') return 'failed';
   }
@@ -380,7 +388,9 @@ export async function servePending(ctx, o = {}) {
   // 0.9.10: a link the CLI minted with noHistoryBackfill took its title from a message, not from the transcript. The identity rows are right now, so
   // clear that link (backup first) and put the title rows in the tail: the next resume mints a link with history and the desktop title. Never throws.
   let titles = null;
-  const titleOf = (cli) => { if (!titles) { titles = new Map(); for (const g of accountRecords(ctx, o.acct)) if (g.rec.cliSessionId) titles.set(lc(g.rec.cliSessionId), g.rec.title ?? ''); } return titles.get(cli); };
+  let fcMade = null;   // 0.13.0: dates the link ids that leave a file (rc-links.json), made on first use, flushed once
+  const fc = () => (fcMade ??= makeForeign(ctx, o.acct, { rcLog: o.rcLog }));
+  const titleOf =(cli) => { if (!titles) { titles = new Map(); for (const g of accountRecords(ctx, o.acct)) if (g.rec.cliSessionId) titles.set(lc(g.rec.cliSessionId), g.rec.title ?? ''); } return titles.get(cli); };
   const clearSuppressedLink = (e) => {
     try {
       const b = lastBridgeEntry(e.file);
@@ -420,10 +430,14 @@ export async function servePending(ctx, o = {}) {
       if (procsNow === null) { out.unknown = true; out.still++; keep.push(e); continue; }
       for (const p of procsNow) for (const id of p.ids) live.add(lc(id));
       if (live.has(e.cli)) { out.still++; keep.push(e); continue; }
-      const r = rewriteTranscript(e.file, t, { apply: true, links: 'auto', live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+      const r = rewriteTranscript(e.file, t, { apply: true, links: 'auto', beforeLinks: (ids) => ids.forEach((id) => fc().classify(id, e.file)), live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
       // 0.13.0: a rewrite that cleared the link rows already did what the appended clear line tried; only the titles are left to settle
-      if (r.status === 'changed' && r.links > 0) settleTitle(e.file, e.cli, titleOf(e.cli));
-      else if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
+      if (r.status === 'changed' && r.links > 0) {
+        settleTitle(e.file, e.cli, titleOf(e.cli), ctx);
+        out.cleared = (out.cleared ?? 0) + 1;
+        log?.(`rc-identity pending: ${p8(e.cli)}: cleared suppressed link ${p8(r.linkIds?.at(-1) ?? '')}`);
+      } else if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
+      if (r.status === 'changed' && r.rows + (r.hs ?? 0) === 0) { out.dropped++; drop(e, 'identity rows already right (link rows only), dropped'); continue; }
       if (r.status === 'changed') { out.fixed++; drop(e, `fixed after its CLI closed (${r.rows} row(s)${r.hs ? `, ${r.hs} history-suppression row(s) removed` : ''}, ${r.writePath ?? 'rename'})`); continue; }
       if (r.status === 'unchanged') { out.dropped++; drop(e, 'nothing to change, dropped'); continue; }
       if (r.status === 'refused-live' || r.status === 'refused-recent' || r.status === 'aborted') { out.still++; keep.push(e); continue; }   // a CLI or a writer came back: try later
@@ -437,6 +451,7 @@ export async function servePending(ctx, o = {}) {
       log?.(`rc-identity pending: ${p8(e.cli)}: not rewritten (${r.reason ?? r.status}); tried again later`);
     }
   }
+  try { fcMade?.flush(); } catch { /* a cache */ }
   if (changedList.v) writePending(ctx, keep);
   out.ok = true;
   return out;
