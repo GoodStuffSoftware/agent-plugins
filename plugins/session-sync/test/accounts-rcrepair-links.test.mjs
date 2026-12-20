@@ -116,9 +116,8 @@ test('L5 with no identity target the old way stays: one clear row appended', asy
   assert.equal(readLedger(w.ctx).linksForgotten?.[cli(1)], undefined, 'nothing was forgotten by a plain append');
 });
 
-test('L6 noteOwedAfterRepair(ctx, cli) is a no-op seam, called after a repair that stopped a process (and only then)', async () => {
+test('L6 the noteOwed seam is called after a repair that stopped a process (and only then); a throwing seam never fails the repair', async () => {
   const w = world(); session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })]); session(w, 2, [link(2, 'cse_b', { noHistoryBackfill: true })]);
-  assert.equal(noteOwedAfterRepair(w.ctx, cli(1)), undefined);
   const calls = [];
   const p = procs([proc(4242, 1)]);
   const a = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true, noteOwed: (ctx, c) => calls.push([ctx === w.ctx, c]) });
@@ -202,4 +201,49 @@ test('L12 a repair dates the links it rewrites in the ledger (rc-links.json link
   const e = readLedger(w.ctx).links.cse_dated;
   assert.ok(e, 'the link is in the ledger after the repair');
   assert.equal(e.acct, OLD); assert.equal(e.firstSeen, iso(NOW - 10 * DAY));
+});
+
+test('L6b a repair that stopped a process puts the chat on the owed list (why repair), by itself; one that stopped nothing, or a chat with RC turned off, does not', async () => {
+  const { readOwed } = await import('../lib/accounts/rcowed.mjs');
+  const w = world();
+  session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })], { remoteControlUserEnabled: true });
+  session(w, 2, [link(2, 'cse_b', { noHistoryBackfill: true })], { remoteControlUserEnabled: true });
+  session(w, 3, [link(3, 'cse_c', { noHistoryBackfill: true })], { remoteControlUserEnabled: false });
+  const p = procs([proc(4242, 1), proc(4343, 3)]);
+  const file = join(w.acc, 'rc-owed.json');
+  assert.equal(existsSync(file), false);
+  const a = await run(w, cli(1), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true });
+  assert.equal(a.status, 'cleared');
+  const s = readOwed(file);
+  assert.ok(s, 'the owed file was made');
+  assert.deepEqual(Object.keys(s.owed), [`local_${uuid('c', 1)}`]);
+  assert.equal(s.owed[`local_${uuid('c', 1)}`].why, 'repair');
+  assert.equal(s.owed[`local_${uuid('c', 1)}`].gaveUp, false);
+  // a repair that stopped nothing (no CLI was running): not owed
+  assert.equal((await run(w, cli(2), { listProcs: p.listProcs, stopPids: p.stopPids })).status, 'cleared');
+  assert.deepEqual(Object.keys(readOwed(file).owed), [`local_${uuid('c', 1)}`]);
+  // RC turned off by hand: the repair works, the chat is not owed
+  assert.equal((await run(w, cli(3), { listProcs: p.listProcs, stopPids: p.stopPids, stopCli: true })).status, 'cleared');
+  assert.deepEqual(Object.keys(readOwed(file).owed), [`local_${uuid('c', 1)}`]);
+  // no entry text names a link id or a title
+  assert.ok(!/cse_|Session \d/.test(readFileSync(file, 'utf8')));
+});
+
+test('L6c noteOwedAfterRepair: an entry that gave up gets a new chance; a busy accounts lock is tried three times and then left (the repair itself is not failed)', async () => {
+  const { readOwed, writeOwed, addOwed } = await import('../lib/accounts/rcowed.mjs');
+  const { acquireLock } = await import('../lib/lock.mjs');
+  const w = world();
+  session(w, 1, [link(1, 'cse_a', { noHistoryBackfill: true })], { remoteControlUserEnabled: true });
+  const file = join(w.acc, 'rc-owed.json');
+  const id = `local_${uuid('c', 1)}`;
+  const st = addOwed(null, id, { now: 1, start: 5, acct: ME, why: 'first' });
+  st.owed[id].gaveUp = true; st.owed[id].tries = 3;
+  writeOwed(file, st);
+  assert.equal(await noteOwedAfterRepair(w.ctx, cli(1)), 'added');
+  assert.deepEqual([readOwed(file).owed[id].gaveUp, readOwed(file).owed[id].tries], [false, 0]);
+  const held = acquireLock(join(w.acc, 'accounts.lock'), { ttlMs: 600000 });
+  let sleeps = 0;
+  try { assert.equal(await noteOwedAfterRepair(w.ctx, cli(1), { sleep: async () => { sleeps++; } }), 'locked'); } finally { held.release(); }
+  assert.equal(sleeps, 2, 'three tries, a wait between them');
+  assert.equal(await noteOwedAfterRepair(w.ctx, 'no-such-chat'), 'skipped');
 });

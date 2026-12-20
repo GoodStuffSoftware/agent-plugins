@@ -19,7 +19,8 @@ import { copyFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync 
 import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { accPath, withAccountsLock, readJson, writeJsonAtomic } from './state.mjs';
-import { readSignedIn } from './appstate.mjs';
+import { readSignedIn, lockStartedAtMs } from './appstate.mjs';
+import { readOwed, writeOwed, addOwed } from './rcowed.mjs';
 import { accountRecords, bySession, eligible, hasHistorySuppression, findTranscript, lastBridgeEntry, lastLinkedEntry, hiddenNext, appendClearLine, appendTitleRows, pruneBackups, stamp, defaultProjects, linkReason, liveRelinkPass, LIVE_QUIET_MS, isGoneBounce, suppressedMint, suppressedClearable } from './rcrestore.mjs';
 import { makeForeign, markLinksForgotten, suppressedClearedEntry, recentSwitch, readSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_ATTENTION_MS } from './rclinks.mjs';
 import { spawnStatus } from './rcspawn.mjs';
@@ -181,12 +182,35 @@ export async function rcRepair(ctx, o = {}) {
   });
   if (!lock.ok) return refuse('locked', 'Another accounts pass holds the lock. Nothing was written; run it again.', { ...base, stopped });
   // 0.13.0: a repair that stopped a process leaves the chat without a CLI, whether or not the write then succeeded: it is owed a wake (the owed list, stage 2, hooks in here). Never throws.
-  if (stopped.length) { try { (o.noteOwed ?? noteOwedAfterRepair)(ctx, cli); } catch { /* the owed list is a help, not part of the repair */ } }
+  if (stopped.length) { try { await (o.noteOwed ?? noteOwedAfterRepair)(ctx, cli, { now: o.now, sleep: o.noteSleep, log }); } catch { /* the owed list is a help, not part of the repair */ } }
   return result;
 }
 
-/** The seam for the owed list (stage 2): called after a repair that stopped a process, with the chat's CLI session id. A no-op until the owed list exists. */
-export function noteOwedAfterRepair(ctx, cli) { void ctx; void cli; }
+/**
+ * 0.13.0 (rc-fixes-plan 3.4, 5): the chat whose process a repair stopped is owed a wake: it goes on the owed list (rc-owed.json, why 'repair'), so the next batch brings it
+ * back, and it leaves the list by itself once its CLI is live again with a link (dropOwed). Called with the chat's CLI session id after the repair released the lock, so it takes
+ * the accounts lock itself (three tries with a short wait: another pass holds it only briefly). Only a chat that is eligible for the restore is added; a missing owed file is made.
+ * Returns 'added' | 'skipped' (no account, no record, not eligible) | 'locked'. Never throws.
+ * o: { now, sleep (ms) => Promise, log, tries, waitMs }
+ */
+export async function noteOwedAfterRepair(ctx, cli, o = {}) {
+  try {
+    const acct = readSignedIn(ctx.userData);
+    if (!acct) return 'skipped';
+    const found = resolveSession(ctx, acct, cli);
+    if (!found || !eligible(found.rec) || !found.rec.sessionId) return 'skipped';
+    const sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    for (let i = 0; i < (o.tries ?? 3); i++) {
+      if (i) await sleep(o.waitMs ?? 250);
+      const lock = await withAccountsLock(ctx, async () => {
+        const file = accPath(ctx, 'rc-owed.json');
+        writeOwed(file, addOwed(readOwed(file), found.rec.sessionId, { now: o.now ?? ctx.now(), start: lockStartedAtMs(ctx) || 0, acct, why: 'repair' }));
+      });
+      if (lock.ok) { o.log?.(`rc-owed: a repaired chat goes on the owed list (${String(cli).slice(0, 8)}), account ${String(acct).slice(0, 8)}`); return 'added'; }
+    }
+    return 'locked';
+  } catch { return 'skipped'; }
+}
 
 /* ------------------------------------------------------------------ relink at the end of the session's own turn (0.5.10) */
 
