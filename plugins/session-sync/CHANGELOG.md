@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.13.0 - 2026-12-20
+
+### Changed
+
+* **session-sync:** Remote Control comes back after an account switch without an app restart. The plugin keeps a list of the chats that had Remote Control on (`accounts/rc-owed.json`) and names them in the reconnect instruction, so the sending chat no longer lists and chooses. Chats with their Remote Control switch on come first. A batch holds at most `rcRestore.wakeMax` chats, fewer when free memory is short (nothing is sent below 6 GB free), and the next batch follows 10 minutes later. A chat gets up to 3 tries, then is given up until the next restart or switch. A chat that is archived, scheduled, in the cloud, switched off by hand or gone leaves the list. Windows only.
+* **session-sync:** `rcRestore.wakeMax` now counts chats per batch, not per restart, and accepts 1 to 60 (default still 4).
+* **session-sync:** a link that would start with the history hidden is cleared before the chat starts again. This covers a last link with the no-history mark, another account as owner, or no owner. Every link row of the chat becomes the CLI's own clearing row (before, one was added at the end, which the CLI skips), after a backup and only when the chat's CLI is not running. Message rows are not touched. The idle clear runs once per chat per sign-in. A chat of more than 100,000 rows is not cleared, because Claude hides the history of a file that long anyway.
+* **session-sync:** an idle chat whose running CLI holds a marked link is repaired at the end of its turn. A busy chat is never stopped: not one with a shell or program running for it, a helper that wrote in the last 5 minutes, a question waiting for an answer, or a state that cannot be told.
+* **session-sync:** the reconnect instruction waits until the identity pass of a switch has run, or 10 minutes.
+
+### Added
+
+* **session-sync:** `accounts status` and `accounts ready` print `Remote Control reconnects: ...` with the chats waiting, the number given up, the next try and the trim state. `--json` carries it as `rcProgress`. It is information only and never a NO-GO.
+* **session-sync:** the trim of long chats, off by default and Windows only. `config rcTrim.enabled true` lets the watcher remove the bookkeeping rows a later row replaces from chats of at least `rcTrim.rows` rows (default 85000, 50000 to 99000), one chat every 30 minutes. Messages are never touched, the copy is checked against the original before it replaces it, and a full backup is kept for 14 days. It needs `rcRestore.enabled`. A very long chat can stay over the limit after a trim.
+* **session-sync:** `accounts rc-trim [--dry-run] [--id <id>] [--json]` runs the trim by hand. `--dry-run` writes nothing.
+* **session-sync:** `rcTrim.enabled` and `rcTrim.rows` settings.
+
+### Fixed
+
+* **session-sync:** `accounts rc-repair` turns every link row into a clearing row, so a repaired chat no longer comes back with its history hidden.
+* **session-sync:** a trim's temporary file is left out of syncs.
+
 ## 0.12.0 - 2026-12-17
 
 ### Added
