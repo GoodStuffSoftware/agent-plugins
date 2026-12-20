@@ -701,3 +701,28 @@ test('K14 the command end to end: the first prompt of an interactive session get
   writeFileSync(join(userData, 'lockfile'), '');
   assert.equal(run(prompt(1)).stdout, '');
 });
+
+test('P3 a follow-up claim name that exists already (the process died before the save, or the list was made again) is passed over: the next free number is taken, one batch per due time', async () => {
+  const w = world();
+  for (let i = 1; i <= 6; i++) put(w, i);
+  const s = { ...RC_DEFAULTS, wakeMax: 2 };
+  const a = await decide(w, 1, { settings: s });
+  assert.equal(a.act, true);
+  const st0 = readOwed(join(w.acc, 'rc-owed.json'));
+  // a dead process left the claim of the batch the next prompt would take (runs + 1 after pickBatch)
+  const dead = `rc-wake-${startOf(w)}-n${st0.runs + 1}`;
+  writeFileSync(join(w.acc, dead), '');
+  const b = await decide(w, 1, { settings: s, now: w.now + 11 * MIN });
+  assert.deepEqual([b.act, b.kind], [true, 'next'], 'not stuck on claimed');
+  assert.equal(readOwed(join(w.acc, 'rc-owed.json')).runs, st0.runs + 2, 'runs went past the name that was taken');
+  assert.equal(existsSync(join(w.acc, `rc-wake-${startOf(w)}-n${st0.runs + 2}`)), true);
+  assert.equal((await decide(w, 1, { settings: s, now: w.now + 11 * MIN })).reason, 'claimed', 'one batch per due time');
+  // the list made again with runs 0: every name from 1 up may exist, the next free one is still found
+  const f = join(w.acc, 'rc-owed.json');
+  writeFileSync(join(w.acc, `rc-wake-${startOf(w)}-n1`), '');
+  const again = readOwed(f); again.runs = 0; again.nextAt = 0; writeOwed(f, again);
+  const c = await decide(w, 1, { settings: s, now: w.now + 30 * MIN });
+  assert.equal(c.act, true);
+  assert.equal(readOwed(f).runs, 4, 'n1, n2 and n3 exist: n4 is the next free one');
+  assert.equal(claims(w).filter((n) => /-n\d+$/.test(n)).length, 4);
+});

@@ -929,7 +929,12 @@ export async function decideWake(ctx, o = {}) {
     let name = null; let content = '';
     if (kind === 'start') name = basename(claim);
     else if (kind === 'switch') { name = `rc-wake-${startedAt}-s${switchAt}`; content = prefix; }
-    else if (pick.ids.length) name = `rc-wake-${startedAt}-n${st.runs}`;
+    else if (pick.ids.length) {
+      // P3: a name that exists already (a process died between the claim and the save, or the list was made again with runs 0) is passed over:
+      // the next free number is taken and saved, so `runs` rises and the follow-up batch is not 'claimed' forever. Under the lock, so one batch per due time still holds.
+      name = `rc-wake-${startedAt}-n${st.runs}`;
+      for (let i = 0; i < 500 && existsSync(join(ctx.acc, name)); i++) { st.runs += 1; name = `rc-wake-${startedAt}-n${st.runs}`; }
+    }
     if (kind === 'next' && !pick.ids.length) {   // everything due is back, live, or not here: look again in 10 minutes, no claim
       st.nextAt = now + GAP_MS;
       try { writeOwed(owedFile(ctx), st); } catch { /* retried */ }
