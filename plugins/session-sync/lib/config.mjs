@@ -199,6 +199,17 @@ export function fixerHoldSettings(cfg = {}) {
   return { enabled: raw.enabled !== false, minutes: Number.isInteger(m) && m >= 1 && m <= 1440 ? m : FIXER_HOLD_DEFAULTS.minutes };
 }
 
+/**
+ * The trim of bookkeeping rows in very long chats (0.13.0, lib/accounts/rctrim.mjs). `enabled` (default false; only the boolean true turns it on) and
+ * `rows` (default 85000, whole number 50000-99000: a chat with at least this many rows is a candidate).
+ */
+export const RC_TRIM_DEFAULTS = Object.freeze({ enabled: false, rows: 85000 });
+export function rcTrimSettings(cfg = {}) {
+  const raw = cfg?.rcTrim && typeof cfg.rcTrim === 'object' ? cfg.rcTrim : {};
+  const n = typeof raw.rows === 'number' ? raw.rows : NaN;
+  return { enabled: raw.enabled === true, rows: Number.isInteger(n) && n >= 50000 && n <= 99000 ? n : RC_TRIM_DEFAULTS.rows };
+}
+
 export const DEFAULTS = Object.freeze({
   // <rclone remote>:<path>. The path is yours — put it wherever you keep things.
   remote: 'gdrive:Claude/live',
@@ -297,6 +308,7 @@ export function loadConfig() {
   cfg.home = homeSettings(file);
   cfg.comments = commentsSettings(file);
   cfg.fixerHold = fixerHoldSettings(file);
+  cfg.rcTrim = rcTrimSettings(file);
   cfg.remoteCheckMinutes = remoteCheckMinutes(file.remoteCheckMinutes);
   cfg.rcRestore = rcSettings(file);   // nested: a partial block keeps the other defaults, a bad value falls back
   const fromEnv = String(process.env.CLAUDE_PLUGIN_OPTION_ACCOUNTLINK ?? '').trim().toLowerCase();
@@ -329,6 +341,7 @@ export function saveConfig(patch) {
   if (patch.home && typeof patch.home === 'object') next.home = { ...(current.home && typeof current.home === 'object' ? current.home : {}), ...patch.home };
   if (patch.comments && typeof patch.comments === 'object') next.comments = { ...(current.comments && typeof current.comments === 'object' ? current.comments : {}), ...patch.comments };
   if (patch.fixerHold && typeof patch.fixerHold === 'object') next.fixerHold = { ...(current.fixerHold && typeof current.fixerHold === 'object' ? current.fixerHold : {}), ...patch.fixerHold };
+  if (patch.rcTrim && typeof patch.rcTrim === 'object') next.rcTrim = { ...(current.rcTrim && typeof current.rcTrim === 'object' ? current.rcTrim : {}), ...patch.rcTrim };
   if (patch.crossOrg && typeof patch.crossOrg === 'object') next.crossOrg = { ...(current.crossOrg && typeof current.crossOrg === 'object' ? current.crossOrg : {}), ...patch.crossOrg };
   if (patch.rcIdentity && typeof patch.rcIdentity === 'object') next.rcIdentity = { ...(current.rcIdentity && typeof current.rcIdentity === 'object' ? current.rcIdentity : {}), ...patch.rcIdentity };
   if (patch.cliIdentity && typeof patch.cliIdentity === 'object') next.cliIdentity = { ...(current.cliIdentity && typeof current.cliIdentity === 'object' ? current.cliIdentity : {}), ...patch.cliIdentity };
