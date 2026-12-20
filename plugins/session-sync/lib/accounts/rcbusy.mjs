@@ -36,6 +36,7 @@ const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const ID_FLAG = new RegExp(`--(?:resume|session-id)(?:=|\\s+)["']?(${UUID})`, 'gi');
 const MCP_RE = /mcp|modelcontextprotocol/i;                    // an MCP server's command line (npx @x/foo-mcp, node server-mcp.js, ...)
 const HOOK_RE = /rc-turn-end|--from-hook|plugins[\\/]+cache/i;  // the session-sync hook and the other plugin hooks the app runs around a turn
+const LAUNCHER_RE = /CLAUDE_CODE_SHELL_LAUNCHER/;                 // the PowerShell tool runs as claude > cmd > powershell and that cmd line holds the temp output path (which may say "mcp"): never an MCP server or a hook
 const SNAPSHOT_RE = /shell-snapshots/i;                         // a shell the Bash tool started: its command line sources a snapshot from ~/.claude/shell-snapshots
 
 const SCRIPT = [
@@ -70,7 +71,7 @@ export function parseTree(stdout) {
       ID_FLAG.lastIndex = 0;
       for (let x = ID_FLAG.exec(cmd); x; x = ID_FLAG.exec(cmd)) { const id = x[1].toLowerCase(); (t.claude.get(id) ?? t.claude.set(id, []).get(id)).push(pid); }
     }
-    t.procs.set(pid, { pid, ppid, name, mcp: !noCmd && MCP_RE.test(cmd), hook: !noCmd && HOOK_RE.test(cmd), snap: !noCmd && SNAPSHOT_RE.test(cmd), created, noCmd });
+    t.procs.set(pid, { pid, ppid, name, mcp: !noCmd && MCP_RE.test(cmd), hook: !noCmd && HOOK_RE.test(cmd), snap: !noCmd && SNAPSHOT_RE.test(cmd), launcher: !noCmd && LAUNCHER_RE.test(cmd), created, noCmd });
     (t.kids.get(ppid) ?? t.kids.set(ppid, []).get(ppid)).push(pid);
   }
   return t;
@@ -81,7 +82,7 @@ export function treeFromProcs(list) {
   if (!Array.isArray(list)) return null;
   const t = emptyTree();
   for (const p of list) {
-    t.procs.set(p.pid, { pid: p.pid, ppid: 0, name: 'claude', mcp: false, hook: false, snap: false, created: null, noCmd: false });
+    t.procs.set(p.pid, { pid: p.pid, ppid: 0, name: 'claude', mcp: false, hook: false, snap: false, launcher: false, created: null, noCmd: false });
     for (const id of p.ids ?? []) { const k = String(id).toLowerCase(); (t.claude.get(k) ?? t.claude.set(k, []).get(k)).push(p.pid); }
   }
   return t;
@@ -109,7 +110,7 @@ const SHELL_NAME = /^(?:bash|sh|powershell|pwsh)$/;
  * created a moment ago: an old process, or one whose creation time Windows did not give, cannot be told from the model's background work, so it counts as busy.
  */
 function ownHook(p, now) {
-  if (!p.hook || p.snap) return false;
+  if (!p.hook || p.snap || p.launcher) return false;
   if (!Number.isFinite(p.created)) return false;
   const age = now - p.created;
   return age >= 0 && age <= HOOK_FRESH_MS;
@@ -130,7 +131,7 @@ function backgroundChild(tree, rootPids, ownTurnEnd, now) {
       seen.add(kid);
       const p = tree.procs.get(kid);
       if (!p) continue;
-      if (p.mcp && !SHELL_NAME.test(p.name)) continue;   // an MCP server and everything it started is not background work (never a shell: its command line may only name the folder or command)
+      if (p.mcp && !SHELL_NAME.test(p.name) && !p.launcher) continue;   // an MCP server and everything it started is not background work (never a shell: its command line may only name the folder or command)
       if (ownTurnEnd && ownHook(p, now)) continue;       // the chat's own hook, started a moment ago around this turn end
       if (BUSY_NAME.test(p.name)) {
         if (p.name === 'node' && p.noCmd) return { name: p.name, pid: kid, unreadable: true };   // cannot tell it from an MCP server or a hook

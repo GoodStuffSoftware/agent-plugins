@@ -231,6 +231,18 @@ test('P2b only a process shown to be a hook of this turn end is exempt: not a sh
   assert.equal((await at([claude(10, 1), [11, 10, 'cmd.exe', `cmd /c ${HOOK_CMD}`, NOW + 10 * 60 * 1000]])).busy, true);
 });
 
+test('R7 a PowerShell tool run (claude > cmd with CLAUDE_CODE_SHELL_LAUNCHER) is never taken for an MCP server or a hook, whatever its temp path says', async () => {
+  const w = world(); const tp = w.transcript(1);
+  const LAUNCH = 'cmd /c "set CLAUDE_CODE_SHELL_LAUNCHER=1 && powershell -File C:\\Users\\x\\AppData\\Local\\Temp\\claude\\mcp-out\\run.ps1 > out.txt"';
+  const r = await guardOf(w, treeC([claude(10, 1), [11, 10, 'cmd.exe', LAUNCH]])).check(chat(1, tp));
+  assert.deepEqual([r.busy, r.reason], [true, 'child-process']);
+  // the same with a hook-looking path and a fresh creation time, at a turn end of the chat itself
+  const h = await guardOf(w, treeC([claude(10, 1), [11, 10, 'cmd.exe', `${LAUNCH} plugins\\cache\\a rc-turn-end --from-hook`, NOW - 1000]])).check(chat(1, tp), { ownTurnEnd: true });
+  assert.deepEqual([h.busy, h.reason], [true, 'child-process']);
+  // without the launcher word the same cmd line is still an exempt MCP server
+  assert.equal((await guardOf(w, treeC([claude(10, 1), [11, 10, 'cmd.exe', 'cmd /c "powershell -File C:\\Temp\\mcp-out\\run.ps1"']])).check(chat(1, tp))).busy, false);
+});
+
 test('P2c parseTree: an optional creation time at the end of a line; a bad one is a bad listing; the command line is still never kept', () => {
   const t = treeC([claude(10, 1), [11, 10, 'bash.exe', `bash -c "run ${SECRET}"`, 1766232000000], [12, 10, 'node.exe', 'node x.js']]);
   assert.equal(t.procs.get(11).created, 1766232000000);
