@@ -469,7 +469,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
   if (failed) {
     // One failed attempt is not worth an alert (the worker retries and nearly always succeeds): alert only when no push
     // has succeeded for backupAlertHours, then at most once a day until one does. See backup-alert.mjs.
-    const h = recordPushOutcome({ file: healthFile, ok: false, now: now(), afterMs: alertAfterMs, seedFile });
+    const h = recordPushOutcome({ file: healthFile, ok: false, now: now(), afterMs: alertAfterMs, seedFile, quiet });
     onLog(`backup failed (${mins} min): ${h.why}`);
     if (!quiet && h.alert) notifyFn('Claude backup is FAILING', `No backup has completed for ${Math.floor(h.sinceOkMs / 3600000)} hours. Your data is still safe locally. Check the sync log.`, { persist: true, tag: 'sync' });
     return { ok: false, failed, mins, alerted: !quiet && h.alert };

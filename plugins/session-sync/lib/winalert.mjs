@@ -18,6 +18,7 @@
  * Exports:
  *   showAlert({ script, app, title, text, logFile }, deps) -> Promise<{ shown, as, reason }>
  *   appendLine(file, line)                                 one log line, trimmed when big, never throws
+ *   flushAlerts()                                          resolves when every alert started so far has ended (call before process.exit)
  *   SHOW_TIMEOUT_MS, NOT_INSTALLED
  */
 
@@ -26,6 +27,10 @@ import { appendFileSync, statSync, readFileSync, writeFileSync, existsSync } fro
 import { platform } from 'node:os';
 
 export const SHOW_TIMEOUT_MS = 15000;
+const pending = new Set();
+/** Resolves when every alert started so far has ended (bounded by the 15 s limit each). A CLI that exits right after notify() awaits this first. */
+export async function flushAlerts() { await Promise.allSettled([...pending]); }
+
 export const NOT_INSTALLED = 'shared sender not installed';
 
 /** The argv for powershell.exe: an array, so no quoting of text or title is ever needed. */
@@ -41,7 +46,14 @@ export function senderArgs({ script, app, title, text }) {
  * @param {{spawnFn?: Function, platformFn?: Function, existsFn?: Function, timeoutMs?: number}} deps  test-only injection points
  * @returns {Promise<{shown: boolean, as: string|null, reason: string}>}
  */
-export function showAlert({ script, app, title, text, logFile = '' }, { spawnFn = spawn, platformFn = platform, existsFn = existsSync, timeoutMs = SHOW_TIMEOUT_MS } = {}) {
+export function showAlert(a, deps) {
+  const p = showAlertImpl(a, deps);
+  pending.add(p);
+  p.finally(() => pending.delete(p));
+  return p;
+}
+
+function showAlertImpl({ script, app, title, text, logFile = '' }, { spawnFn = spawn, platformFn = platform, existsFn = existsSync, timeoutMs = SHOW_TIMEOUT_MS } = {}) {
   const short = String(title).slice(0, 70);
   const finish = (r) => {
     if (logFile) appendLine(logFile, r.shown ? `alert shown (as ${r.as}): ${short}` : `alert NOT shown (${r.reason}): ${short}`);

@@ -31,11 +31,11 @@ const ms = (iso) => { const t = Date.parse(iso); return Number.isFinite(t) ? t :
 
 /**
  * Record one push outcome and decide whether to alert. Never throws.
- * @param {{file: string, ok: boolean, now?: number, afterMs?: number, repeatMs?: number, seedFile?: string}} o
+ * @param {{file: string, ok: boolean, now?: number, afterMs?: number, repeatMs?: number, seedFile?: string, quiet?: boolean}} o
  *   seedFile - an older file holding the time of the last good push (last-push.txt), used once when there is no record yet
  * @returns {{alert: boolean, sinceOkMs: number|null, why: string}}  `why` is a log-ready reason
  */
-export function recordPushOutcome({ file, ok, now = Date.now(), afterMs = BACKUP_ALERT_DEFAULT_HOURS * 3600 * 1000, repeatMs = BACKUP_ALERT_REPEAT_MS, seedFile = null }) {
+export function recordPushOutcome({ file, ok, now = Date.now(), afterMs = BACKUP_ALERT_DEFAULT_HOURS * 3600 * 1000, repeatMs = BACKUP_ALERT_REPEAT_MS, seedFile = null, quiet = false }) {
   try {
     let st = readJson(file);
     if (!st) {
@@ -54,6 +54,7 @@ export function recordPushOutcome({ file, ok, now = Date.now(), afterMs = BACKUP
       const lastAlert = ms(st.lastAlert);
       if (gap < afterMs) out = { alert: false, sinceOkMs: gap, why: `no alert: ${fmtH(gap)} since the last good backup, under ${fmtH(afterMs)}` };
       else if (lastAlert != null && now - lastAlert < repeatMs) out = { alert: false, sinceOkMs: gap, why: `no alert: one was sent ${fmtH(now - lastAlert)} ago` };
+      else if (quiet) out = { alert: false, sinceOkMs: gap, why: 'no alert: quiet run (nothing is shown, so the daily alert is kept for a real run)' };
       else { st.lastAlert = new Date(now).toISOString(); out = { alert: true, sinceOkMs: gap, why: `alert: no good backup for ${fmtH(gap)}` }; }
     }
     try { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(st)); } catch { /* the rule still answers; worst case it repeats */ }

@@ -80,3 +80,12 @@ test("notifyMode 'needs-you' shows no routine alert, like 'failures'", () => {
   assert.equal(notifyRoutine('needs-you', 't', 'b', {}, { markerFile: marker, notifyFn: () => { n++; } }), false);
   assert.equal(n, 0);
 });
+
+test('a quiet run shows nothing, so it does not use up the daily alert', () => {
+  const file = tmp();
+  recordPushOutcome({ file, ok: true, now: T0 });
+  const q = recordPushOutcome({ file, ok: false, now: T0 + 30 * H, quiet: true });
+  assert.equal(q.alert, false);
+  const real = recordPushOutcome({ file, ok: false, now: T0 + 31 * H });
+  assert.equal(real.alert, true, 'the next real run still gets its alert');
+});

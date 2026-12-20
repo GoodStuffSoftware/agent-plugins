@@ -15,7 +15,9 @@
 import { spawn } from 'node:child_process';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
-import { showAlert, appendLine } from './winalert.mjs';
+import { showAlert, appendLine, flushAlerts } from './winalert.mjs';
+
+export { flushAlerts };
 
 /** Where every Windows alert leaves one line: shown as which name, or not shown and why. */
 export const ALERT_LOG = join(homedir(), '.claude', 'session-sync', 'alerts.log');

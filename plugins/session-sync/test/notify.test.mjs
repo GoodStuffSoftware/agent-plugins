@@ -160,3 +160,13 @@ test('macOS and Linux paths are unchanged', () => {
   assert.deepEqual(calls[1].args, ['-a', 'Claude Session Sync', '-u', 'critical', 'T', 'B']);
   assert.ok(calls.every((c) => c.opts.windowsHide === true));
 });
+
+test('flushAlerts waits for every alert started so far', async () => {
+  const { flushAlerts } = await import('../lib/notify.mjs');
+  const spawnFn = fakeSpawn({ out: 'shown (as N)', code: 0 });
+  const f = logFile();
+  const p = showAlert({ script: 's.ps1', app: 'A', title: 'T', text: 'B', logFile: f }, { spawnFn, platformFn: win32, existsFn: yes });
+  await flushAlerts();
+  assert.match(readLog(f), /alert shown/, 'the log line exists once flushAlerts returns');
+  await p;
+});

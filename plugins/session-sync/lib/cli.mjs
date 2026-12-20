@@ -30,7 +30,7 @@
 
 import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
 import { gate, recordOwner, adoptClaim, releaseClaim, markDone, READ_MAX_MS } from './remote-check.mjs';
-import { notify, configureNotify } from './notify.mjs';
+import { notify, configureNotify, flushAlerts } from './notify.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
@@ -2256,8 +2256,8 @@ if (CFG.enabled === false && (cmd === 'push' || cmd === 'pull' || cmd === 'auto-
 // up front, so the failure is a clear message rather than a stack trace.
 if (cmd === 'push' || cmd === 'pull' || cmd === 'auto-pull') {
   const p = preflight(REMOTE);
-  if (!p.rclone) { remindSetupOnce('rclone is not installed.', 'rclone'); process.exit(0); }
-  if (!p.remoteConfigured) { remindSetupOnce(`No rclone remote matching "${REMOTE}".`, 'remote'); process.exit(0); }
+  if (!p.rclone) { remindSetupOnce('rclone is not installed.', 'rclone'); await flushAlerts(); process.exit(0); }
+  if (!p.remoteConfigured) { remindSetupOnce(`No rclone remote matching "${REMOTE}".`, 'remote'); await flushAlerts(); process.exit(0); }
   // Configured again after a lapse — allow a future reminder.
   try { if (existsSync(SETUP_NAGGED)) unlinkSync(SETUP_NAGGED); } catch {}
 }
@@ -2313,6 +2313,7 @@ try {
     const r = await push(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PUSH, new Date().toISOString()); await accountsDailyRemoteCheck(); }
     log(`push ${r.ok ? 'ok' : 'FAILED'} (${r.mins} min)${r.deferred?.length ? `, ${r.deferred.length} file(s) still changing were left for the next pass` : ''}`);
+    await flushAlerts();
     process.exit(r.ok || !strict ? 0 : 1);
   }
 
@@ -2324,6 +2325,7 @@ try {
     const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); }
     log(`pull ${r.ok ? 'ok' : 'FAILED'} (${r.secs}s)`);
+    await flushAlerts();
     process.exit(r.ok || !strict ? 0 : 1);
   }
 
@@ -2376,6 +2378,7 @@ try {
       const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
       if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); done(); }
       else log('auto-pull: pull failed — will check again at the next start');
+      await flushAlerts();
       process.exit(0);
     }
     const lock = acquireLock(LOCK_FILE);
@@ -2389,6 +2392,7 @@ try {
     log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — pulling`);
     const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); }
+    await flushAlerts();
     process.exit(0);
   }
 
