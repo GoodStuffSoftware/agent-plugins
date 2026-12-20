@@ -445,6 +445,29 @@ test('S6 no claim when the lock is busy, memory is low, the process list is unkn
   assert.equal((await decide(w, 1)).act, true, 'the next prompt goes ahead');
 });
 
+test('S6b a switch that stays unrecorded (a dead waiter) holds back the start claim for 10 minutes of the app run only; with a start claim it holds as before; a later record still gets its switch claim', async () => {
+  const w = world();
+  for (let i = 1; i <= 4; i++) put(w, i);
+  const st = startOf(w);
+  history(w, [[st - 3600_000, ME], [st + 1, OTHER]]);   // ends with another account and nothing records the sign-in
+  const early = await decide(w, 1, { now: st + 9 * MIN });
+  assert.deepEqual([early.act, early.reason], [false, 'switch-unrecorded'], 'under 10 minutes: no claim');
+  assert.equal(claims(w).length, 0);
+  const late = await decide(w, 1, { now: st + 11 * MIN });
+  assert.deepEqual([late.act, late.reason, late.kind], [true, 'claimed-now', 'start'], 'after 10 minutes the start goes ahead');
+  assert.deepEqual(claims(w), [`rc-wake-${st}`], 'a plain start claim, no switch claim: no switch time');
+  assert.equal(idsOf(late.text).length, 3);
+  // with the start claim taken the old rule is back: nothing goes until the sign-in is recorded
+  const again = await decide(w, 2, { now: st + 12 * MIN });
+  assert.deepEqual([again.act, again.reason], [false, 'switch-unrecorded']);
+  assert.deepEqual(claims(w), [`rc-wake-${st}`]);
+  // the waiter records the sign-in later: the switch claim comes as designed
+  history(w, [[st - 3600_000, OTHER], [st + 12 * MIN, ME]]);
+  const sw = await decide(w, 2, { now: st + 13 * MIN });
+  assert.deepEqual([sw.act, sw.kind], [true, 'switch']);
+  assert.equal(claims(w).some((n) => n === `rc-wake-${st}-s${st + 12 * MIN}`), true);
+});
+
 test('S7 this version installed into a running app: the owed list is created empty and a recorded switch is claimed, silently, no instruction ever', async () => {
   const w = world();
   for (let i = 1; i <= 4; i++) put(w, i);
