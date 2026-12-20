@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  readOwed, writeOwed, rollOwed, recordSnapshot, dropOwed, pickBatch, giveBack, addOwed, owedCounts, hasDue, batchSize, GB, MB, GAP_MS,
+  readOwed, writeOwed, rollOwed, recordSnapshot, dropOwed, pickBatch, giveBack, noteWaiterChance, addOwed, owedCounts, hasDue, batchSize, GB, MB, GAP_MS,
 } from '../lib/accounts/rcowed.mjs';
 import { eligible } from '../lib/accounts/rcrestore.mjs';
 
@@ -377,4 +377,72 @@ test('clock back: a nextAt further away than one gap is not trusted, the list is
   const far = { ...s, nextAt: NOW + 3 * 86400000 };   // written while the clock was ahead; the clock went back
   assert.equal(hasDue(far, NOW), true, 'more than one gap away: due');
   assert.equal(hasDue({ ...s, nextAt: NOW + GAP_MS }, NOW), false, 'exactly one gap: still quiet');
+});
+
+/* ---- final round: a chat the hook cannot prepare (over its size cap) ---- */
+
+test('T1 a chat given back for its size does not count until the waiter has had its chance; then it counts, three tries, and it is given up', () => {
+  const s0 = owedOf([1]);
+  let t = NOW;
+  const send = (st) => { const p = pickBatch(st, pickArgs(1, { now: t })); return p; };
+  let p = send(s0);
+  assert.deepEqual(p.ids, [sid(1)]);
+  let st = giveBack(p.state, [sid(1)], { now: t, size: [sid(1)] });
+  assert.equal(st.owed[sid(1)].tries, 0, 'the waiter has not looked yet: no counted try');
+  assert.ok(st.owed[sid(1)].big, 'remembered as a chat the hook cannot do');
+  // the waiter's pass has looked at it and did not clear it
+  const noted = noteWaiterChance(st, [sid(1)], { now: t + MIN });
+  assert.ok(noted.owed[sid(1)].big.waiterAt);
+  st = noted;
+  for (let round = 1; round <= 3; round++) {
+    t += 11 * MIN;
+    p = send(st);
+    assert.deepEqual(p.ids, [sid(1)], `round ${round}: still picked`);
+    st = giveBack(p.state, [sid(1)], { now: t, size: [sid(1)] });
+    assert.equal(st.owed[sid(1)].tries, round, `round ${round}: counted`);
+  }
+  t += 11 * MIN;
+  p = send(st);
+  assert.deepEqual(p.ids, [], 'three counted tries: given up');
+  assert.deepEqual(p.gaveUp, [sid(1)]);
+  assert.equal(p.state.owed[sid(1)].gaveUp, true);
+});
+
+test('T1 without a waiter the try counts anyway after the patience time (the chat never stays for good without a counted try)', () => {
+  let st = pickBatch(owedOf([1]), pickArgs(1)).state;
+  st = giveBack(st, [sid(1)], { now: NOW, size: [sid(1)] });
+  assert.equal(st.owed[sid(1)].tries, 0);
+  const p = pickBatch(st, pickArgs(1, { now: NOW + 31 * MIN }));
+  assert.deepEqual(p.ids, [sid(1)]);
+  const again = giveBack(p.state, [sid(1)], { now: NOW + 31 * MIN, size: [sid(1)] });
+  assert.equal(again.owed[sid(1)].tries, 1, 'counted: no waiter chance recorded, but the patience time is over');
+});
+
+test('T1 a time-budget or unknown give-back (not size) never counts and never marks the chat', () => {
+  const p = pickBatch(owedOf([1]), pickArgs(1));
+  const g = giveBack(p.state, [sid(1)], { now: NOW });
+  assert.equal(g.owed[sid(1)].tries, 0);
+  assert.equal(g.owed[sid(1)].big, undefined);
+});
+
+test('T1 chats the hook cannot do take no place from chats it can: they come after the others in the batch', () => {
+  const s = owedOf([1, 2, 3, 4, 5]);
+  for (const i of [1, 2, 3, 4]) s.owed[sid(i)].big = { at: NOW - MIN, waiterAt: null };
+  const p = pickBatch(s, pickArgs(5, { wakeMax: 1 }));
+  assert.deepEqual(p.ids, [sid(5)], 'chat 5 has the oldest activity, but it is the only one the hook can do: it goes first');
+  const q = pickBatch(s, pickArgs(5, { wakeMax: 4 }));
+  assert.equal(q.ids[0], sid(5));
+  assert.equal(q.ids.length, 4);
+});
+
+test('T1 a new run (restart or switch) and addOwed give a big chat a fresh start; the waiter note is idempotent and changes nothing else', () => {
+  let s = owedOf([1]);
+  s.owed[sid(1)].big = { at: NOW, waiterAt: null };
+  const rolled = rollOwed(s, base({ start: 2000, now: NOW + MIN })).state;
+  assert.equal(rolled.owed[sid(1)].big, undefined);
+  assert.equal(addOwed(s, sid(1), { now: NOW }).owed[sid(1)].big, undefined);
+  const a = noteWaiterChance(s, [sid(1), sid(9)], { now: NOW + MIN });
+  assert.equal(a.owed[sid(1)].big.waiterAt, NOW + MIN);
+  assert.equal(noteWaiterChance(a, [sid(1)], { now: NOW + 2 * MIN }), null, 'noted once: the first chance stays, nothing to write');
+  assert.equal(noteWaiterChance(owedOf([1]), [sid(1)], { now: NOW }), null, 'no big chat: nothing to note');
 });

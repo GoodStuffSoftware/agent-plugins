@@ -22,6 +22,7 @@ export const PER_CHAT = 250 * MB;       // about what one chat process costs
 export const GAP_MS = 10 * 60 * 1000;   // between two sends of the same chat, and between two batches
 export const MAX_TRIES = 3;
 export const UNION_MS = 15 * 60 * 1000; // a stop may already have been under way at the previous snapshot
+export const BIG_PATIENCE_MS = 30 * 60 * 1000;   // a chat the hook cannot prepare: after this long the give-back counts even if no waiter pass has looked at it
 const DAY = 86400000;
 
 const isNum = (x) => Number.isFinite(x);
@@ -113,7 +114,7 @@ export function rollOwed(state, o) {
   }
   const why = s.run.start !== start ? 'restart' : 'switch';
   for (const id of ids) if (!s.owed[id]) s.owed[id] = { since: now, lastSent: null, tries: 0, why, gaveUp: false };
-  for (const e of Object.values(s.owed)) { e.gaveUp = false; e.tries = 0; }
+  for (const e of Object.values(s.owed)) { e.gaveUp = false; e.tries = 0; delete e.big; }
   s.run = { start, acct, since: now };
   s.seen = emptySeen();
   return { state: s, changed: true, rolled: true, silentClaim: false };
@@ -228,6 +229,9 @@ export function pickBatch(state, o) {
     due.push({ id, r });
   }
   due.sort((a, b) => {
+    // final round (T1): a chat the hook could not prepare (over its size cap) comes after every chat it can do, so it never takes a place from one
+    const ba = s.owed[a.id].big ? 1 : 0, bb = s.owed[b.id].big ? 1 : 0;
+    if (ba !== bb) return ba - bb;
     const fa = a.r.rec?.remoteControlUserEnabled === true ? 0 : 1, fb = b.r.rec?.remoteControlUserEnabled === true ? 0 : 1;
     return fa - fb || (b.r.activity ?? 0) - (a.r.activity ?? 0) || (a.id < b.id ? -1 : 1);
   });
@@ -237,13 +241,23 @@ export function pickBatch(state, o) {
   return { state: s, ids, skipped: null, gaveUp, dropped: d.dropped };
 }
 
-/** Ids that were not sent after all (deferred, unknown): the try does not count. nextAt = now + 10 min so the next prompt does not retry at once. */
-export function giveBack(state, ids, { now }) {
+/**
+ * Ids that were not sent after all (deferred, unknown): the try does not count. nextAt = now + 10 min so the next prompt does not retry at once.
+ * o.size: the ids among them that the hook could not prepare because of its size caps. Those are remembered (`big`, so pickBatch puts them after the chats the
+ * hook can do) and the first give-back does not count; once the waiter has had its chance (`big.waiterAt`, noteWaiterChance) or BIG_PATIENCE_MS have passed,
+ * a give-back for size keeps the try, so the chat ends like any other that fails (three tries, then given up) instead of staying on the list for good.
+ */
+export function giveBack(state, ids, { now, size = [] }) {
   if (!state) return state;
   const s = structuredClone(state);
+  const bigIds = new Set(size);
   for (const id of ids) {
     const e = s.owed[id];
     if (!e) continue;
+    if (bigIds.has(id)) {
+      if (!e.big) e.big = { at: now, waiterAt: null };
+      if (e.big.waiterAt != null || now - e.big.at >= BIG_PATIENCE_MS) continue;   // counted: the try and the send time stay
+    }
     e.tries = Math.max(0, e.tries - 1);
     e.lastSent = null;
   }
@@ -251,11 +265,32 @@ export function giveBack(state, ids, { now }) {
   return s;
 }
 
+/** Ids that went out in the instruction: a `big` mark on them goes (a new state; the same one when there was none). */
+export function clearBig(state, ids) {
+  if (!state || !ids.some((id) => state.owed[id]?.big)) return state;
+  const s = structuredClone(state);
+  for (const id of ids) if (s.owed[id]) delete s.owed[id].big;
+  return s;
+}
+
+/** The waiter's ordinary pass has looked at these chats (and could not or need not do them). Returns the new state, or null when no `big` chat was newly noted. */
+export function noteWaiterChance(state, ids, { now }) {
+  if (!state) return null;
+  let s = null;
+  for (const id of ids) {
+    const e = state.owed[id];
+    if (!e?.big || e.big.waiterAt != null) continue;
+    s ??= structuredClone(state);
+    s.owed[id].big.waiterAt = now;
+  }
+  return s;
+}
+
 /** Add one chat as owed (why 'repair' by default). An entry that exists gets a new chance. o = { now, start, acct, why }. */
 export function addOwed(state, id, o) {
   const s = state ? structuredClone(state) : newState({ start: o.start, acct: o.acct, now: o.now });
   const e = s.owed[id];
-  if (e) { e.gaveUp = false; e.tries = 0; }
+  if (e) { e.gaveUp = false; e.tries = 0; delete e.big; }
   else s.owed[id] = { since: o.now, lastSent: null, tries: 0, why: o.why ?? 'repair', gaveUp: false };
   return s;
 }

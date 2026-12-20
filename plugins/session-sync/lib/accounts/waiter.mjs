@@ -36,7 +36,7 @@ import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass, owedRecords, makeLastLink, eligible, wakeClaimFile, defaultProjects } from './rcrestore.mjs';
-import { readOwed, writeOwed, recordSnapshot, snapshotChanged } from './rcowed.mjs';
+import { readOwed, writeOwed, recordSnapshot, snapshotChanged, noteWaiterChance } from './rcowed.mjs';
 import { trimStep } from './rctrim.mjs';
 import { queueBouncedRepairs, filterBusyRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
@@ -434,8 +434,11 @@ export async function runWaiter(ctx, o = {}) {
     // retries with a back-off for about 3 minutes (RC reconnected 3.5 minutes after that switch), logs each try, and has no per-pass cap (a
     // deferral would miss the window before RC reconnects).
     const sweep = all ? { liveBackoffMs: ctx.platform === 'win32' ? (o.sweepBackoffMs ?? SWEEP_BACKOFF_MS) : [], max: SWEEP_MAX, cimTimeoutMs: 25000, switchSweep: true } : {};   // off Windows the probe is never available: no back-off to wait out
+    // final round (T1): the owed chats (accounts/rc-owed.json, the ones not given up) are looked at whatever their age: the hook gives a chat back when its file is
+    // over the hook's size cap, and an owed chat older than `days` is otherwise never a candidate here. (The sweep has no age limit.)
+    let alsoIds; if (!all) { try { const st = readOwed(accPath(ctx, 'rc-owed.json')); const ids = st ? Object.entries(st.owed).filter(([, e]) => !e.gaveUp).map(([id]) => id) : []; if (ids.length) alsoIds = ids; } catch { /* no list: the ordinary look */ } }
     try {
-      const res = await (o.liveRelinkFn ?? liveRelinkPass)(ctx, { days: c.days, ...sweep, ...(o.rcOpts ?? {}), settings: c, all, log: (l) => o.log?.(l) });
+      const res = await (o.liveRelinkFn ?? liveRelinkPass)(ctx, { days: c.days, ...sweep, ...(alsoIds ? { alsoIds } : {}), ...(o.rcOpts ?? {}), settings: c, all, log: (l) => o.log?.(l) });
       // 0.5.12: a session that came back from a switch with a random name (idle, its CLI live): the repair is queued for the end of its own turn, never run mid-turn
       // 0.13.0 (A4): the same for a chat that shows the mark (`res.hidden`, idle, CLI live). Both routes go through the busy guard first: a chat with work in
       // the background (a shell, a helper, a waiting question), or one that cannot be told, is not queued now and is asked again on a later pass. One guard
@@ -497,6 +500,24 @@ export async function runWaiter(ctx, o = {}) {
       if (!lock.ok) o.log?.('waiter: owed-list snapshot skipped, another pass holds the accounts lock');
     } catch (e) { o.log?.(`waiter: owed-list snapshot failed: ${e?.message ?? e}`); }
   };
+  /**
+   * Final round (T1): a chat the hook gave back for its size (`big` in rc-owed.json) has had the waiter's chance once an ordinary pass that ran (a readable process
+   * list, the lock free) has looked at it and not left it for being too fresh, in the middle of a turn, deferred or unknown. From then on the hook's give-backs of it
+   * count as tries, so it ends like any other failing chat. Under the accounts lock; read first so nothing is locked when there is nothing to note. Never throws.
+   */
+  const chanceStep = async (res) => {
+    try {
+      if (!res || res.ran !== true || res.reason) return;
+      const file = accPath(ctx, 'rc-owed.json');
+      const st0 = readOwed(file);
+      if (!st0) return;
+      const left = new Set((Array.isArray(res.sessions) ? res.sessions : []).filter((x) => ['quiet', 'mid-turn', 'deferred', 'unknown', 'live', 'would-clear'].includes(x.outcome)).map((x) => x.id));
+      const ids = Object.entries(st0.owed).filter(([id, e]) => e.big && e.big.waiterAt == null && !left.has(id)).map(([id]) => id);
+      if (!ids.length) return;
+      const now = o.rcOpts?.now ?? ctx.now();
+      await withAccountsLock(ctx, async () => { const next = noteWaiterChance(readOwed(file), ids, { now }); if (next) writeOwed(file, next); });
+    } catch (e) { o.log?.(`waiter: owed-list chance note failed: ${e?.message ?? e}`); }
+  };
   const trimCfg = () => { try { const c = typeof o.rcTrim === 'function' ? o.rcTrim() : o.rcTrim; return c && c.enabled === true ? c : null; } catch { return null; } };
   /**
    * 0.13.0 (rc-fixes-plan 4): one trim step (rctrim.mjs trimStep), off unless rcTrim.enabled. After the snapshot; the chats this pass repaired or
@@ -516,7 +537,7 @@ export async function runWaiter(ctx, o = {}) {
     w.touched = new Set();
     let signedIn0 = null; try { signedIn0 = readSignedIn(ctx.userData); } catch { /* unreadable: the snapshot re-reads it */ }
     const res = await relinkStep(all);
-    if (!all) { await snapshotStep(res, signedIn0); await trimLook(w.touched); }
+    if (!all) { await chanceStep(res); await snapshotStep(res, signedIn0); await trimLook(w.touched); }
     return res;
   };
   /**

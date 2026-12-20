@@ -6,7 +6,7 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import {
@@ -415,7 +415,7 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
 });
 
 /** P7: the hook with `n` stale-link chats (2..n+1) besides its own; `size(i)` pads chat i's file to that many bytes (the link row stays at the end). */
-async function hookWorld(n, { size = () => 0, extra = {} } = {}) {
+async function hookWorld(n, { size = () => 0, extra = {}, age = (i) => 60_000 * i, seen = null } = {}) {
   const w = world();
   writeFileSync(join(w.userData, 'lockfile'), '');
   const now = Date.now();
@@ -423,18 +423,22 @@ async function hookWorld(n, { size = () => 0, extra = {} } = {}) {
   const files = {};
   const mk = (i) => {
     const tp = session(w, i, { link: `cse_${i}`, nhb: true, at: iso(now - 86400_000) });
-    putRecord(w.folder.path, i, { lastActivityAt: iso(now - 60_000 * i), title: `S${i}`, remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
+    putRecord(w.folder.path, i, { lastActivityAt: iso(now - age(i)), title: `S${i}`, remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
     if (size(i) > 0) writeFileSync(tp, `${JSON.stringify({ type: 'user', message: 'x'.repeat(size(i)) })}\n${readFileSync(tp, 'utf8')}`);
     setMtime(tp, now - 3600_000);
     files[i] = tp;
   };
   for (let i = 1; i <= n + 1; i++) mk(i);
   writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(now - 20 * 86400_000), acct: ME }]));
-  const d = await wakeWithRelink(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set(), ...extra });
+  // `seen`: ids a previous app run had on Remote Control (a chat older than the days window is owed only this way, never by the first fill)
+  if (seen) writeFileSync(join(w.acc, 'rc-owed.json'), JSON.stringify({ v: 1, run: { start: 1, acct: ME.slice(0, 8), since: now - 6 * 86400_000 }, seen: { at: now - 5 * 86400_000, ids: seen.map(sid), prevAt: null, prevIds: [] }, owed: {}, runs: 0, nextAt: 0, lastSkip: null }));
+  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set(), ...extra };
+  const d = await wakeWithRelink(w.ctx, opts);
   const owed = JSON.parse(readFileSync(join(w.acc, 'rc-owed.json'), 'utf8')).owed;
   const sidOf = (i) => sid(i);
   const cleared = (i) => lastBridgeEntry(files[i]).bridgeSessionId === '';
-  return { w, d, files, owed, sidOf, cleared };
+  const owedNow = () => JSON.parse(readFileSync(join(w.acc, 'rc-owed.json'), 'utf8')).owed;
+  return { w, d, files, owed, sidOf, cleared, now, opts, owedNow };
 }
 
 test('L22b P7 inside the hook a chat over the per-file cap is left to the waiter whatever way its link was found: not rewritten, back on the list, no counted try', async () => {
@@ -446,6 +450,56 @@ test('L22b P7 inside the hook a chat over the per-file cap is left to the waiter
   assert.equal(r.d.text.includes(sid(2)), false);
   assert.equal(r.d.text.includes(sid(3)), true);
   assert.equal(r.owed[sid(2)].tries, 0, 'no counted try');
+});
+
+test('L22b2 T1 a chat owed from an earlier run, older than the days window, over the hook\'s size cap: the hook gives it back, the waiter\'s ordinary pass clears it, the next hook sends it; never stuck, never blocking', async () => {
+  const { runWaiter } = await import('../lib/accounts/waiter.mjs');
+  const { emptyState, saveState, resetMutations } = await import('../lib/accounts/state.mjs');
+  const DAY = 86400_000;
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 }, age: (i) => (i === 2 ? 5 * DAY : 60_000 * i), seen: [2] });
+  assert.equal(r.cleared(2), false, 'round 1: the hook did not rewrite the big chat');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.owed[sid(2)].tries, 0);
+  assert.ok(r.owed[sid(2)].big, 'remembered as one the hook cannot do');
+  assert.equal(r.cleared(3), true, 'the small chat of this prompt was done');
+  // the waiter: its ordinary pass (not the switch sweep) with the real relink and no caps
+  const appFile = join(r.w.root, 'app.json');
+  writeFileSync(appFile, JSON.stringify({ running: true, signedIn: ME, startedAtMs: 1 }));
+  process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
+  saveState(r.w.ctx, emptyState(r.w.store));
+  r.w.ctx.setNow(r.now + 5 * 60_000);
+  let t = 0; let sleeps = 0;
+  try {
+    await runWaiter(r.w.ctx, {
+      watchLockfile: false, gapMs: 150, pollMs: 1, probeEveryMs: 1, watch: true, reason: 'watch', notify: () => {},
+      clock: () => (t += 100), sleep: async () => { if (++sleeps >= 12) { try { unlinkSync(join(r.w.acc, 'waiter.claim')); } catch { /* gone */ } } },
+      rcRestore: { ...RC_DEFAULTS, enabled: true }, rcOpts: { projects: r.w.projects, liveCliIds: () => new Set(), rcLog: null },
+      liveEveryMs: 100, log: () => {}, listTree: async () => null,
+    });
+  } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
+  assert.equal(r.cleared(2), true, 'the waiter\'s ordinary pass reached the old owed chat and cleared its link');
+  const again = await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + 11 * 60_000 });
+  assert.equal(again.act, true);
+  assert.ok(again.text.includes(sid(2)), 'round 2: the hook sends it');
+  assert.equal(r.owedNow()[sid(2)].big, undefined, 'sent: the mark is gone');
+});
+
+test('L22b3 T1 a big chat the waiter could not clear is counted once the waiter has looked and ends after three tries', async () => {
+  const DAY = 86400_000;
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 }, age: (i) => (i === 2 ? 5 * DAY : 60_000 * i), seen: [2] });
+  const st = () => r.owedNow()[sid(2)];
+  assert.equal(st().tries, 0);
+  // the waiter has looked (as its pass records) and left it: from now on every give-back counts
+  const { readOwed, writeOwed, noteWaiterChance } = await import('../lib/accounts/rcowed.mjs');
+  const f = join(r.w.acc, 'rc-owed.json');
+  writeOwed(f, noteWaiterChance(readOwed(f), [sid(2)], { now: r.now + 60_000 }));
+  for (let round = 1; round <= 3; round++) {
+    const d = await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + round * 11 * 60_000 });
+    assert.equal(d.givenBack, 1, `round ${round}: handed back`);
+    assert.equal(st().tries, round, `round ${round}: counted`);
+  }
+  await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + 5 * 11 * 60_000 });
+  assert.equal(st().gaveUp, true, 'ends like any other chat that fails');
 });
 
 test('L22c P7 the files to be rewritten count against the total cap: what does not fit is left to the waiter', async () => {

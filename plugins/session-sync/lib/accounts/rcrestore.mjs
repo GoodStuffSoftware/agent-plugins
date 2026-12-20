@@ -35,7 +35,7 @@ import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './apps
 import { makeForeign, classifyAll, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, overLimitKnown, overLimitRemember, overLimitForget, rowsOverLimit, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
 import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor, LINK_ROW_LIMIT } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
-import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
+import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, clearBig, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
 
@@ -1261,15 +1261,21 @@ export async function wakeWithRelink(ctx, o = {}) {
       d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, mono, deadlineAt, hookCliSessionId: o.sessionId, days: s.days, settings: s, alsoIds: ids, max: Math.max(s.liveMax ?? RC_DEFAULTS.liveMax, ids.length) });
     } catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
     // ids that could not be prepared (the size cap, an unknown process list, a busy lock) leave the text and go back on the list without a counted try
+    // (final round, T1: one over the size cap is counted once the waiter's ordinary pass has had its chance, so it ends after three tries; a send clears the mark)
     if (d.live && ids.length) {
-      const notReady = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred' || x.outcome === 'deferred-size').map((x) => x.id)]);
+      const bySize = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'deferred-size').map((x) => x.id)]);
+      const notReady = new Set([...bySize, ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred').map((x) => x.id)]);
       const back = ids.filter((id) => notReady.has(id));
-      if (back.length) {
+      const sent = ids.filter((id) => !notReady.has(id));
+      let marked = false; try { const st0 = readOwed(owedFile(ctx)); marked = !!st0 && sent.some((id) => st0.owed[id]?.big); } catch { /* the lock path reads it again */ }
+      if (back.length || marked) {
         const now = o.now ?? ctx.now();
         try {
-          const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), giveBack(st, back, { now })); });
+          const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), clearBig(back.length ? giveBack(st, back, { now, size: back.filter((id) => bySize.has(id)) }) : st, sent)); });
           if (!lock.ok) o.log?.('rc-owed: could not give the unprepared chats back (the accounts lock is busy)');
         } catch (e) { o.log?.(`rc-owed: could not give the unprepared chats back: ${e?.message ?? e}`); }
+      }
+      if (back.length) {
         d.ids = ids.filter((id) => !back.includes(id));
         d.givenBack = back.length;
         d.text = wakeInstruction({ ids: d.ids, ...d.wake });

@@ -54,7 +54,7 @@ async function run({ setup, relink, liveCliIds, rcTrim, trimStepFn, steps = 30, 
   const { runWaiter } = await import('../lib/accounts/waiter.mjs');
   const { emptyState, saveState, resetMutations } = await import('../lib/accounts/state.mjs');
   const w = world();
-  setup?.(w);
+  await setup?.(w);
   const appFile = join(w.root, 'app.json');
   writeFileSync(appFile, JSON.stringify({ running: true, signedIn: ME, startedAtMs: 1 }));
   process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
@@ -175,4 +175,41 @@ test('N11 the file stays free of titles and link ids (only 8-character account p
   const text = readFileSync(join(w.acc, 'rc-owed.json'), 'utf8');
   assert.ok(!/Chat \d/.test(text) && !text.includes('cse_'));
   assert.ok(existsSync(join(w.acc, 'rc-owed.json')));
+});
+
+/* ---- final round, T1: the ordinary pass also covers the owed chats, whatever their age; the waiter's chance is noted ---- */
+
+const owedFileOf = async (w, owed) => {
+  const { lockStartedAtMs } = await import('../lib/accounts/appstate.mjs');
+  const start = lockStartedAtMs(w.ctx);
+  const s = { v: 1, run: { start, acct: ME.slice(0, 8), since: NOW }, seen: { at: null, ids: [], prevAt: null, prevIds: [] }, owed: {}, runs: 1, nextAt: 0, lastSkip: null };
+  for (const [id, e] of Object.entries(owed)) s.owed[id] = { since: NOW, lastSent: null, tries: 0, why: 'restart', gaveUp: false, ...e };
+  writeFileSync(join(w.acc, 'rc-owed.json'), JSON.stringify(s));
+};
+
+test('T1a the ordinary pass passes the ids in rc-owed.json (not the given-up ones) as alsoIds', async () => {
+  const seen = [];
+  await run({
+    setup: async (w) => { three(w); await owedFileOf(w, { [sid(7)]: {}, [sid(8)]: { gaveUp: true, tries: 3 } }); },
+    relink: async (_c, o) => { seen.push(o); return { acct: ME, live: new Set([cli(1)]) }; }, steps: 6,
+  }).catch(() => {});
+  const first = seen.find((o) => !o.all);
+  assert.ok(first, 'an ordinary pass ran');
+  assert.deepEqual([...(first.alsoIds ?? [])], [sid(7)]);
+});
+
+test('T1b the waiter notes its chance on a big chat once its pass has looked at it (ran, not unknown, not quiet or mid-turn); not before', async () => {
+  const mark = (w) => owedOf(w).owed[sid(7)]?.big;
+  const big = { at: NOW - 60_000, waiterAt: null };
+  const go = (relink) => run({
+    setup: async (w) => { three(w); chat(w, 7, { link: "" }); await owedFileOf(w, { [sid(7)]: { big } }); }, relink, steps: 6,
+  });
+  const ok = await go(async () => ({ ran: true, acct: ME, live: new Set([cli(1)]), sessions: [] }));
+  assert.ok(mark(ok.w)?.waiterAt, 'looked at: the chance is noted');
+  const quiet = await go(async () => ({ ran: true, acct: ME, live: new Set([cli(1)]), sessions: [{ id: sid(7), outcome: 'quiet' }] }));
+  assert.equal(mark(quiet.w)?.waiterAt ?? null, null, 'a chat left alone for being too fresh has not had its chance');
+  const unknown = await go(async () => ({ ran: true, acct: ME, live: new Set([cli(1)]), unknown: 1, sessions: [{ id: sid(7), outcome: 'unknown' }] }));
+  assert.equal(mark(unknown.w)?.waiterAt ?? null, null);
+  const locked = await go(async () => ({ ran: false, reason: 'locked', acct: ME, live: new Set([cli(1)]) }));
+  assert.equal(mark(locked.w)?.waiterAt ?? null, null, 'a pass that did not run');
 });
