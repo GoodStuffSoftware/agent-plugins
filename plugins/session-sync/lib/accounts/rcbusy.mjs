@@ -9,7 +9,9 @@
  *   - the process list is unknown                                         [unknown-processes]
  *   - the transcript cannot be read                                        [transcript-unreadable]
  *   - a helper transcript `<transcript minus .jsonl>/subagents/*.jsonl` was written in the last 5 minutes, or the folder cannot be listed [subagent-recent|subagents-unreadable]
- *   - a tool call (tool_use) in the last ~4 MB of the transcript has no result yet: a question or permission waits, or a tool is running [open-tool-use]
+ *   - a tool call (tool_use of an assistant row) in the last ~4 MB of the transcript has no result (tool_result of a user row) and no turn end (an assistant row
+ *     with stop_reason end_turn) after it: a question or permission waits, or a tool is running. Helper rows (isSidechain) and the other row types (api-request-blob
+ *     copies) do not count [open-tool-use]
  *   - a process below that CLI's claude.exe is bash, sh, powershell, pwsh, cmd, python* or node, except: the subtree of an MCP server (not background work; a bash,
  *     sh, powershell or pwsh is never taken for one, whatever its command line names), and, for a repair asked for by the chat's own turn end (ownTurnEnd), the subtree
  *     of a hook process that can be shown to be one of this turn end (not a shell of the Bash tool, created at most HOOK_FRESH_MS ago; no creation time = not shown)   [child-process]
@@ -187,16 +189,22 @@ export function hasOpenToolUse(transcript, tailBytes = TOOL_TAIL_BYTES) {
     text = buf.toString('utf8', 0, got);
     if (start > 0) { const nl = text.indexOf('\n'); text = nl < 0 ? '' : text.slice(nl + 1); }   // the first line of a tail is cut
   } finally { closeSync(fd); }
-  const open = new Set();
+  // Only the chat's own rows count: type assistant for a call, type user for a result, never a helper's (isSidechain). The file holds other rows with the same
+  // message shape (api-request-blob: a timestamp-less copy of one message of an API request, written after the real rows), and a copy of a call that follows its
+  // result must not reopen it. An id whose result was seen is closed for good; an assistant row with stop_reason end_turn closes every call before it (a turn
+  // cannot end while one of its calls waits: a killed turn followed by a finished one is over). A call with no such end after it stays open.
+  const open = new Set(); const closed = new Set();
   for (const line of text.split('\n')) {
-    if (!line.includes('tool_use') && !line.includes('tool_result')) continue;
+    if (!line.includes('tool_use') && !line.includes('tool_result') && !line.includes('end_turn')) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (!o || o.isSidechain === true) continue;
-    const content = o.message?.content;
-    if (!Array.isArray(content)) continue;
-    for (const b of content) {
-      if (b?.type === 'tool_use' && typeof b.id === 'string') open.add(b.id);
-      else if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') open.delete(b.tool_use_id);
+    if (o.type === 'assistant') {
+      if (o.message?.stop_reason === 'end_turn') open.clear();
+      const content = o.message?.content;
+      if (Array.isArray(content)) for (const b of content) if (b?.type === 'tool_use' && typeof b.id === 'string' && !closed.has(b.id)) open.add(b.id);
+    } else if (o.type === 'user') {
+      const content = o.message?.content;
+      if (Array.isArray(content)) for (const b of content) if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') { open.delete(b.tool_use_id); closed.add(b.tool_use_id); }
     }
   }
   return open.size > 0;

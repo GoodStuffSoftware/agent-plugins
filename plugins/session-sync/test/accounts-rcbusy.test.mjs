@@ -136,6 +136,48 @@ test('B10 a tool call without its result (a question or permission waits, a tool
   assert.equal((await g.check(chat(4, mixed))).busy, true, 'one of two still open');
 });
 
+// 0.13.0 on real data: the chat file also holds `api-request-blob` rows (no timestamp; keys hash, message, sessionId, type): a copy of one message of an API request,
+// message {role, content[]}, written AFTER the real rows, so a blob copy of a call comes after that call's result. Made-up content below, real row forms.
+const blob = (message) => ({ type: 'api-request-blob', hash: 'h1', sessionId: 's1', message });
+const blobUse = (id) => blob({ role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: {} }] });
+const blobResult = (id) => blob({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] });
+const ended = () => ({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } });
+const openIn = (w, n, rows) => hasOpenToolUse(w.transcript(n, rows));
+
+test('B10a a blob copy of a call that came after its result does not reopen it (the false busy of 7 of 14 running chats)', () => {
+  const w = world();
+  assert.equal(openIn(w, 1, [use('t1'), result('t1'), blobUse('t1')]), false, 'the copy follows the result');
+  assert.equal(openIn(w, 2, [use('t1'), result('t1'), blobUse('t1'), blobResult('t1'), blobUse('t2')]), false, 'a blob call of a call the real rows never made');
+  assert.equal(openIn(w, 3, [blobUse('t9')]), false, 'a blob alone is not a call of the chat');
+});
+
+test('B10b only real chat rows close a call: a blob copy of a result does not, a real result does, also before a later copy of the call', () => {
+  const w = world();
+  assert.equal(openIn(w, 1, [use('t1'), blobResult('t1')]), true, 'a copy of a result is not the result');
+  assert.equal(openIn(w, 2, [use('t1'), result('t1')]), false);
+  assert.equal(openIn(w, 3, [use('t1'), result('t1'), use('t1')]), false, 'a real copy of a closed call, later: still closed');
+  assert.equal(openIn(w, 4, [{ ...result('t1'), isSidechain: true }, use('t1')]), true, 'a helper\'s result is not the chat\'s');
+});
+
+test('B10c a finished turn (assistant end_turn) closes every call before it; a call after it, or one of the running turn, stays open', () => {
+  const w = world();
+  assert.equal(openIn(w, 1, [use('t1'), ended()]), false, 'a killed turn followed by a finished one');
+  assert.equal(openIn(w, 2, [use('t1'), use('t2'), result('t2'), ended()]), false);
+  assert.equal(openIn(w, 3, [use('t1'), ended(), use('t2')]), true, 'a question waits after an earlier ended turn');
+  assert.equal(openIn(w, 4, [use('t0'), ended(), use('t1'), use('t2'), result('t1')]), true, 'parallel calls of the running turn, one result missing');
+  assert.equal(openIn(w, 5, [use('t1'), { ...ended(), isSidechain: true }]), true, 'a helper\'s end_turn is not the chat\'s');
+  assert.equal(openIn(w, 6, [use('t1'), { type: 'assistant', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'x' }] } }]), true, 'only end_turn ends a turn');
+  assert.equal(openIn(w, 7, [use('t1'), blob({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'x' }] })]), true, 'a blob is not the chat\'s end of turn');
+});
+
+test('B10d the guard: a chat with blob copies after the results and an old killed turn is not busy; a waiting question after them is', async () => {
+  const w = world(); const g = guardOf(w, treeOf([claude(10, 1)]));
+  const idle = w.transcript(1, [use('t1'), ended(), use('t2'), result('t2'), blobUse('t2'), blobResult('t2'), ended()]);
+  assert.equal((await g.check(chat(1, idle))).busy, false);
+  const asking = w.transcript(2, [use('t1'), ended(), use('t2'), blobUse('t1')]);
+  assert.deepEqual([(await g.check(chat(2, asking))).busy, (await g.check(chat(2, asking))).reason], [true, 'open-tool-use']);
+});
+
 test('B11 only the last ~4 MB are read: a use before the tail is not seen, a cut first line is dropped, and a use inside the tail is', () => {
   const w = world();
   const filler = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(200) } });

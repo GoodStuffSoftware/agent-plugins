@@ -23,6 +23,7 @@
 
 * **session-sync:** `accounts rc-repair` turns every link row into a clearing row, so a repaired chat no longer comes back with its history hidden.
 * **session-sync:** a trim's temporary file is left out of syncs.
+* **session-sync:** a chat that is idle at the prompt is no longer taken for one with a tool call still waiting. The chat file also holds `api-request-blob` rows, copies of API request messages, written after the real rows; a copy of a call that follows its result looked like an open call. Only the chat's own rows count now, a result closes its call for good, and a finished turn closes the calls before it.
 
 ## 0.12.0 - 2026-12-17
 
