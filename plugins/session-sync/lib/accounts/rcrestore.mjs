@@ -104,14 +104,16 @@ const CHUNK = 256 * 1024;
  * file backwards in blocks and decodes only the lines that hold the marker; no other line is ever decoded or parsed (the CLI re-appends the
  * entry every turn, so the last one is near the end).
  */
-export function scanBridgeEntries(file, visit) {
+export function scanBridgeEntries(file, visit, o = {}) {
   let fd;
-  try { fd = openSync(file, 'r'); } catch { return; }
+  try { fd = openSync(file, 'r'); } catch { return { complete: true, read: 0 }; }
+  let read = 0;
   try {
     let pos = fstatSync(fd).size;
     let carry = Buffer.alloc(0);
     while (pos > 0) {
-      const n = Math.min(CHUNK, pos); pos -= n;
+      if (o.maxBytes != null && read >= o.maxBytes) return { complete: false, read };   // 0.13.0: the hook's size cap: the rest is the waiter's
+      const n = Math.min(CHUNK, pos); pos -= n; read += n;
       const b = Buffer.alloc(n); readSync(fd, b, 0, n, pos);
       const data = carry.length ? Buffer.concat([b, carry]) : b;
       let end = data.length;
@@ -124,7 +126,7 @@ export function scanBridgeEntries(file, visit) {
         let le = data.indexOf(10, i); if (le < 0) le = data.length;
         let o = null;
         try { o = JSON.parse(data.subarray(ls, le).toString('utf8')); } catch { /* a partial line */ }
-        if (o && o.type === 'bridge-session' && visit(o) === true) return;
+        if (o && o.type === 'bridge-session' && visit(o) === true) return { complete: true, read };
         end = ls > 0 ? ls - 1 : 0;
       }
       if (unresolved) { carry = data.subarray(0, end); continue; }   // only what was not visited yet (entries after `end` were handed to visit already)
@@ -132,6 +134,7 @@ export function scanBridgeEntries(file, visit) {
       carry = nl < 0 ? data : data.subarray(0, nl);                      // the head of a line that began in an earlier block
     }
   } finally { try { closeSync(fd); } catch { /* ignore */ } }
+  return { complete: true, read };
 }
 
 /** The LAST bridge-session entry of a transcript, or null. */
@@ -149,7 +152,10 @@ export function lastLinkedEntry(file, o = {}) {
   let st; try { st = statSync(file); } catch { return null; }
   if (noLinkKnown(o.ctx, file, st)) return null;
   let found = null;
-  scanBridgeEntries(file, (e) => { if (typeof e.bridgeSessionId === 'string' && e.bridgeSessionId) { found = e; return true; } return false; });
+  // o.maxBytes: the hook's size cap per file (o.out.deferred = true when the scan stopped there with no answer: the waiter, which has no cap, does it); o.out.read = bytes read
+  const sc = scanBridgeEntries(file, (e) => { if (typeof e.bridgeSessionId === 'string' && e.bridgeSessionId) { found = e; return true; } return false; }, { maxBytes: o.maxBytes });
+  if (o.out) o.out.read = (o.out.read ?? 0) + sc.read;
+  if (!found && !sc.complete) { if (o.out) o.out.deferred = true; return null; }
   if (!found) { try { const st2 = statSync(file); if (st2.size === st.size && st2.mtimeMs === st.mtimeMs) noLinkRemember(o.ctx, file, st); } catch { /* gone */ } }
   return found;
 }
@@ -204,7 +210,8 @@ export function isGoneBounce(file, entry) {
  * repeats of it, and the next entry must be a DIFFERENT non-empty link (a reattach target existed), with the link marked noHistoryBackfill
  * and no history-suppression line. Returns that link's entry, or null.
  */
-export function bounceBeforeClear(file) {
+export function bounceBeforeClear(file, o = {}) {
+  if (o.ctx) { try { if (noLinkKnown(o.ctx, file, statSync(file))) return null; } catch { /* gone: the scan below finds nothing */ } }   // 0.13.0: a file known to hold no id row has no bounce
   let link = null; let prev; let seen = false;
   scanBridgeEntries(file, (o) => {
     if (!link) { if (o.bridgeSessionId) link = o; return false; }
@@ -245,12 +252,15 @@ export function suppressedMint(file, entry, cutoff, fc) {
  * (rclinks.mjs suppressedClearedEntry): the next resume then mints a history-allowed link titled from the transcript. A second suppressed
  * mint of the same session is reported only. No identity target, or an unreadable file: not clearable.
  */
-export function suppressedClearable(ctx, acct, file, cliSessionId) {
+export function suppressedClearable(ctx, acct, file, cliSessionId, signInAt = null) {
   try {
-    if (suppressedClearedEntry(ctx, cliSessionId)) return false;
+    // 0.13.0: once per sign-in (rclinks linksForgotten); the old suppressedCleared entries came from the append that did not help: ignored here
+    if (!linksForgottenAllows(ctx, cliSessionId, signInAt)) return false;
     const t = identityTarget(ctx, acct);
     if (!t) return false;
-    return rewriteTranscript(file, t).status === 'unchanged';
+    // a dry rewrite: nothing but link rows may be left to change (identity rows or a history-suppression row come first), and not over the row limit
+    const r = rewriteTranscript(file, t, { links: 'auto' });
+    return (r.status === 'unchanged' || r.status === 'would-change') && r.rows === 0 && (r.hs ?? 0) === 0 && r.overLimit !== true;
   } catch { return false; }
 }
 
@@ -330,12 +340,17 @@ export function rcPlan(ctx, o = {}) {
   const projects = o.projects ?? defaultProjects();
   const fc = o.foreignCheck ?? makeForeign(ctx, acct, o);
   Object.defineProperty(plan, 'foreignCheck', { value: fc, enumerable: false });   // applyPlan asks it again right before each write
+  const idt = identityTarget(ctx, acct);
   for (const r of recent) {
     const tp = findTranscript(projects, r.rec);
     if (!tp) { plan.noTranscript++; continue; }
     const b = lastBridgeEntry(tp);
     const why = linkReason(fc, b, tp);
     if (why) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why });
+    else if (idt) {   // 0.13.0: no stale link, but the next link would start with the history hidden (foreign owner, no owner, the mark): rewritten like the rest
+      const l = lastLinkedEntry(tp, { ctx });
+      if (hiddenNext(l, idt)) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext' });
+    }
   }
   if (o.persist) fc.flush();   // only a pass that writes keeps the ledger: a plan read (dry run, logon check) changes nothing on disk
   const elig = recent.filter((r) => eligible(r.rec));
@@ -457,17 +472,21 @@ export function applyPlan(ctx, plan, o = {}) {
   for (const a of plan.relink) {
     if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${a.id}: not cleared, the app started`); break; }
     try {
-      const again = lastBridgeEntry(a.transcript);                     // verified right before the write
-      if (linkReason(plan.foreignCheck, again, a.transcript) === null) { res.skipped++; continue; }
+      // verified right before the write: the same reason still holds (hiddenNext: the same last id row, still hiding)
+      if (a.why === 'hiddenNext') { const l = lastLinkedEntry(a.transcript, { ctx }); if (l?.bridgeSessionId !== a.link || !hiddenNext(l, identityTarget(ctx, plan.acct))) { res.skipped++; continue; } }
+      else if (linkReason(plan.foreignCheck, lastBridgeEntry(a.transcript), a.transcript) === null) { res.skipped++; continue; }
+      if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${a.id}: not cleared, the app started`); break; }   // again right before the write: the list is empty only while the app is stopped
       ensureBackupDir();
-      copyFileSync(a.transcript, join(backupDir, `${a.cliSessionId}.jsonl`));
-      appendClearLine(a.transcript, a.cliSessionId);
-      appendTitleRows(a.transcript, a.cliSessionId, a.title);
+      const how = forgetLinks(ctx, plan.acct, { transcript: a.transcript, cliSessionId: a.cliSessionId, title: a.title, live: new Set(), backupDir, quietMs: 0, mode: 'auto', now, log,
+        beforeLinks: (ids) => ids.forEach((id) => plan.foreignCheck?.classify?.(id, a.transcript)) });
+      if (how === 'changed') { res.skipped++; continue; }   // refused or raced: the next pass retries
+      if (how === 'failed') { res.relinkFailed++; res.status = 'partial'; continue; }
       res.relinked++;
-      log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link}; backup ${backupDir}`);
+      log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link} (${a.why}, ${how}); backup ${backupDir}`);
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
   }
 
+  try { plan.foreignCheck?.flush?.(); } catch { /* the ledger is a cache */ }   // dates of the link ids that left their files
   const written = [];   // identities taken right after each write, saved once after the loop (still under the caller's lock), not once per write
   try {
   for (const t of due) {
