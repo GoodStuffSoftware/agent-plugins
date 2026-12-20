@@ -198,25 +198,25 @@ test('U7 accounts ready: the suppressed sessions are a warning (rc-names-suppres
 /* ------------------------------------------------------------------ the wake notice */
 
 const put = (w, n, over = {}) => putRecord(w.folder.path, n, { lastActivityAt: iso(w.now - 60_000), ...over });
-const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(n), now: w.now, projects: w.projects, ...extra });
+const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(n), now: w.now, projects: w.projects, liveCliIds: () => new Set(), freeMem: 16 * 1024 ** 3, rcLog: null, ...extra });   // 0.13.0: async; the seams keep it off the process list and the machine's memory
 const tpOf = (w, n) => join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
 
-test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed: the tray line, with the Windows wording', () => {
+test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed: the tray line, with the Windows wording', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) });
   session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
-  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  const d = await decide(w, 1, { appLog: join(w.root, 'no-such.log') });
   assert.equal(d.relinkOwed, 1);
   assert.ok(d.text.includes(RELINK_OWED_TEXT));
   assert.match(d.text, /not a Windows restart/);
 });
 
-test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', () => {
+test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
   session(w, 1, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(1) } });
   session(w, 2, { shape: 'afterClear', at: BEFORE, rec: { cliSessionId: cli(2) } });   // dated before the sign-in: foreign/stale by the dating, same shape
-  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  const d = await decide(w, 1, { appLog: join(w.root, 'no-such.log') });
   assert.equal(d.act, true);
   assert.equal(d.relinkOwed, undefined);
   assert.equal(d.text.includes(RELINK_OWED_TEXT), false);
@@ -239,7 +239,7 @@ function localTs(ms) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-test('W4 after the app\'s own update relaunch the notice drops the Windows wording; an unrelated or distant log line does not', () => {
+test('W4 after the app\'s own update relaunch the notice drops the Windows wording; an unrelated or distant log line does not', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) });
   session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
@@ -247,7 +247,7 @@ test('W4 after the app\'s own update relaunch the notice drops the Windows wordi
   const log = join(w.root, 'main.log');
   writeFileSync(log, `${localTs(run - 60_000)} [info] stealth-relaunch: Version changed since the last launch (2.1.339 -> 2.1.341)\n`);
   assert.equal(stopWasUpdateRelaunch(log, run), true);
-  const d = decide(w, 1, { appLog: log });
+  const d = await decide(w, 1, { appLog: log });
   assert.equal(d.relinkOwed, 1);
   assert.ok(d.text.includes(RELINK_OWED_TEXT_UPDATE));
   assert.match(d.text, /after the app update/);

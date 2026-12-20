@@ -368,10 +368,12 @@ test('L22 rc-wake: the claiming prompt runs the relink once, before it returns t
   const mine = mk(1, true); const other = mk(2, true);
   writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(now - 20 * 86400_000), acct: ME }]));
   let asked = 0;
-  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, liveCliIds: () => { asked++; return new Set(); } };
+  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => { asked++; return new Set(); } };
   const d = await wakeWithRelink(w.ctx, opts);
   assert.equal(d.act, true);
-  assert.match(d.text, /list_sessions/);
+  assert.ok(d.text.includes(sid(2)), 'the instruction names the other chat');
+  assert.equal(d.text.includes(sid(1)), false, 'not the chat it runs in');
+  assert.doesNotMatch(d.text, /list_sessions/);
   assert.equal(lastBridgeEntry(other).bridgeSessionId, '', 'cleared before the instruction was returned');
   assert.equal(lastBridgeEntry(mine).bridgeSessionId, 'cse_1', 'the hook\'s own session is left alone');
   assert.deepEqual([d.live.cleared.length, d.live.self], [1, 1]);
@@ -391,7 +393,9 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
   const tp = session(w, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
   putRecord(w.folder.path, 2, { lastActivityAt: iso(now - 60_000), remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
   setMtime(tp, now - 3600_000);
-  const o = { settings: RC_DEFAULTS, sessionId: cli(2), projects: w.projects, rcLog: null, liveCliIds: () => new Set() };
+  const o = { settings: RC_DEFAULTS, sessionId: cli(2), projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set() };
+  putRecord(w.folder.path, 3, { lastActivityAt: iso(now - 120_000), remoteControlUserEnabled: true, bridgeSessionIds: ['y'] });   // another chat that is owed: the instruction needs one
+  putRecord(addFolder(world().store, ME, ORG).path, 0, {});
   const off = await wakeWithRelink(w.ctx, { ...o, now, settings: rcSettings({ rcRestore: { liveRelink: 'off' } }) });
   assert.equal(off.act, true);
   assert.equal(off.live, undefined);
@@ -402,6 +406,7 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
   const tp2 = session(w2, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
   putRecord(w2.folder.path, 2, { lastActivityAt: iso(now - 60_000), remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
   setMtime(tp2, now - 3600_000);
+  putRecord(w2.folder.path, 3, { lastActivityAt: iso(now - 120_000), remoteControlUserEnabled: true, bridgeSessionIds: ['y'] });
   const base = await wakeWithRelink(w2.ctx, { ...o, sessionId: cli(2), now: now + 7 * 3600_000, liveCliIds: () => new Set() });
   assert.equal(base.reason, 'baseline');
   assert.equal(base.live.ran, true);
