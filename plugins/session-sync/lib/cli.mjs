@@ -2095,7 +2095,7 @@ if (cmd === 'rc-wake') {
     }
     if (settings.enabled && settings.wake && input.session_id && prompt && !prompt.startsWith('/')) {
       // the prompt that claims the restart also clears the stale links of the sessions that have no CLI yet (liveRelink), before the instruction goes out
-      const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000 });
+      const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000, rcIdentity: rcIdentitySettings(loadConfig()) });
       if (d.act) {
         woke = true;
         log(`rc-wake: instruction given to session ${String(input.session_id).slice(0, 8)}${d.relinkOwed ? `; relink owed for ${d.relinkOwed} session(s), the user is asked to quit Claude once from the tray icon` : ''}`);

@@ -889,8 +889,8 @@ export async function decideWake(ctx, o = {}) {
   const found = recordForCliSession(ctx, acct, o.sessionId);
   if (!found) return { act: false, reason: 'no-record' };
   if (!interactiveSession(found.rec)) return { act: false, reason: 'not-interactive' };
-  const at = recentSwitch(ctx, acct, now, DAY_MS, { rcLog: o.rcLog });
-  if (at && o.rcIdentity?.enabled !== false && !identityRanFor(readIdentityDone(ctx), acct, at) && now < at + IDENTITY_WAIT_MS) return { act: false, reason: 'identity-pending' };
+  const at = o.rcIdentity?.enabled === false ? null : recentSwitch(ctx, acct, now, DAY_MS, { rcLog: o.rcLog });
+  if (at && !identityRanFor(readIdentityDone(ctx), acct, at) && now < at + IDENTITY_WAIT_MS) return { act: false, reason: 'identity-pending' };
 
   let first = true; try { first = !readdirSync(ctx.acc).some((n) => /^rc-wake-\d+$/.test(n)); } catch { /* no folder yet */ }
   const baseline = kind === 'start' && first && now - startedAt > WAKE_BASELINE_MS;
@@ -1209,7 +1209,8 @@ export function rcSweep(ctx, o = {}) {
  * o: the options of decideWake + { log, liveCliIds, now, ... } for liveRelinkPass
  */
 export async function wakeWithRelink(ctx, o = {}) {
-  const d = await decideWake(ctx, o);
+  let d;
+  try { d = await decideWake(ctx, o); } catch (e) { o.log?.(`rc-wake failed: ${e?.message ?? e}`); return { act: false, reason: 'error' }; }
   const s = o.settings ?? RC_DEFAULTS;
   if ((d.act || d.claimed) && s.liveRelink === 'idle-only') {
     const ids = d.ids ?? [];
@@ -1222,8 +1223,10 @@ export async function wakeWithRelink(ctx, o = {}) {
       const back = ids.filter((id) => notReady.has(id));
       if (back.length) {
         const now = o.now ?? ctx.now();
-        const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), giveBack(st, back, { now })); });
-        if (!lock.ok) o.log?.('rc-owed: could not give the unprepared chats back (the accounts lock is busy)');
+        try {
+          const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), giveBack(st, back, { now })); });
+          if (!lock.ok) o.log?.('rc-owed: could not give the unprepared chats back (the accounts lock is busy)');
+        } catch (e) { o.log?.(`rc-owed: could not give the unprepared chats back: ${e?.message ?? e}`); }
         d.ids = ids.filter((id) => !back.includes(id));
         d.givenBack = back.length;
         d.text = wakeInstruction({ ids: d.ids, ...d.wake });
