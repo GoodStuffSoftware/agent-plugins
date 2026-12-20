@@ -17,7 +17,8 @@
  * No process is started here except through proc.mjs (hidden). Never throws out of trimStep / trimOne.
  */
 
-import { openSync, closeSync, statSync, copyFileSync, mkdirSync, unlinkSync, renameSync, utimesSync, statfsSync, writeSync } from 'node:fs';
+import { openSync, closeSync, statSync, copyFileSync, mkdirSync, unlinkSync, renameSync, utimesSync, statfsSync, writeSync, readdirSync } from 'node:fs';
+import { pidAlive } from '../lock.mjs';
 import { open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
@@ -373,6 +374,27 @@ export function trimCandidates(ctx, acct, o = {}) {
   return out.sort((a, b) => b.size - a.size);
 }
 
+/**
+ * 0.13.0 (A6): the temp file of a trim whose process died (`<chat>.jsonl.trim-<pid>.tmp`, up to the size of the chat) is removed at the next step; one whose process
+ * still lives (a trim under way, here or in another waiter) is left alone. `files` = transcripts; each folder is listed once. Returns how many were removed. Never throws.
+ */
+export function cleanTrimTemps(files, o = {}) {
+  let removed = 0;
+  const alive = o.pidAlive ?? pidAlive;
+  const dirs = new Map();
+  for (const f of files) { const d = dirname(f); if (!dirs.has(d)) dirs.set(d, new Set()); dirs.get(d).add(f.slice(d.length + 1)); }
+  for (const [d, bases] of dirs) {
+    let names; try { names = readdirSync(d); } catch { continue; }
+    for (const n of names) {
+      const m = /^(.+\.jsonl)\.trim-(\d+)\.tmp$/.exec(n);
+      if (!m || !bases.has(m[1])) continue;
+      if (alive(Number(m[2]))) continue;
+      try { unlinkSync(join(d, n)); removed++; o.log?.(`rc-trim: removed the left-over temp file of a stopped trim (${m[1].slice(0, 8)})`); } catch { /* gone, or held */ }
+    }
+  }
+  return removed;
+}
+
 /** One chat by `--id`: a record id (local_...), a CLI session id, or an 8+ character prefix of either. */
 export function trimFindOne(ctx, acct, idArg, o = {}) {
   const want = lc(idArg).replace(/^local_/, '');
@@ -407,7 +429,9 @@ export async function trimStep(ctx, o = {}) {
     const state = loadTrimState(ctx);
     if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
     let pick = null; let counted = 0; let dirty = false;
-    for (const c of trimCandidates(ctx, acct, o)) {
+    const cands = trimCandidates(ctx, acct, o);
+    cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
+    for (const c of cands) {
       let e = state.files[c.cli];
       let rows = rowsFor(e, c);
       if (rows === null) {

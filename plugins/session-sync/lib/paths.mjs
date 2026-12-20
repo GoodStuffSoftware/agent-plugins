@@ -141,6 +141,8 @@ export function resolveAll() {
       'statsig/**',
       // 0.9.5: the temp file of a transcript identity rewrite (renamed over the transcript; on Windows, if the rename stays refused, written in place over it and then removed)
       '**/*.rcident.tmp',
+      // 0.13.0: the temp file of a transcript trim (<chat>.jsonl.trim-<pid>.tmp, up to the size of the chat, 750 MB seen): never uploaded, never downloaded
+      '**/*.trim-*.tmp',
       'shell-snapshots/**',
       // agent-companion working files change mid-copy and cause most sync.log errors
       '/agent-companion/state/**',
