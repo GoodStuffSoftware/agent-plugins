@@ -12,6 +12,7 @@ import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store
 import {
   rcPlan, rcQuitStep, liveRelinkPass, liveRelinkCandidates, wakeWithRelink, lastBridgeEntry, rcSettings, RC_DEFAULTS, LIVE_QUIET_MS, wakeClaimFile,
 } from '../lib/accounts/rcrestore.mjs';
+import { noLinkResetMemory } from '../lib/accounts/rclinks.mjs';
 import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, firstSeenBounds, firstSeenBoundsMany, makeForeign, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseCliIds, liveCliIds } from '../lib/accounts/proc.mjs';
 import { parseTree } from '../lib/accounts/rcbusy.mjs';
@@ -784,6 +785,54 @@ test('L33 the ledger learns the links a pass sees even when nothing is cleared (
   assert.equal(r.cleared.length, 0);
   assert.deepEqual(Object.keys(readLedger(w.ctx).links).sort(), ['cse_busy', 'cse_live']);
   assert.equal(readLedger(w.ctx).links.cse_busy.acct, ME);
+});
+
+// every file of a folder tree: path -> bytes (hex of a hash is enough; the names alone show a new file)
+function treeBytes(dir) {
+  const out = new Map();
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else out.set(p, readFileSync(p)); } };
+  if (existsSync(dir)) walk(dir);
+  return out;
+}
+const sameTree = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.has(k) && Buffer.compare(v, b.get(k)) === 0);
+
+test('L33b a dry run writes nothing: with chats that have no link, a healthy link and a link to clear, the accounts folder stays byte for byte the same (no rc-nolink.json)', async () => {
+  const w = world();
+  session(w, 1, { link: 'cse_old', at: '2026-11-10T12:00:00.000Z' });                 // a stale link: would be cleared
+  session(w, 2, { link: 'cse_ok', at: '2026-11-17T06:10:00.000Z' });                  // healthy
+  for (const n of [3, 4]) {                                                          // chats with no link row at all
+    session(w, n);
+    const tp = tpOf(w, n);
+    writeFileSync(tp, readFileSync(tp, 'utf8').split('\n').filter((l) => !l.includes('"bridge-session"')).join('\n')); setMtime(tp, NOW - 3600_000);
+  }
+  noLinkResetMemory();
+  const before = treeBytes(w.acc);
+  const d = await pass(w, { dryRun: true });
+  assert.deepEqual(d.wouldClear.map((c) => c.id), [sid(1)]);
+  assert.ok(sameTree(before, treeBytes(w.acc)), 'the accounts folder is the same after a dry run');
+  assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false);
+  assert.equal(existsSync(join(w.acc, 'rc-overlimit.json')), false);
+  // and the same pass for real does remember the chats without a link (the test reaches the path it guards)
+  noLinkResetMemory();
+  await pass(w);
+  assert.ok(existsSync(join(w.acc, 'rc-nolink.json')), 'a real pass remembers a file with no link row');
+});
+
+test('L33c a plan read (the logon check, a dry run of rc-restore) writes nothing either; the plan that goes on to write remembers the chats without a link', () => {
+  const w = world();
+  for (const n of [1, 2]) {
+    session(w, n);
+    const tp = tpOf(w, n);
+    writeFileSync(tp, readFileSync(tp, 'utf8').split('\n').filter((l) => !l.includes('"bridge-session"')).join('\n')); setMtime(tp, NOW - 3600_000);
+  }
+  noLinkResetMemory();
+  const before = treeBytes(w.acc);
+  assert.deepEqual(rcPlan(w.ctx, { projects: w.projects, days: 3, rcLog: null }).relink, []);
+  assert.ok(sameTree(before, treeBytes(w.acc)), 'a plan read leaves the accounts folder as it was');
+  assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false);
+  noLinkResetMemory();
+  rcPlan(w.ctx, { projects: w.projects, days: 3, rcLog: null, persist: true });
+  assert.ok(existsSync(join(w.acc, 'rc-nolink.json')), 'the plan of a pass that writes keeps the memory');
 });
 
 /* ------------------------------------------------------------------ 0.5.12: the switch sweep, its retries, bounced sessions */

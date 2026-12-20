@@ -130,7 +130,7 @@ export async function rcRepair(ctx, o = {}) {
   // 0.13.0: also stale when the next link would start with the history hidden (the mark, no owner, another owner): judged on the last row WITH an id, because
   // a clear row appended after it never helped (the CLI skips clear rows). 0.9.5: the transcript's credential_org rows must name the loaded account too.
   const idTarget = o.identity === false ? null : identityTarget(ctx, acct);
-  const linked = entry?.bridgeSessionId ? entry : (idTarget ? lastLinkedEntry(transcript, { ctx }) : null);
+  const linked = entry?.bridgeSessionId ? entry : (idTarget ? lastLinkedEntry(transcript, { ctx, remember: o.dryRun !== true }) : null);
   const hid = hiddenNext(linked, idTarget);
   const reason = linkWhy ?? (hid ? `hidden history (${hid})` : null);
   const stale = reason !== null;

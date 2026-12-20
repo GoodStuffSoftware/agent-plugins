@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSy
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { rcRepair, runTurnEnd, serveTurnEndRequest, writeTurnEndRequest, turnEndFile, noteOwedAfterRepair } from '../lib/accounts/rcrepair.mjs';
-import { readLedger, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
+import { readLedger, switchHistoryFile, noLinkResetMemory } from '../lib/accounts/rclinks.mjs';
 import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
@@ -104,6 +104,21 @@ test('L4 --dry-run reports the link rows it would rewrite and writes nothing (no
   assert.equal(readFileSync(tp, 'utf8'), before); assert.equal(statSync(tp).mtimeMs, m);
   assert.deepEqual(backups(w), []); assert.equal(readLedger(w.ctx).linksForgotten?.[cli(1)], undefined);
   assert.deepEqual(p.st.stopped, []);
+});
+
+test('L4b --dry-run reads a chat with no link row and writes nothing: no rc-nolink.json, the accounts folder as it was (also with --force)', async () => {
+  const w = world(); const tp = session(w, 1, []);
+  const files = (dir) => { const out = []; const walk = (d) => { for (const e of existsSync(d) ? readdirSync(d, { withFileTypes: true }) : []) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else out.push([p, readFileSync(p).toString('hex')]); } }; walk(dir); return out; };
+  noLinkResetMemory();
+  const before = files(w.acc); const text = readFileSync(tp, 'utf8');
+  const d1 = await run(w, cli(1), { dryRun: true });
+  assert.equal(d1.reason, 'not-stale');
+  const d2 = await run(w, cli(1), { dryRun: true, force: true });
+  assert.equal(d2.status, 'dry-run');
+  assert.deepEqual(files(w.acc), before); assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false); assert.equal(readFileSync(tp, 'utf8'), text);
+  noLinkResetMemory();
+  await run(w, cli(1), {});   // not a dry run: the memory is kept as before
+  assert.ok(existsSync(join(w.acc, 'rc-nolink.json')));
 });
 
 test('L5 with no identity target the old way stays: one clear row appended', async () => {

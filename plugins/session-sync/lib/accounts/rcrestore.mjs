@@ -148,7 +148,7 @@ export function lastBridgeEntry(file) {
 /** The CLI's own clear row (what its `clearBridgeSession` writes); one text for the append and the rewrite. */
 export const clearRow = (cliSessionId) => `{"type":"bridge-session","sessionId":"${cliSessionId}","bridgeSessionId":"","lastSequenceNum":0}`;
 
-/** The last bridge-session row WITH an id (clear rows are skipped, as the CLI skips them), or null. A file known to have none is not scanned again (size+mtime, rclinks noLink*). */
+/** The last bridge-session row WITH an id (clear rows are skipped, as the CLI skips them), or null. A file known to have none is not scanned again (size+mtime, rclinks noLink*); o.remember === false (a dry run, a plan read) writes nothing, not even that memory. */
 export function lastLinkedEntry(file, o = {}) {
   let st; try { st = statSync(file); } catch { return null; }
   if (noLinkKnown(o.ctx, file, st)) return null;
@@ -157,7 +157,7 @@ export function lastLinkedEntry(file, o = {}) {
   const sc = scanBridgeEntries(file, (e) => { if (typeof e.bridgeSessionId === 'string' && e.bridgeSessionId) { found = e; return true; } return false; }, { maxBytes: o.maxBytes });
   if (o.out) o.out.read = (o.out.read ?? 0) + sc.read;
   if (!found && !sc.complete) { if (o.out) o.out.deferred = true; return null; }
-  if (!found) { try { const st2 = statSync(file); if (st2.size === st.size && st2.mtimeMs === st.mtimeMs) noLinkRemember(o.ctx, file, st); } catch { /* gone */ } }
+  if (!found && o.remember !== false) { try { const st2 = statSync(file); if (st2.size === st.size && st2.mtimeMs === st.mtimeMs) noLinkRemember(o.ctx, file, st); } catch { /* gone */ } }
   return found;
 }
 
@@ -349,7 +349,7 @@ export function rcPlan(ctx, o = {}) {
     const why = linkReason(fc, b, tp);
     if (why) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why });
     else if (idt) {   // 0.13.0: no stale link, but the next link would start with the history hidden (foreign owner, no owner, the mark): rewritten like the rest
-      const l = lastLinkedEntry(tp, { ctx });
+      const l = lastLinkedEntry(tp, { ctx, remember: o.persist === true });   // a plan read (dry run, logon check) writes nothing, not even the no-link memory
       if (hiddenNext(l, idt)) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext' });
     }
   }
@@ -1032,7 +1032,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     let over = false;
     if (!why && idt) { try { over = overLimitKnown(ctx, tp, statSync(tp).size); } catch { /* gone: the scan below finds out */ } if (over) out.overLimit++; }
     if (!why && idt && !over) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
-      const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
+      const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, remember: o.dryRun !== true, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
       const hw = hiddenNext(l, idt);
       if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; out.deferredIds.push(rec.sessionId); continue; }
       if (hw && (o.switchSweep === true || linksForgottenAllows(ctx, rec.cliSessionId, fc.signInStart ?? null))) {
@@ -1115,7 +1115,7 @@ export async function liveRelinkPass(ctx, o = {}) {
   const summary = (c) => ({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, why: c.why, link: c.link });
   const mark = (c, outcome) => outcomes.set(c.cliSessionId, { ...summary(c), outcome });
   Object.defineProperty(res, 'sessions', { get: () => [...outcomes.values()], enumerable: true });
-  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes, alsoIds: o.alsoIds });
+  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes, alsoIds: o.alsoIds, dryRun: dry });
   res.acct = scan.acct;
   if (!scan.acct) return { ...res, reason: 'no-account' };
   res.ran = true;

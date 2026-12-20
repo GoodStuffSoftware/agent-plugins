@@ -16,7 +16,7 @@
 
 * **session-sync:** `accounts status` and `accounts ready` print `Remote Control reconnects: ...` with the chats waiting, the number given up, the next try and the trim state. `--json` carries it as `rcProgress`. It is information only and never a NO-GO.
 * **session-sync:** the trim of long chats, off by default and Windows only. `config rcTrim.enabled true` lets the watcher remove the bookkeeping rows a later row replaces from chats of at least `rcTrim.rows` rows (default 85000, 50000 to 99000), one chat every 30 minutes. Messages are never touched, the copy is checked against the original before it replaces it, and a full backup is kept for 14 days. It needs `rcRestore.enabled`. A very long chat can stay over the limit after a trim. A copy that does not match the original is remembered and not tried again; a read or write error is tried again after 1 hour, then 4 hours, then every 24 hours, and the next chats are trimmed meanwhile.
-* **session-sync:** `accounts rc-trim [--dry-run] [--id <id>] [--json]` runs the trim by hand. `--dry-run` writes nothing.
+* **session-sync:** `accounts rc-trim [--dry-run] [--id <id>] [--json]` runs the trim by hand. `--dry-run` leaves the chat, the state and the backups alone; it writes one temporary copy next to the chat, checks it and deletes it again.
 * **session-sync:** `rcTrim.enabled` and `rcTrim.rows` settings.
 
 ### Fixed
