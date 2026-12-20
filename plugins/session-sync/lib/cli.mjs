@@ -43,6 +43,7 @@ import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mj
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
 import { trimStep, trimOne, trimCandidates, trimFindOne, trimLine, countRows } from './accounts/rctrim.mjs';
+import { rcProgress, rcProgressLine } from './accounts/rcprogress.mjs';
 import { readSignedIn as trimSignedIn } from './accounts/appstate.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
 import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
@@ -389,6 +390,13 @@ let waiterArmedHere = false;   // this process already armed (or joined) the wai
 const armWaiter = (ctx, reason) => { waiterArmedHere = true; return ensureWaiter(ctx, reason, spawnWaiter); };
 
 /** The Remote Control restore settings (config rcRestore.*), read afresh. Windows only: elsewhere the whole feature is off. */
+/** 0.13.0: the information-only reconnect/trim line of `accounts status` and `accounts ready` (never throws, never decides anything): { progress, line } */
+function rcProgressNow(ctx) {
+  try {
+    const progress = rcProgress(ctx, { trimEnabled: platform() === 'win32' && loadConfig().rcTrim?.enabled === true });
+    return { progress, line: rcProgressLine(progress, ctx.now()) };
+  } catch { return { progress: null, line: null }; }
+}
 const rcRestoreNow = () => (platform() === 'win32' ? rcSettings(loadConfig()) : { enabled: false, days: 3, wake: false, quietReconnect: false, wakeMax: 4, liveRelink: 'off' });
 
 /** The watcher also prepares Remote Control at the quit, with one account or several: a session start with the app running makes sure it is there. */
@@ -1486,6 +1494,9 @@ async function accountsCommand(sub, args) {
       const text = formatReady(r);
       const hl = holdReadyLine(hold);
       if (hl) text.splice(1 + r.reasons.length + (r.warnings?.length ?? 0), 0, hl);
+      const rp = rcProgressNow(ctx);   // 0.13.0: information only, set after the verdict
+      r.rcProgress = rp.progress;
+      if (rp.line) text.push(rp.line);
       emit(r, text);
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -1503,6 +1514,7 @@ async function accountsCommand(sub, args) {
     try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
     try { st.cliIdentity = identityReport(ctx); } catch { /* a status line, never a failure */ }   // 0.9.4: prefixes and codes only
     const lines = formatStatus(st, { all: has('--all') });
+    { const rp = rcProgressNow(ctx); st.rcProgress = rp.progress; if (rp.line) lines.push(rp.line); }   // 0.13.0: information only
     try {   // 0.5.24: sessions asked to check their connectors after the latest switch
       const sw = newestSwitchMs(ctx.acc);
       if (sw) {
