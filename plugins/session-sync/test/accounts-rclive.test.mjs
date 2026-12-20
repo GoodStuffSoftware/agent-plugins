@@ -14,6 +14,7 @@ import {
 } from '../lib/accounts/rcrestore.mjs';
 import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseCliIds, liveCliIds } from '../lib/accounts/proc.mjs';
+import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
 // the shape of the machine this was found on: the app is signed in as ME. 0.13.0: a healthy link carries the loaded account's owner and org (session() default); a link stamped with another owner is a hidden-history link (hiddenNext)
 const ME = '00000000-0000-4000-8000-0000000000a1';
@@ -453,11 +454,12 @@ test('L26 rcSettings: liveRelink off or idle-only (anything else falls back), li
 /* ------------------------------------------------------------------ the waiter */
 
 /** One watcher run, ~40 steps of an injected clock, the app running (or not), the live relink replaced by a recorder. */
-async function watchRun({ app, rc, liveEveryMs, liveRelinkFn, steps = 40, extra = {} }) {
+async function watchRun({ app, rc, liveEveryMs, liveRelinkFn, steps = 40, extra = {}, setup }) {
   const { runWaiter } = await import('../lib/accounts/waiter.mjs');
   const { emptyState, saveState, resetMutations } = await import('../lib/accounts/state.mjs');
   const { unlinkSync } = await import('node:fs');
   const w = world();
+  setup?.(w);
   const appFile = join(w.root, 'app.json');
   writeFileSync(appFile, JSON.stringify(app ? { running: true, signedIn: ME, startedAtMs: 1 } : { running: false }));
   process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
@@ -722,7 +724,7 @@ test('S8 the waiter sweeps a recent switch with switchSweep and all sessions, qu
   const calls = [];
   let wRef = null;
   const rec = async (ctx, o) => { wRef = ctx; calls.push({ all: o.all, switchSweep: o.switchSweep }); return { sessions: [], bounced: [{ id: sid(1), cliSessionId: cli(1), link: 'cse_x' }] }; };
-  await watchRun({ app: true, rc: { enabled: true, days: 3, liveRelink: 'idle-only' }, liveEveryMs: 86_400_000, liveRelinkFn: rec, steps: 12, extra: { sweepRecentMs: 30 * 86400_000 } });
+  await watchRun({ app: true, rc: { enabled: true, days: 3, liveRelink: 'idle-only' }, liveEveryMs: 86_400_000, liveRelinkFn: rec, steps: 12, setup: (w) => session(w, 1), extra: { sweepRecentMs: 30 * 86400_000, listTree: async () => parseTree(`P\t11\t1\tclaude.exe\tclaude.exe --resume ${cli(1)}\nok-end\n`) } });   // 0.13.0: the bounced chat is looked at by the busy guard first: a real chat, an idle process tree
   assert.ok(calls.some((c) => c.all === true && c.switchSweep === true), 'the switch sweep ran with switchSweep');
   assert.ok(existsSync(turnEndFile(wRef, cli(1))), 'the bounced session got its turn-end repair request');
   calls.length = 0;
