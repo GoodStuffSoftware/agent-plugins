@@ -1122,6 +1122,8 @@ export async function liveRelinkPass(ctx, o = {}) {
   if (!cands.length && !scan.bounceTrail.length && !scan.suppressed.length) return res;   // nothing to look at: the OS is not asked
 
   const live = await readLive();
+  // 0.13.0: the pass's one process listing, handed to the waiter's owed-list snapshot so it need not list a second time (not enumerable: the result stays what it was)
+  if (live !== null) Object.defineProperty(res, 'live', { value: live, enumerable: false, writable: true, configurable: true });
   if (live === null) { res.unknown = cands.length; for (const c of cands) mark(c, 'unknown'); if (!dry && cands.length) log(liveLine(res)); return res; }
   // 0.5.12: bounced sessions whose clear line already followed the bounce: idle, the CLI live (it holds the random-named link in memory)
   if (res.cutoff != null) for (const t of scan.bounceTrail) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.bounced.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link });

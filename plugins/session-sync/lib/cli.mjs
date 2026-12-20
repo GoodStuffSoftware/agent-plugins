@@ -1727,7 +1727,7 @@ async function accountsCommand(sub, args) {
     const i = args.indexOf('--reason');
     // ui (S4): every pass that runs with Claude closed shows a tray icon and balloons (a notification on macOS and Linux); config progressIcon turns it off
     const ui = createProgressUi({ enabled: loadConfig().progressIcon !== false });
-    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false, rcIdentity: () => (platform() === 'win32' ? rcIdentitySettings(loadConfig()) : { enabled: false }) });
+    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, rcTrim: () => (platform() === 'win32' ? loadConfig().rcTrim : { enabled: false }), cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false, rcIdentity: () => (platform() === 'win32' ? rcIdentitySettings(loadConfig()) : { enabled: false }) });
     log(`accounts waiter: ${out.exit}${out.report ? ` (${out.report.op} ${out.report.ok ? 'ok' : out.report.error ?? out.report.reason ?? 'not ok'})` : ''}`);
     return 0;
   }

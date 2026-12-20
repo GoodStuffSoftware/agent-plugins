@@ -165,6 +165,17 @@ export function recordSnapshot(state, o) {
   return { state: s, changed: true, rolled: r.rolled, silentClaim: r.silentClaim, dropped: d.dropped };
 }
 
+/**
+ * Does `next` (a state recordSnapshot made) differ from `prev` in anything but the clock? The timestamps of `seen` do not count when the two
+ * lists already agree (prevIds == ids: the union of the last two snapshots is then the same set whatever their times), but a first snapshot
+ * (seen.at null before) does, because the roll reads "no snapshot yet" differently from "an empty one". The waiter writes only when this is true.
+ */
+export function snapshotChanged(prev, next) {
+  if (!prev || !next) return !!next;
+  const key = (s) => JSON.stringify({ ...s, seen: { has: s.seen.at !== null, ids: s.seen.ids, prevIds: s.seen.prevIds } });
+  return key(prev) !== key(next);
+}
+
 /* ---- 3.5 batch ---- */
 
 /** n = min(wakeMax, max(1, floor((free - 6 GB) / 250 MB))). Below 6 GB free: 0. */

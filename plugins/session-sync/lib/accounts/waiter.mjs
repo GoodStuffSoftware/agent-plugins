@@ -26,7 +26,7 @@ import { openSync, writeSync, closeSync, unlinkSync, mkdirSync, existsSync, watc
 import { dirname } from 'node:path';
 import { pidAlive } from '../lock.mjs';
 import { accPath, readJson, writeJsonAtomic, loadState, saveState, withAccountsLock } from './state.mjs';
-import { createStopWatch, coolingEndsAt, readSignedIn, appState } from './appstate.mjs';
+import { createStopWatch, coolingEndsAt, readSignedIn, appState, lockStartedAtMs } from './appstate.mjs';
 import { listFolders } from './folders.mjs';
 import { setOldWaiterGate } from './rectify.mjs';
 import { fullPass, livePass, link, unlink, owedWork } from './pass.mjs';
@@ -35,7 +35,9 @@ import { verifyProcess, WAITER_MARKER } from './procid.mjs';
 import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
-import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass } from './rcrestore.mjs';
+import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass, owedRecords, makeLastLink, eligible, wakeClaimFile, defaultProjects } from './rcrestore.mjs';
+import { readOwed, writeOwed, recordSnapshot, snapshotChanged } from './rcowed.mjs';
+import { trimStep } from './rctrim.mjs';
 import { queueBouncedRepairs, filterBusyRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
@@ -43,7 +45,7 @@ import { afterSwitchStep } from './afterswitch.mjs';
 import { createMirrorWatch } from './pluginmirror.mjs';
 import { identityPass, servePending, PENDING_EVERY_MS, MAX_ID_TRIES, readIdentityDone, writeIdentityDone, identityRanFor } from './transcript-identity.mjs';
 import { pendingFile } from './identity-pending.mjs';
-import { liveCliProcs } from './proc.mjs';
+import { liveCliProcs, liveCliIds } from './proc.mjs';
 import { identityStep, ALIGN_RETRY_STATUSES } from './cliidentity-step.mjs';
 
 const asksOp = (rs) => rs.some((r) => r === 'link' || r === 'unlink');
@@ -424,7 +426,7 @@ export async function runWaiter(ctx, o = {}) {
    * The live relink (rcrestore.mjs liveRelinkPass), while the app runs: clear the stale link of a session whose CLI is not running.
    * `all` is the sweep at an account switch (every record, not only the recent ones). It logs its own line. Never throws.
    */
-  const liveStep = async (all) => {
+  const relinkStep = async (all) => {
     const c = rcCfg();
     if (!c || c.liveRelink !== 'idle-only') return;
     // the switch sweep (all) 0.5.10: right after a switch the app tears its CLIs down and the machine is busy, so the process list can come back
@@ -439,14 +441,83 @@ export async function runWaiter(ctx, o = {}) {
       // the background (a shell, a helper, a waiting question), or one that cannot be told, is not queued now and is asked again on a later pass. One guard
       // per pass, so at most one process listing, and none when there is nothing to repair. The stop asks again by itself (rcRepair, fresh listing).
       const wanted = [...(res?.bounced ?? []), ...(res?.hidden ?? [])];
+      // 0.13.0: the chats this pass cleared, queued or wanted to repair: the trim step leaves them for a later pass
+      for (const x of [...(res?.cleared ?? []), ...wanted]) if (x?.cliSessionId) w.touched.add(String(x.cliSessionId).toLowerCase());
       if (wanted.length) {
         const { ready, busy } = await filterBusyRepairs(ctx, wanted, { guard: o.busyGuard, listTree: o.listTree, acct: res.acct ?? undefined, projects: o.rcOpts?.projects, log: (l) => o.log?.(l) });
         if (busy.length) o.log?.(`waiter: ${busy.length} chat(s) with a hidden history or a random name left alone for now (work in the background or not known)`);
         if (ready.length) queueBouncedRepairs(ctx, ready, { log: (l) => o.log?.(l) });
       }
-      // stage 2 adds its two calls here, after the queueing and before the return: the trim step and the owed-list snapshot
       return res;
     } catch (e) { o.log?.(`waiter: live relink failed: ${e?.message ?? e}`); return { ran: false, reason: 'failed' }; }
+  };
+  /**
+   * 0.13.0 (rc-fixes-plan 3.2, A7): who is on Remote Control now, for the owed list. Under the accounts lock: roll the list over on a new app start or
+   * account (rollOwed), drop what is back, record the chats that are eligible, have a live CLI and a non-empty last link (recordSnapshot), and write
+   * accounts/rc-owed.json only when something besides the clock changed. Nothing is written (the last good snapshot stays) when the process list is
+   * unknown, the lock is busy, the app's start is not known, the sign-in changed during the pass or while waiting for the lock, or the file is missing
+   * while this run's claim exists (the prompt's own init creates it and takes the switch claim). The process list is the relink pass's (`res.live`);
+   * one is read here only when the pass read none. Never throws.
+   */
+  const snapshotStep = async (res, signedIn0) => {
+    try {
+      if (!rcCfg()) return;
+      const start = lockStartedAtMs(ctx);
+      if (!start) return;
+      const acct = readSignedIn(ctx.userData);
+      if (!acct || (signedIn0 && String(signedIn0).toLowerCase() !== String(acct).toLowerCase())) return;
+      if (res?.acct && String(res.acct).toLowerCase() !== String(acct).toLowerCase()) return;
+      let live = res?.live ?? null;
+      if (!live) {
+        const f = o.rcOpts && 'liveCliIds' in o.rcOpts ? o.rcOpts.liveCliIds : (() => liveCliIds({ platform: ctx.platform, timeoutMs: o.rcOpts?.cimTimeoutMs }));
+        const v = typeof f === 'function' ? await f() : f;
+        live = v == null ? null : new Set([...v].map((x) => String(x).toLowerCase()));
+      }
+      if (!live) return;   // unknown never means "no chat is on Remote Control"
+      const days = rcCfg()?.days;
+      const lock = await withAccountsLock(ctx, async () => {
+        const acct2 = readSignedIn(ctx.userData);
+        if (!acct2 || String(acct2).toLowerCase() !== String(acct).toLowerCase()) return 'signin-changed';
+        const file = accPath(ctx, 'rc-owed.json');
+        const old = readOwed(file);
+        const claimExists = existsSync(wakeClaimFile(ctx, start));
+        if (!old && claimExists) return 'init-left-to-prompt';
+        const now = o.rcOpts?.now ?? ctx.now();
+        const recs = owedRecords(ctx, acct);
+        const lastLink = makeLastLink(o.rcOpts?.projects ?? defaultProjects(), recs);
+        const r = recordSnapshot(old, { start, acct, now, recs, live, lastLink, eligible, days, claimExists });
+        if (!r.state) return 'nothing';
+        if (!snapshotChanged(old, r.state)) return 'same';
+        writeOwed(file, r.state);
+        const owedNow = Object.keys(r.state.owed).length;
+        if (r.rolled) o.log?.(`rc-owed: rolled over on a ${r.state.run.start !== old?.run?.start ? 'new app start' : 'new sign-in'}, ${owedNow} chat(s) owed, account ${String(acct).slice(0, 8)}`);
+        if (r.dropped?.length) o.log?.(`rc-owed: ${r.dropped.length} chat(s) taken off the list (back, archived or gone), ${owedNow} owed`);
+        return 'written';
+      });
+      if (!lock.ok) o.log?.('waiter: owed-list snapshot skipped, another pass holds the accounts lock');
+    } catch (e) { o.log?.(`waiter: owed-list snapshot failed: ${e?.message ?? e}`); }
+  };
+  const trimCfg = () => { try { const c = typeof o.rcTrim === 'function' ? o.rcTrim() : o.rcTrim; return c && c.enabled === true ? c : null; } catch { return null; } };
+  /**
+   * 0.13.0 (rc-fixes-plan 4): one trim step (rctrim.mjs trimStep), off unless rcTrim.enabled. After the snapshot; the chats this pass repaired or
+   * queued are left out; whether the app still runs is read right before the call (the module only checks the flag it is given). Never throws.
+   */
+  const trimLook = async (touched) => {
+    try {
+      const settings = trimCfg();
+      if (!settings) return;
+      const appRunning = !!readApp(false)?.running;
+      const seams = { ...(o.rcOpts && 'liveCliIds' in o.rcOpts ? { liveCliIds: o.rcOpts.liveCliIds } : {}), ...(o.rcOpts?.projects ? { projects: o.rcOpts.projects } : {}), ...(o.trimOpts ?? {}) };
+      await (o.trimStepFn ?? trimStep)(ctx, { settings, appRunning, skipCli: touched, log: (l) => o.log?.(l), ...seams });
+    } catch (e) { o.log?.(`waiter: trim step failed: ${e?.message ?? e}`); }
+  };
+  /** The live relink, then (every ordinary pass, not the switch sweep) the owed-list snapshot and the trim step: a throw or a skip in one never stops the other. */
+  const liveStep = async (all) => {
+    w.touched = new Set();
+    let signedIn0 = null; try { signedIn0 = readSignedIn(ctx.userData); } catch { /* unreadable: the snapshot re-reads it */ }
+    const res = await relinkStep(all);
+    if (!all) { await snapshotStep(res, signedIn0); await trimLook(w.touched); }
+    return res;
   };
   /**
    * The switch sweep, in the background (its back-off takes minutes; the watcher goes on serving the folders). One at a time, and one per

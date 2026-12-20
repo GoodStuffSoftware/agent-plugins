@@ -363,6 +363,7 @@ export function trimCandidates(ctx, acct, o = {}) {
   for (const g of bySession(accountRecords(ctx, acct))) {
     const rec = g.rec;
     if (!eligible(rec)) continue;
+    if (o.skipCli?.has(lc(rec.cliSessionId))) continue;   // 0.13.0: the waiter passes the chats it repaired or queued for repair in this very pass
     const file = findTranscript(projects, rec);
     if (!file) continue;
     let st; try { st = statSync(file); } catch { continue; }
