@@ -170,3 +170,39 @@ test('flushAlerts waits for every alert started so far', async () => {
   assert.match(readLog(f), /alert shown/, 'the log line exists once flushAlerts returns');
   await p;
 });
+
+test('a failing sender: its stderr (first line, trimmed, at most 200 characters) joins the not-shown reason', () => {
+  const long = `   ${'x'.repeat(300)}   \nsecond line\n`;
+  const r = parseSenderResult('not shown: no channel', 1, long);
+  assert.equal(r.shown, false);
+  assert.equal(r.reason, `no channel (stderr: ${'x'.repeat(200)})`);
+  assert.equal(parseSenderResult('boom', 2, '\n  \n  first err  \nsecond\n').reason, 'unexpected answer from the shared sender (exit 2: boom) (stderr: first err)');
+  assert.equal(parseSenderResult('not shown: a', 1, '').reason, 'a', 'no stderr, no suffix');
+  assert.equal(parseSenderResult('shown (as X)', 0, 'noise').reason, '', 'a shown alert ignores stderr');
+});
+
+test('showAlert reads the sender stderr into the log line', async () => {
+  const f = logFile();
+  const spawnFn = (cmd, args, opts) => {
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.kill = () => {}; c.unref = () => {};
+    assert.equal(opts.stdio[2], 'pipe');
+    setImmediate(() => { c.stderr.emit('data', 'Access denied\nmore'); c.stdout.emit('data', 'not shown: no channel'); c.emit('close', 1); });
+    return c;
+  };
+  const r = await showAlert({ script: 's.ps1', app: 'A', title: 'T', text: 'B', logFile: f }, { spawnFn, platformFn: win32, existsFn: yes });
+  assert.equal(r.reason, 'no channel (stderr: Access denied)');
+  assert.match(readLog(f), /NOT shown \(no channel \(stderr: Access denied\)\): T/);
+});
+
+test('"shown (as <name>)" counts as shown even when the name differs from alertApp, and the log keeps the reported name', async () => {
+  const f = logFile();
+  const spawnFn = fakeSpawn({ out: 'shown (as GSS Notifications)\n', code: 0 });
+  const r = await showAlert({ script: 's.ps1', app: 'Session Sync', title: 'T', text: 'B', logFile: f }, { spawnFn, platformFn: win32, existsFn: yes });
+  assert.equal(r.shown, true);
+  assert.equal(r.as, 'GSS Notifications');
+  assert.match(readLog(f), /alert shown \(as GSS Notifications\): T/);
+  assert.equal(spawnFn.calls[0].args[spawnFn.calls[0].args.indexOf('-App') + 1], 'Session Sync', 'the call still passes alertApp');
+});

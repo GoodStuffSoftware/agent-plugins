@@ -31,6 +31,7 @@
 import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
 import { gate, recordOwner, adoptClaim, releaseClaim, markDone, READ_MAX_MS } from './remote-check.mjs';
 import { notify, configureNotify, flushAlerts } from './notify.mjs';
+import { makeToasts } from './toastgate.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
@@ -415,18 +416,8 @@ function replaceStaleWaiter(ctx) {
   } catch (e) { log(`accounts: replacing the old waiter failed: ${e?.message ?? e}`); return { replaced: false, reason: 'error' }; }
 }
 
-/** A "done" toast, honouring `notifications` and `notifyMode: failures`. */
-function accountsToast(title, body, { needsUser = false } = {}) {
-  // needsUser: the user must act (restart Claude). 'needs-you' lets only those through; 'failures' keeps its old rule.
-  if (CFG.notifications === false || CFG.notifyMode === 'failures' || (CFG.notifyMode === 'needs-you' && !needsUser)) return;
-  notify(title, body, { tag: 'accounts' });
-}
-
-/** The connector alert toast: honours `notifications` (not `notifyMode`: a failure alert is never a "done" toast). */
-function connectorToast(title, body) {
-  if (CFG.notifications === false) return;
-  notify(title, body, { persist: true, tag: 'connectors' });
-}
+/** The toast gates (lib/toastgate.mjs): notifications and notifyMode decide which go out. */
+const { accountsToast, connectorToast } = makeToasts(() => CFG, (...a) => notify(...a));
 
 function stampRecent(file, ms, now = Date.now()) {
   const t = Number(readFileSyncSafe(file));

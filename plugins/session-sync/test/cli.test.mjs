@@ -40,11 +40,6 @@ function sandbox() {
   writeFileSync(join(home, '.claude', 'CLAUDE.md'), 'rules');
   const stateDir = join(home, '.claude', 'session-sync');
   mkdirSync(stateDir, { recursive: true });
-  // Registering a branded toast sender touches the REAL machine's registry —
-  // never something a test suite should do as a side effect. Pre-seeding the
-  // "already done" marker inside the SANDBOXED state dir skips that branch
-  // entirely while leaving everything this test actually cares about intact.
-  writeFileSync(join(stateDir, 'sender-registered.txt'), new Date().toISOString());
   // Real desktop toasts are a side effect on the developer's actual machine,
   // not something a test should produce. This is the master kill switch.
   writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ notifications: false }, null, 2));

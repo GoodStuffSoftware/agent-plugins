@@ -64,30 +64,34 @@ function showAlertImpl({ script, app, title, text, logFile = '' }, { spawnFn = s
   try {
     if (!script || !existsFn(script)) return fail(NOT_INSTALLED);
     // Not detached: a detached powershell.exe ignores windowsHide and shows a console.
-    const c = spawnFn('powershell.exe', senderArgs({ script, app, title, text }), { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const c = spawnFn('powershell.exe', senderArgs({ script, app, title, text }), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     return new Promise((resolve) => {
-      let out = '';
+      let out = ''; let err = '';
       let done = false;
       const end = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(finish(r)); } };
       const timer = setTimeout(() => { try { c.kill?.(); } catch { /* gone */ } end({ shown: false, as: null, reason: 'timed out' }); }, timeoutMs);
       timer.unref?.();
       c.stdout?.on?.('data', (d) => { out += d; });
+      c.stderr?.on?.('data', (d) => { if (err.length < 2000) err += d; });
       c.on?.('error', (e) => end({ shown: false, as: null, reason: `could not start PowerShell: ${e?.message ?? e}` }));
-      c.on?.('close', (code) => end(parseSenderResult(out, code)));
+      c.on?.('close', (code) => end(parseSenderResult(out, code, err)));
       c.unref?.();
     });
   } catch (e) { return fail(`could not start PowerShell: ${e?.message ?? e}`); }
 }
 
 /** stdout + exit code of the shared sender -> { shown, as, reason }. Only the documented pair counts as an answer. */
-export function parseSenderResult(out, code) {
+export function parseSenderResult(out, code, stderr = '') {
   const text = String(out ?? '').trim();
   const shown = /^shown \(as (.+)\)\s*$/m.exec(text);
   if (code === 0 && shown) return { shown: true, as: shown[1].trim(), reason: '' };
+  const e = String(stderr ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 200);
+  const withErr = (r) => (e ? `${r} (stderr: ${e})` : r);
+
   const not = /^not shown: (.*)$/m.exec(text);
-  if (code === 1 && not) return { shown: false, as: null, reason: not[1].trim().slice(0, 300) };
+  if (code === 1 && not) return { shown: false, as: null, reason: withErr(not[1].trim().slice(0, 300)) };
   const first = text.split(/\r?\n/)[0].slice(0, 200);
-  return { shown: false, as: null, reason: `unexpected answer from the shared sender (exit ${code}${first ? `: ${first}` : ''})` };
+  return { shown: false, as: null, reason: withErr(`unexpected answer from the shared sender (exit ${code}${first ? `: ${first}` : ''})`) };
 }
 
 /** One line to a small log, trimmed to its newest ~100 KB when it passes 200 KB. Never throws. */
