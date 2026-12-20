@@ -69,8 +69,8 @@ function showAlertImpl({ script, app, title, text, logFile = '' }, { spawnFn = s
       let out = ''; let err = '';
       let done = false;
       const end = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(finish(r)); } };
+      // not unref'd: this timer is what settles the promise when the child never closes, and it must keep the loop alive until then
       const timer = setTimeout(() => { try { c.kill?.(); } catch { /* gone */ } end({ shown: false, as: null, reason: 'timed out' }); }, timeoutMs);
-      timer.unref?.();
       c.stdout?.on?.('data', (d) => { out += d; });
       c.stderr?.on?.('data', (d) => { if (err.length < 2000) err += d; });
       c.on?.('error', (e) => end({ shown: false, as: null, reason: `could not start PowerShell: ${e?.message ?? e}` }));
