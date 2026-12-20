@@ -57,7 +57,7 @@ function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-15T10:00:00.
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - ageMs), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
   const dated = Number.isFinite(Date.parse(at));
-  const bl = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: id, lastSequenceNum: 7, ownerAccountUuid: ME, ...extra });
+  const bl = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: id, lastSequenceNum: 7, ownerAccountUuid: ME, ownerOrganizationUuid: ORG, ...extra });
   const lines = [
     JSON.stringify({ type: 'user', ...(dated ? { timestamp: at } : {}), message: 'hello' }),
     JSON.stringify({ type: 'assistant', ...(dated ? { timestamp: at } : {}), message: 'hi' }),
@@ -247,18 +247,19 @@ test('S11 a mid-turn record and a recently written transcript are skipped (the l
 
 /* ------------------------------------------------------------------ the gone-bounce loop guard */
 
-test('S12 a noHistoryBackfill link after a different link is cleared; after a clear line, or in a history-suppression transcript, it is left', async () => {
+test('S12 a noHistoryBackfill link after a different link is cleared as a gone-bounce; one after a clear line, a first one, and one in a history-suppression transcript are cleared once as hiddenNext (0.13.0: the mark hides the history; the suppression row goes with the rewrite)', async () => {
   const w = world();
   const bounce = session(w, 1, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'] });
   const afterClear = session(w, 2, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev', ''] });
   const first = session(w, 3, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z' });
   const tainted = session(w, 4, { link: 'cse_nhb', nhb: true, at: '2026-11-20T19:00:00.000Z', before: ['cse_prev'], suppress: true });
   const r = await sweep(w);
-  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'suppressedMint'], [sid(3), 'suppressedMint']].sort(), '0.9.10: a clean suppressed mint is cleared once');
-  assert.equal(r.guarded, 1);
+  assert.deepEqual(r.cleared.map((c) => [c.id, c.why]).sort(), [[sid(1), 'noHistoryBackfill'], [sid(2), 'hiddenNext'], [sid(3), 'hiddenNext'], [sid(4), 'hiddenNext']].sort(), 'a suppressed mint is cleared once');
+  assert.equal(r.guarded, 0);
   assert.equal(lastBridgeEntry(bounce).bridgeSessionId, '');
   assert.equal(lastBridgeEntry(afterClear).bridgeSessionId, '');
-  assert.equal(lastBridgeEntry(tainted).bridgeSessionId, 'cse_nhb');
+  assert.equal(lastBridgeEntry(tainted).bridgeSessionId, '');
+  assert.equal(readFileSync(tainted, 'utf8').includes('history-suppression'), false);
   assert.equal(lastBridgeEntry(first).bridgeSessionId, '');
 });
 
@@ -425,7 +426,7 @@ test('T6 the helper waits, stops that session\'s CLI, clears the link after a ba
   assert.equal(r.result.status, 'cleared');
   assert.deepEqual(waits[0], 2000, 'it waits about 2 s first');
   assert.deepEqual(p.st.stopped, [111], 'only that session\'s CLI');
-  assert.equal(noTitle(readFileSync(tp, "utf8").slice(before.length)), `${CLEAR(cli(1))}\n`);
+  { const now = noTitle(readFileSync(tp, "utf8")); assert.ok(now.includes(CLEAR(cli(1))) && !now.includes("cse_"), "0.13.0: the link row became the clear row in place"); }
   assert.equal(backups(w).length, 1);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.ok(logs.some((l) => /cleared/.test(l)), logs.join('\n'));
@@ -514,8 +515,8 @@ test('T11 two helpers end at once and contend for the accounts lock: the one ref
   assert.equal(b.result.status, 'cleared', JSON.stringify(b.result));
   assert.ok(logs.some((l) => /the accounts lock was busy/.test(l)), logs.join('\n'));
   assert.ok(waits.includes(1000), `a lock retry waited with the first backoff: ${waits}`);
-  assert.equal(noTitle(readFileSync(t1, "utf8").slice(b1.length)), `${CLEAR(cli(1))}\n`);
-  assert.equal(noTitle(readFileSync(t2, "utf8").slice(b2.length)), `${CLEAR(cli(2))}\n`);
+  { const n1 = noTitle(readFileSync(t1, "utf8")); assert.ok(n1.includes(CLEAR(cli(1))) && !n1.includes("cse_"), "0.13.0: rewritten in place"); }
+  { const n2 = noTitle(readFileSync(t2, "utf8")); assert.ok(n2.includes(CLEAR(cli(2))) && !n2.includes("cse_"), "0.13.0: rewritten in place"); }
   assert.equal(existsSync(turnEndFile(w.ctx, cli(1))), false);
   assert.equal(existsSync(turnEndFile(w.ctx, cli(2))), false);
 });

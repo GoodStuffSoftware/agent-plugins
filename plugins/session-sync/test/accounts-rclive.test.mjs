@@ -6,16 +6,18 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import {
   rcPlan, rcQuitStep, liveRelinkPass, liveRelinkCandidates, wakeWithRelink, lastBridgeEntry, rcSettings, RC_DEFAULTS, LIVE_QUIET_MS, wakeClaimFile,
 } from '../lib/accounts/rcrestore.mjs';
-import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
+import { noLinkResetMemory } from '../lib/accounts/rclinks.mjs';
+import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, firstSeenBounds, firstSeenBoundsMany, makeForeign, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseCliIds, liveCliIds } from '../lib/accounts/proc.mjs';
+import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
-// the shape of the machine this was found on: the app is signed in as ME, every link carries the OLD account's owner stamp
+// the shape of the machine this was found on: the app is signed in as ME. 0.13.0: a healthy link carries the loaded account's owner and org (session() default); a link stamped with another owner is a hidden-history link (hiddenNext)
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const OLD = '00000000-0000-4000-8000-0000000000a2';
 const ORG = uuid('f', 1);
@@ -23,6 +25,8 @@ const SWITCH = Date.parse('2026-11-16T18:21:47Z');
 const NOW = Date.parse('2026-11-18T15:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
 const CLEAR = (cli) => `{"type":"bridge-session","sessionId":"${cli}","bridgeSessionId":"","lastSequenceNum":0}`;
+// 0.13.0: a relink rewrites the file in place, every bridge-session row that names a link becomes a clear row (the history is shown again), nothing is appended
+const inPlaceClear = (s) => s.replace(/\{"type":"bridge-session","sessionId":"([^"]+)","bridgeSessionId":"[^"]+"[^\r\n]*\}/g, (_m, id) => CLEAR(id));
 const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, "");   // 0.9.10: a clear line is followed by the title rows
 
 function world({ history = true } = {}) {
@@ -47,10 +51,10 @@ const tpOf = (w, n) => join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
  * A session whose transcript was first linked at `at` (ISO) and ends with `link`: user and assistant lines carry a timestamp, the
  * bridge-session line (written once, then repeated before the tail) carries none, as in a real transcript.
  */
-function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-17T06:10:00.000Z', rec = {}, ageMs = 3600_000, eol = '\n', trailing = true, laterMs = 60_000 } = {}) {
+function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-17T06:10:00.000Z', rec = {}, ageMs = 3600_000, eol = '\n', trailing = true, laterMs = 60_000, owner = ME, org = ORG } = {}) {
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - ageMs), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
-  const bridge = JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: link, lastSequenceNum: 7, ownerAccountUuid: OLD, ownerOrganizationUuid: ORG, ...(nhb ? { noHistoryBackfill: true } : {}) });
+  const bridge = JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: link, lastSequenceNum: 7, ...(owner ? { ownerAccountUuid: owner } : {}), ...(org ? { ownerOrganizationUuid: org } : {}), ...(nhb ? { noHistoryBackfill: true } : {}) });
   const dated = Number.isFinite(Date.parse(at));     // an undated transcript has no timestamp tokens at all
   const lines = [
     JSON.stringify({ type: 'user', ...(dated ? { timestamp: at } : {}), message: 'hello' }),
@@ -177,14 +181,14 @@ test('L8 an idle session with a noHistoryBackfill link and no CLI: the clear lin
   assert.equal(r.cleared.length, 1);
   assert.equal(r.cleared[0].why, 'noHistoryBackfill');
   const after = readFileSync(tp, 'utf8');
-  assert.ok(after.startsWith(before));
-  assert.equal(noTitle(after.slice(before.length)), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(after), inPlaceClear(before), 'in place: every link row is a clear row, nothing is appended');
   assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
   const dirs = readdirSync(join(w.acc, 'rc-restore', 'backup'));
   assert.equal(dirs.length, 1);
   assert.equal(readFileSync(join(w.acc, 'rc-restore', 'backup', dirs[0], `${cli(1)}.jsonl`), 'utf8'), before);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0], /^rc-live: cleared 1 \(.{8}\), skipped live 0, quiet 0, raced 0$/);
+  const live = logs.filter((l) => l.startsWith('rc-live:'));
+  assert.equal(live.length, 1);
+  assert.match(live[0], /^rc-live: cleared 1 \(.{8}\), skipped live 0, quiet 0, raced 0$/);
   // idempotent: the link is cleared now
   assert.equal((await pass(w)).candidates, 0);
   assert.equal(readFileSync(tp, 'utf8'), after);
@@ -256,8 +260,8 @@ test('L14 the race: a CLI that appears between the checks is logged as raced; th
   assert.equal(calls, 3, 'the list, the list again right before the write, the list once more after it');
   assert.equal(r.raced, 1);
   assert.equal(r.cleared.length, 1);
-  assert.match(logs[0], /raced 1/);
-  assert.equal(noTitle(readFileSync(tp, "utf8")), `${before}${CLEAR(cli(1))}\n`);
+  assert.ok(logs.some((l) => /raced 1/.test(l)));
+  assert.equal(noTitle(readFileSync(tp, "utf8")), inPlaceClear(before));
   // a CLI that shows up between the first list and the write is skipped, nothing is written
   const w2 = world();
   const tp2 = session(w2, 1, { link: 'cse_nhb', nhb: true });
@@ -275,8 +279,8 @@ test('L15 a transcript with no final newline gets one first; CRLF files keep CRL
   const b = session(w, 2, { link: 'cse_nhb2', nhb: true, eol: '\r\n' });
   const beforeA = readFileSync(a, 'utf8'); const beforeB = readFileSync(b, 'utf8');
   await pass(w);
-  assert.equal(noTitle(readFileSync(a, "utf8")), `${beforeA}\n${CLEAR(cli(1))}\n`);
-  assert.equal(noTitle(readFileSync(b, "utf8")), `${beforeB}${CLEAR(cli(2))}\r\n`);
+  assert.equal(noTitle(readFileSync(a, "utf8")), inPlaceClear(beforeA).replace(/\n?$/, '\n'), 'a missing final newline is added');
+  assert.equal(noTitle(readFileSync(b, "utf8")), inPlaceClear(beforeB), 'CRLF stays CRLF (in-place clear rows keep the line ends)');
 });
 
 test('L16 off: liveRelink off or rcRestore off is a no-op (a dry run still runs); archived, cloud and scheduled-free records are left out', async () => {
@@ -366,10 +370,12 @@ test('L22 rc-wake: the claiming prompt runs the relink once, before it returns t
   const mine = mk(1, true); const other = mk(2, true);
   writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(now - 20 * 86400_000), acct: ME }]));
   let asked = 0;
-  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, liveCliIds: () => { asked++; return new Set(); } };
+  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => { asked++; return new Set(); } };
   const d = await wakeWithRelink(w.ctx, opts);
   assert.equal(d.act, true);
-  assert.match(d.text, /list_sessions/);
+  assert.ok(d.text.includes(sid(2)), 'the instruction names the other chat');
+  assert.equal(d.text.includes(sid(1)), false, 'not the chat it runs in');
+  assert.doesNotMatch(d.text, /list_sessions/);
   assert.equal(lastBridgeEntry(other).bridgeSessionId, '', 'cleared before the instruction was returned');
   assert.equal(lastBridgeEntry(mine).bridgeSessionId, 'cse_1', 'the hook\'s own session is left alone');
   assert.deepEqual([d.live.cleared.length, d.live.self], [1, 1]);
@@ -389,7 +395,9 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
   const tp = session(w, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
   putRecord(w.folder.path, 2, { lastActivityAt: iso(now - 60_000), remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
   setMtime(tp, now - 3600_000);
-  const o = { settings: RC_DEFAULTS, sessionId: cli(2), projects: w.projects, rcLog: null, liveCliIds: () => new Set() };
+  const o = { settings: RC_DEFAULTS, sessionId: cli(2), projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set() };
+  putRecord(w.folder.path, 3, { lastActivityAt: iso(now - 120_000), remoteControlUserEnabled: true, bridgeSessionIds: ['y'] });   // another chat that is owed: the instruction needs one
+  putRecord(addFolder(world().store, ME, ORG).path, 0, {});
   const off = await wakeWithRelink(w.ctx, { ...o, now, settings: rcSettings({ rcRestore: { liveRelink: 'off' } }) });
   assert.equal(off.act, true);
   assert.equal(off.live, undefined);
@@ -400,10 +408,204 @@ test('L23 rc-wake: the baseline claim relinks too; liveRelink off, a closed app 
   const tp2 = session(w2, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
   putRecord(w2.folder.path, 2, { lastActivityAt: iso(now - 60_000), remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
   setMtime(tp2, now - 3600_000);
+  putRecord(w2.folder.path, 3, { lastActivityAt: iso(now - 120_000), remoteControlUserEnabled: true, bridgeSessionIds: ['y'] });
   const base = await wakeWithRelink(w2.ctx, { ...o, sessionId: cli(2), now: now + 7 * 3600_000, liveCliIds: () => new Set() });
   assert.equal(base.reason, 'baseline');
   assert.equal(base.live.ran, true);
   assert.equal(existsSync(wakeClaimFile(w2.ctx, 1)), false);
+});
+
+/** P7: the hook with `n` stale-link chats (2..n+1) besides its own; `size(i)` pads chat i's file to that many bytes (the link row stays at the end). */
+async function hookWorld(n, { size = () => 0, extra = {}, age = (i) => 60_000 * i, seen = null } = {}) {
+  const w = world();
+  writeFileSync(join(w.userData, 'lockfile'), '');
+  const now = Date.now();
+  w.ctx.setNow(now);
+  const files = {};
+  const mk = (i) => {
+    const tp = session(w, i, { link: `cse_${i}`, nhb: true, at: iso(now - 86400_000) });
+    putRecord(w.folder.path, i, { lastActivityAt: iso(now - age(i)), title: `S${i}`, remoteControlUserEnabled: true, bridgeSessionIds: ['x'] });
+    if (size(i) > 0) writeFileSync(tp, `${JSON.stringify({ type: 'user', message: 'x'.repeat(size(i)) })}\n${readFileSync(tp, 'utf8')}`);
+    setMtime(tp, now - 3600_000);
+    files[i] = tp;
+  };
+  for (let i = 1; i <= n + 1; i++) mk(i);
+  writeFileSync(switchHistoryFile(w.ctx), JSON.stringify([{ at: iso(now - 20 * 86400_000), acct: ME }]));
+  // `seen`: ids a previous app run had on Remote Control (a chat older than the days window is owed only this way, never by the first fill)
+  if (seen) writeFileSync(join(w.acc, 'rc-owed.json'), JSON.stringify({ v: 1, run: { start: 1, acct: ME.slice(0, 8), since: now - 6 * 86400_000 }, seen: { at: now - 5 * 86400_000, ids: seen.map(sid), prevAt: null, prevIds: [] }, owed: {}, runs: 0, nextAt: 0, lastSkip: null }));
+  const opts = { settings: RC_DEFAULTS, sessionId: cli(1), now, projects: w.projects, rcLog: null, freeMem: 16 * 1024 ** 3, liveCliIds: () => new Set(), ...extra };
+  const d = await wakeWithRelink(w.ctx, opts);
+  const owed = JSON.parse(readFileSync(join(w.acc, 'rc-owed.json'), 'utf8')).owed;
+  const sidOf = (i) => sid(i);
+  const cleared = (i) => lastBridgeEntry(files[i]).bridgeSessionId === '';
+  const owedNow = () => JSON.parse(readFileSync(join(w.acc, 'rc-owed.json'), 'utf8')).owed;
+  return { w, d, files, owed, sidOf, cleared, now, opts, owedNow };
+}
+
+test('L22b P7 inside the hook a chat over the per-file cap is left to the waiter whatever way its link was found: not rewritten, back on the list, no counted try', async () => {
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 } });
+  assert.equal(r.cleared(2), false, 'the big chat is not rewritten in the hook');
+  assert.equal(r.cleared(3), true, 'the small one is');
+  assert.equal(r.d.live.sessions.find((s) => s.id === sid(2)).outcome, 'deferred-size');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.d.text.includes(sid(2)), false);
+  assert.equal(r.d.text.includes(sid(3)), true);
+  assert.equal(r.owed[sid(2)].tries, 0, 'no counted try');
+});
+
+test('L22b2 T1 a chat owed from an earlier run, older than the days window, over the hook\'s size cap: the hook gives it back, the waiter\'s ordinary pass clears it, the next hook sends it; never stuck, never blocking', async () => {
+  const { runWaiter } = await import('../lib/accounts/waiter.mjs');
+  const { emptyState, saveState, resetMutations } = await import('../lib/accounts/state.mjs');
+  const DAY = 86400_000;
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 }, age: (i) => (i === 2 ? 5 * DAY : 60_000 * i), seen: [2] });
+  assert.equal(r.cleared(2), false, 'round 1: the hook did not rewrite the big chat');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.owed[sid(2)].tries, 0);
+  assert.ok(r.owed[sid(2)].big, 'remembered as one the hook cannot do');
+  assert.equal(r.cleared(3), true, 'the small chat of this prompt was done');
+  // the waiter: its ordinary pass (not the switch sweep) with the real relink and no caps
+  const appFile = join(r.w.root, 'app.json');
+  writeFileSync(appFile, JSON.stringify({ running: true, signedIn: ME, startedAtMs: 1 }));
+  process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
+  saveState(r.w.ctx, emptyState(r.w.store));
+  r.w.ctx.setNow(r.now + 5 * 60_000);
+  let t = 0; let sleeps = 0;
+  try {
+    await runWaiter(r.w.ctx, {
+      watchLockfile: false, gapMs: 150, pollMs: 1, probeEveryMs: 1, watch: true, reason: 'watch', notify: () => {},
+      clock: () => (t += 100), sleep: async () => { if (++sleeps >= 12) { try { unlinkSync(join(r.w.acc, 'waiter.claim')); } catch { /* gone */ } } },
+      rcRestore: { ...RC_DEFAULTS, enabled: true }, rcOpts: { projects: r.w.projects, liveCliIds: () => new Set(), rcLog: null },
+      liveEveryMs: 100, log: () => {}, listTree: async () => null,
+    });
+  } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
+  assert.equal(r.cleared(2), true, 'the waiter\'s ordinary pass reached the old owed chat and cleared its link');
+  const again = await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + 11 * 60_000 });
+  assert.equal(again.act, true);
+  assert.ok(again.text.includes(sid(2)), 'round 2: the hook sends it');
+  assert.equal(r.owedNow()[sid(2)].big, undefined, 'sent: the mark is gone');
+});
+
+test('L22b3 T1 a big chat the waiter could not clear is counted once the waiter has looked and ends after three tries', async () => {
+  const DAY = 86400_000;
+  const r = await hookWorld(2, { size: (i) => (i === 2 ? 20_000 : 0), extra: { maxBytes: 8_000 }, age: (i) => (i === 2 ? 5 * DAY : 60_000 * i), seen: [2] });
+  const st = () => r.owedNow()[sid(2)];
+  assert.equal(st().tries, 0);
+  // the waiter has looked (as its pass records) and left it: from now on every give-back counts
+  const { readOwed, writeOwed, noteWaiterChance } = await import('../lib/accounts/rcowed.mjs');
+  const f = join(r.w.acc, 'rc-owed.json');
+  writeOwed(f, noteWaiterChance(readOwed(f), [sid(2)], { now: r.now + 60_000 }));
+  for (let round = 1; round <= 3; round++) {
+    const d = await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + round * 11 * 60_000 });
+    assert.equal(d.givenBack, 1, `round ${round}: handed back`);
+    assert.equal(st().tries, round, `round ${round}: counted`);
+  }
+  await wakeWithRelink(r.w.ctx, { ...r.opts, now: r.now + 5 * 11 * 60_000 });
+  assert.equal(st().gaveUp, true, 'ends like any other chat that fails');
+});
+
+test('L22c P7 the files to be rewritten count against the total cap: what does not fit is left to the waiter', async () => {
+  const r = await hookWorld(3, { size: () => 20_000, extra: { maxBytes: 30_000, maxTotalBytes: 50_000 } });
+  const done = [2, 3, 4].filter((i) => r.cleared(i));
+  assert.equal(done.length, 2, 'two chats of about 20 KB fit in 50 KB, the third does not');
+  const left = [2, 3, 4].find((i) => !r.cleared(i));
+  assert.equal(r.d.live.sessions.find((s) => s.id === sid(left)).outcome, 'deferred-size');
+  assert.equal(r.d.givenBack, 1);
+  assert.equal(r.owed[sid(left)].tries, 0);
+});
+
+test('L22d P7 no new rewrite starts once about 15 s of the hook are gone: the rest goes back on the list as deferred', async () => {
+  let t = -9000; let calls = 0;
+  const mono = () => { calls++; t += 9000; return t; };   // the start 0, then 9 s, 18 s, 27 s at each check
+  const r = await hookWorld(3, { extra: { mono } });
+  const done = [2, 3, 4].filter((i) => r.cleared(i));
+  assert.equal(done.length, 1, 'the first check at 9 s starts a rewrite, the next ones (18 s, 27 s) do not');
+  assert.equal(r.d.live.sessions.filter((s) => s.outcome === 'deferred').length, 2);
+  assert.equal(r.d.givenBack, 2);
+  for (const i of [2, 3, 4]) if (!r.cleared(i)) assert.equal(r.owed[sid(i)].tries, 0);
+  assert.ok(calls >= 3);
+});
+
+test('L22e P7 the waiter\'s own pass has no caps: a big chat and a late chat are rewritten', async () => {
+  const w = world();
+  const now = NOW;
+  const tp = session(w, 2, { link: 'cse_2', nhb: true, at: iso(now - 86400_000) });
+  writeFileSync(tp, `${JSON.stringify({ type: 'user', message: 'x'.repeat(20_000) })}\n${readFileSync(tp, 'utf8')}`);
+  setMtime(tp, NOW - 3600_000);
+  const res = await pass(w, { switchSweep: true, mono: () => 1e12 });
+  assert.equal(res.cleared.length, 1);
+  assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
+});
+
+test('L22f P8 the ids that leave a chat are dated in one pass over the file, with the answers of one search per id (block edges, other lines, repeats, invalid, absent ids)', () => {
+  const w = world();
+  const d = join(w.projects, 'p8'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const ts = (i) => iso((i >= 5 ? SWITCH : Date.parse('2026-11-01T00:00:00Z')) + i * 3600_000);   // rows 5 and later come after the account switch
+  const row = (i, pad = 100) => JSON.stringify({ type: 'user', uuid: `u${i}`, timestamp: ts(i), message: 'x'.repeat(pad) }) + '\n';
+  const link = (id, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: 's', bridgeSessionId: id, lastSequenceNum: 1, ...extra }) + '\n';
+  const parts = [];
+  let bytes = 0; const push = (t) => { parts.push(t); bytes += Buffer.byteLength(t); };
+  push(row(0));
+  push(JSON.stringify({ type: 'user', uuid: 'q', message: 'a "bridgeSessionId":"cse_quoted" in a message' }) + '\n');   // another kind of line: not a link
+  push(link('cse_first')); push(row(1)); push(link('cse_first')); push(row(2));                                       // a repeat: the first counts
+  push(link('cse_later')); push(link('cse_nostamp', {})); push(row(3));
+  // fill up to just before a 512 KB block edge, then put links across it
+  while (bytes < 512 * 1024 - 60) push(row(4, 800));
+  push(link('cse_edge_a')); push(row(5)); push(link('cse_edge_b'));
+  while (bytes < 1024 * 1024 + 30) push(row(6, 800));
+  push(link('cse_edge_c_with_a_longer_id_than_the_others')); push(row(7)); push(link('cse_last'));
+  writeFileSync(f, parts.join(''));
+  const ids = ['cse_first', 'cse_later', 'cse_nostamp', 'cse_quoted', 'cse_edge_a', 'cse_edge_b', 'cse_edge_c_with_a_longer_id_than_the_others', 'cse_last', 'cse_absent', 'bad id!', '', 'cse_first'];
+  const many = firstSeenBoundsMany(f, ids);
+  for (const id of ids) assert.deepEqual(many.get(id), firstSeenBounds(f, id), `bounds of "${id}"`);
+  assert.notEqual(many.get('cse_edge_b').before, null);
+  assert.deepEqual(many.get('cse_quoted'), { before: null, after: null }, 'a mention in a message is no link');
+  assert.deepEqual(firstSeenBoundsMany(join(d, 'missing.jsonl'), ids).get('cse_first'), { before: null, after: null });
+  // the check's classifyMany answers like one classify per id, whatever the ledger knows
+  const mk = () => { const fc = makeForeign(w.ctx, ME, { rcLog: null }); return fc; };
+  const one = mk(); const all = mk();
+  const want = ids.map((id) => one.classify(id, f));
+  assert.deepEqual([...new Set(want)].sort(), ['foreign', 'own', 'undated'], 'the fixture covers every answer');
+  assert.deepEqual(all.classifyMany(ids, f), want);
+  assert.deepEqual([all.undated, all.undatedStale], [one.undated, one.undatedStale]);
+});
+
+test('L22h P8 the check dates the ids that leave a chat in ONE pass over the file (not one search per id), and the answers are the same', () => {
+  const w = world();
+  const d = join(w.projects, 'p8one'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const row = (i, extra = {}) => JSON.stringify({ type: 'user', uuid: `u${i}`, timestamp: iso(SWITCH + (i - 5) * 3600_000), message: 'm', ...extra }) + '\n';
+  const link = (id) => JSON.stringify({ type: 'bridge-session', sessionId: 's', bridgeSessionId: id, lastSequenceNum: 1 }) + '\n';
+  writeFileSync(f, row(0) + link('cse_a') + row(1) + link('cse_b') + row(2) + link('cse_c') + row(3));
+  const ids = ['cse_a', 'cse_b', 'cse_c'];
+  const calls = [];
+  const fc = makeForeign(w.ctx, ME, { rcLog: null, boundsMany: (file, need) => { calls.push([file, [...need]]); return firstSeenBoundsMany(file, need); } });
+  const got = fc.classifyMany(ids, f);
+  assert.equal(calls.length, 1, 'one pass for all of them');
+  assert.deepEqual(calls[0][1], ids);
+  const ref = makeForeign(w.ctx, ME, { rcLog: null });
+  assert.deepEqual(got, ids.map((id) => ref.classify(id, f)));
+});
+
+test('L22g P8 an id that starts inside a 512 KB block and ends in the next one is found, with the same bounds as the search per id (the overlap of the read buffer)', () => {
+  const w = world();
+  const d = join(w.projects, 'p8edge'); mkdirSync(d, { recursive: true });
+  const f = join(d, `${cli(1)}.jsonl`);
+  const EDGE = 512 * 1024;
+  const prefix = '{"type":"bridge-session","sessionId":"s","bridgeSessionId":"';
+  const id = 'cse_across_the_block_edge';
+  const mkRow = (k) => JSON.stringify({ type: 'user', uuid: 'u0', timestamp: '2026-11-01T00:00:00.000Z', message: 'x'.repeat(k) }) + '\n';
+  const want = EDGE - 6 - prefix.length;                 // the link line starts here: its id begins 6 bytes before the edge and ends after it
+  let pad = ''; const rowLen = Buffer.byteLength(mkRow(800));
+  while (Buffer.byteLength(pad) + rowLen + Buffer.byteLength(mkRow(0)) <= want) pad += mkRow(800);
+  pad += mkRow(want - Buffer.byteLength(pad) - Buffer.byteLength(mkRow(0)));   // short rows, so the nearest dated row before the link is inside the search window
+  assert.equal(Buffer.byteLength(pad), want);
+  writeFileSync(f, pad + prefix + id + '","lastSequenceNum":1}\n' + mkRow(5));
+  const idStart = Buffer.byteLength(pad) + prefix.length;
+  assert.ok(idStart < EDGE && idStart + id.length > EDGE, 'the id straddles the block edge');
+  const many = firstSeenBoundsMany(f, [id]);
+  assert.deepEqual(many.get(id), firstSeenBounds(f, id));
+  assert.notEqual(many.get(id).before, null, 'found, and dated by the row before it');
 });
 
 /* ------------------------------------------------------------------ the process list and the settings */
@@ -446,11 +648,12 @@ test('L26 rcSettings: liveRelink off or idle-only (anything else falls back), li
 /* ------------------------------------------------------------------ the waiter */
 
 /** One watcher run, ~40 steps of an injected clock, the app running (or not), the live relink replaced by a recorder. */
-async function watchRun({ app, rc, liveEveryMs, liveRelinkFn, steps = 40, extra = {} }) {
+async function watchRun({ app, rc, liveEveryMs, liveRelinkFn, steps = 40, extra = {}, setup }) {
   const { runWaiter } = await import('../lib/accounts/waiter.mjs');
   const { emptyState, saveState, resetMutations } = await import('../lib/accounts/state.mjs');
   const { unlinkSync } = await import('node:fs');
   const w = world();
+  setup?.(w);
   const appFile = join(w.root, 'app.json');
   writeFileSync(appFile, JSON.stringify(app ? { running: true, signedIn: ME, startedAtMs: 1 } : { running: false }));
   process.env.SESSION_SYNC_TEST_APP_STATE = appFile;
@@ -584,6 +787,54 @@ test('L33 the ledger learns the links a pass sees even when nothing is cleared (
   assert.equal(readLedger(w.ctx).links.cse_busy.acct, ME);
 });
 
+// every file of a folder tree: path -> bytes (hex of a hash is enough; the names alone show a new file)
+function treeBytes(dir) {
+  const out = new Map();
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else out.set(p, readFileSync(p)); } };
+  if (existsSync(dir)) walk(dir);
+  return out;
+}
+const sameTree = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.has(k) && Buffer.compare(v, b.get(k)) === 0);
+
+test('L33b a dry run writes nothing: with chats that have no link, a healthy link and a link to clear, the accounts folder stays byte for byte the same (no rc-nolink.json)', async () => {
+  const w = world();
+  session(w, 1, { link: 'cse_old', at: '2026-11-10T12:00:00.000Z' });                 // a stale link: would be cleared
+  session(w, 2, { link: 'cse_ok', at: '2026-11-17T06:10:00.000Z' });                  // healthy
+  for (const n of [3, 4]) {                                                          // chats with no link row at all
+    session(w, n);
+    const tp = tpOf(w, n);
+    writeFileSync(tp, readFileSync(tp, 'utf8').split('\n').filter((l) => !l.includes('"bridge-session"')).join('\n')); setMtime(tp, NOW - 3600_000);
+  }
+  noLinkResetMemory();
+  const before = treeBytes(w.acc);
+  const d = await pass(w, { dryRun: true });
+  assert.deepEqual(d.wouldClear.map((c) => c.id), [sid(1)]);
+  assert.ok(sameTree(before, treeBytes(w.acc)), 'the accounts folder is the same after a dry run');
+  assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false);
+  assert.equal(existsSync(join(w.acc, 'rc-overlimit.json')), false);
+  // and the same pass for real does remember the chats without a link (the test reaches the path it guards)
+  noLinkResetMemory();
+  await pass(w);
+  assert.ok(existsSync(join(w.acc, 'rc-nolink.json')), 'a real pass remembers a file with no link row');
+});
+
+test('L33c a plan read (the logon check, a dry run of rc-restore) writes nothing either; the plan that goes on to write remembers the chats without a link', () => {
+  const w = world();
+  for (const n of [1, 2]) {
+    session(w, n);
+    const tp = tpOf(w, n);
+    writeFileSync(tp, readFileSync(tp, 'utf8').split('\n').filter((l) => !l.includes('"bridge-session"')).join('\n')); setMtime(tp, NOW - 3600_000);
+  }
+  noLinkResetMemory();
+  const before = treeBytes(w.acc);
+  assert.deepEqual(rcPlan(w.ctx, { projects: w.projects, days: 3, rcLog: null }).relink, []);
+  assert.ok(sameTree(before, treeBytes(w.acc)), 'a plan read leaves the accounts folder as it was');
+  assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false);
+  noLinkResetMemory();
+  rcPlan(w.ctx, { projects: w.projects, days: 3, rcLog: null, persist: true });
+  assert.ok(existsSync(join(w.acc, 'rc-nolink.json')), 'the plan of a pass that writes keeps the memory');
+});
+
 /* ------------------------------------------------------------------ 0.5.12: the switch sweep, its retries, bounced sessions */
 
 test('S1 switch sweep: a pre-switch link with a transcript touched 30 s ago and no CLI is cleared; the plain pass keeps its quiet gate', async () => {
@@ -715,7 +966,7 @@ test('S8 the waiter sweeps a recent switch with switchSweep and all sessions, qu
   const calls = [];
   let wRef = null;
   const rec = async (ctx, o) => { wRef = ctx; calls.push({ all: o.all, switchSweep: o.switchSweep }); return { sessions: [], bounced: [{ id: sid(1), cliSessionId: cli(1), link: 'cse_x' }] }; };
-  await watchRun({ app: true, rc: { enabled: true, days: 3, liveRelink: 'idle-only' }, liveEveryMs: 86_400_000, liveRelinkFn: rec, steps: 12, extra: { sweepRecentMs: 30 * 86400_000 } });
+  await watchRun({ app: true, rc: { enabled: true, days: 3, liveRelink: 'idle-only' }, liveEveryMs: 86_400_000, liveRelinkFn: rec, steps: 12, setup: (w) => session(w, 1), extra: { sweepRecentMs: 30 * 86400_000, listTree: async () => parseTree(`P\t11\t1\tclaude.exe\tclaude.exe --resume ${cli(1)}\nok-end\n`) } });   // 0.13.0: the bounced chat is looked at by the busy guard first: a real chat, an idle process tree
   assert.ok(calls.some((c) => c.all === true && c.switchSweep === true), 'the switch sweep ran with switchSweep');
   assert.ok(existsSync(turnEndFile(wRef, cli(1))), 'the bounced session got its turn-end repair request');
   calls.length = 0;

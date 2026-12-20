@@ -13,7 +13,7 @@ import {
 import {
   rcPlan, applyPlan, rcQuitStep, eligible, needsRelink, lastBridgeEntry, appendClearLine, appendTitleRows, writeRecordInPlace, markerAge,
   findTranscript, readLaunchOutcome, rcSettings, rcDoneText, RC_DEFAULTS, MARKER_REFRESH_MS, MARKER_FRESH_MS, MAX_RESTORE, DAY_MS,
-  pruneBackups, BACKUP_KEEP_MS,
+  pruneBackups, BACKUP_KEEP_MS, clearRow,
 } from '../lib/accounts/rcrestore.mjs';
 
 const ME = uuid('a', 1);
@@ -54,9 +54,9 @@ function session(w, n, { agoMs = 3600_000, rec = {}, bridge, lines = 5, prev } =
   return { file, tp };
 }
 
-const STALE = { bridgeSessionId: 'cse_stale', noHistoryBackfill: true, ownerAccountUuid: ME };
+const STALE = { bridgeSessionId: 'cse_stale', noHistoryBackfill: true, ownerAccountUuid: ME, ownerOrganizationUuid: ORG };
 const FOREIGN = { bridgeSessionId: 'cse_foreign', ownerAccountUuid: OTHER };
-const GOOD = { bridgeSessionId: 'cse_good', ownerAccountUuid: ME };
+const GOOD = { bridgeSessionId: 'cse_good', ownerAccountUuid: ME, ownerOrganizationUuid: ORG };
 
 /* ------------------------------------------------------------------ relink */
 
@@ -96,8 +96,9 @@ test('R3 plan: only records active within the window, of the current account, wi
   putRecord(other.path, 6, { lastActivityAt: iso(NOW - 1000), remoteControlUserEnabled: true });   // another account's folder
   const plan = rcPlan(w.ctx, { projects: w.projects, days: 3 });
   assert.equal(plan.acct, ME);
-  assert.deepEqual(plan.relink.map((x) => x.id), [`local_${uuid('c', 1)}`]);
-  assert.equal(rcPlan(w.ctx, { projects: w.projects, days: 7 }).relink.length, 2, 'a wider window takes the older one too');
+  assert.deepEqual(plan.relink.map((x) => x.id), [`local_${uuid('c', 1)}`, `local_${uuid('c', 2)}`]);   // 0.13.0: the foreign owner stamp now means a hidden history: planned as hiddenNext
+  assert.equal(plan.relink[1].why, 'hiddenNext');
+  assert.equal(rcPlan(w.ctx, { projects: w.projects, days: 7 }).relink.length, 3, 'a wider window takes the older one too');
 });
 
 test('R4 apply: the clearing line is the CLI\'s own, appended once, after a backup; the second run changes nothing', () => {
@@ -109,10 +110,13 @@ test('R4 apply: the clearing line is the CLI\'s own, appended once, after a back
   assert.equal(res.status, 'ok');
   assert.equal(res.relinked, 1);
   const after = readFileSync(s.tp, 'utf8');
-  assert.ok(after.startsWith(before), 'only an append');
-  const added = after.slice(before.length);
-  const noTitle = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');   // 0.9.10: a clear line is followed by the title rows
-  assert.equal(noTitle(added), `{"type":"bridge-session","sessionId":"${uuid('d', 1)}","bridgeSessionId":"","lastSequenceNum":0}\n`);
+  // 0.13.0: every link row is rewritten in place into a clear row (a clear row is skipped by the CLI, so an appended one never helped); the title rows follow
+  const isBridge = (l) => l.includes('"type":"bridge-session"');
+  const isTitle = (l) => /^\{"type":"(?:custom-title|agent-name)"/.test(l);
+  const rest = (t) => t.split('\n').filter((l) => l && !isBridge(l) && !isTitle(l));
+  assert.deepEqual(rest(after), rest(before), 'every other line is as it was');
+  assert.ok(!after.includes('cse_stale') && !after.includes('cse_prev'), 'no link id is left');
+  assert.deepEqual(after.split('\n').filter(isBridge).filter((l) => l !== clearRow(uuid('d', 1))), [], 'only clear rows');
   assert.equal(lastBridgeEntry(s.tp).bridgeSessionId, '');
   // the backup is the file as it was
   const backups = readdirSync(join(w.acc, 'rc-restore', 'backup')).map((d) => join(w.acc, 'rc-restore', 'backup', d, `${uuid('d', 1)}.jsonl`));
@@ -417,11 +421,12 @@ test('E13 an explicit "RC off" is never switched back on; sessions with the flag
   assert.deepEqual(rcPlan(w2.ctx, { projects: w2.projects }).targets.map((t) => t.id), [3, 1, 2].map((n) => `local_${uuid('c', n)}`));
 });
 
-test('S2 rcSettings wakeMax: default 4, 1 to 50, a bad value falls back', () => {
+test('S2 rcSettings wakeMax: default 4, 1 to 60, a bad value falls back', () => {
   assert.equal(rcSettings({}).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 10 } }).wakeMax, 10);
+  assert.equal(rcSettings({ rcRestore: { wakeMax: 60 } }).wakeMax, 60);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 0 } }).wakeMax, 4);
-  assert.equal(rcSettings({ rcRestore: { wakeMax: 51 } }).wakeMax, 4);
+  assert.equal(rcSettings({ rcRestore: { wakeMax: 61 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 2.5 } }).wakeMax, 4);
   assert.equal(rcSettings({ rcRestore: { wakeMax: 'many' } }).wakeMax, 4);
 });
@@ -483,7 +488,7 @@ test('T4 applyPlan appends the title rows after the clear line, from the record 
   assert.equal(res.relinked, 1);
   const lines = readFileSync(s.tp, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
   const n = lines.length;
-  assert.equal(lines[n - 3].type, 'bridge-session'); assert.equal(lines[n - 3].bridgeSessionId, '');
+  assert.ok(lines.filter((x) => x.type === 'bridge-session').every((x) => x.bridgeSessionId === ''), 'every link row is a clear row now (rewritten in place)');
   assert.deepEqual([lines[n - 2].type, lines[n - 2].customTitle], ['custom-title', 'Desktop name']);
   assert.deepEqual([lines[n - 1].type, lines[n - 1].agentName], ['agent-name', 'Desktop name']);
 });

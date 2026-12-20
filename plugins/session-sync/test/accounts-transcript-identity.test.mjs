@@ -6,7 +6,8 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSy
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdirSync, statSync } from 'node:fs';
-import { rewriteTranscript, identityTarget, identityPass, MAX_ID_TRIES } from '../lib/accounts/transcript-identity.mjs';
+import { spawnSync } from 'node:child_process';
+import { rewriteTranscript, identityTarget, identityPass, MAX_ID_TRIES, cleanIdentityTemps } from '../lib/accounts/transcript-identity.mjs';
 
 const T = { acct: '9697bf57-0000-4000-8000-000000000001', org: '337397ec-0000-4000-8000-000000000002' };
 const OLD_ORG = '2ffc5480-0000-4000-8000-000000000003';
@@ -143,4 +144,46 @@ test('every preCompactOrganizations array in a row becomes exactly [target]: old
     const o = JSON.parse(ln).compactMetadata;
     assert.deepEqual(o.preCompactOrganizations, [T.org]); assert.deepEqual(o.deep.x.preCompactOrganizations, [T.org]);
   }
+});
+
+test('R1 cleanIdentityTemps: the temp file of a dead rewrite is removed when it is old and the chat is whole; never otherwise', () => {
+  const d = mk();
+  const NOW = Date.now();
+  const f = file(d, [keep, cred(T.org, T.acct), keep]);
+  const size = statSync(f).size;
+  const old = new Date(NOW - 2 * 86400_000);
+  const mkTmp = (name, bytes = size, when = old) => { const p = join(d, name); writeFileSync(p, 'x'.repeat(bytes)); utimesSync(p, when, when); return p; };
+  const dead = mkTmp(`${ID}.jsonl.111.1.rcident.tmp`);
+  const live = mkTmp(`${ID}.jsonl.222.1.rcident.tmp`);
+  const young = mkTmp(`${ID}.jsonl.333.1.rcident.tmp`, size, new Date(NOW - 3600_000));
+  const others = ['notes.jsonl.111.1.rcident.tmp', `${ID}.jsonl.111.1.trim-111.tmp`, `${ID}.jsonl.abc.1.rcident.tmp`, `${ID}.jsonl.rcident.tmp`].map((n) => mkTmp(n));
+  const log = [];
+  assert.equal(cleanIdentityTemps([f, f], { now: NOW, pidAlive: (pid) => pid === 222, log: (l) => log.push(l) }), 1);
+  assert.equal(existsSync(dead), false);
+  for (const p of [live, young, f, ...others]) assert.equal(existsSync(p), true, p);
+  assert.equal(log.length, 1);
+  assert.doesNotMatch(log[0], new RegExp(ID));
+  // the chat is missing, empty or shorter than the temp file: the temp file is the finished copy and stays
+  for (const [label, chat] of [['empty', ''], ['shorter', 'x'.repeat(size - 5)], ['missing', null]]) {
+    const dd = mk();
+    const cf = join(dd, `${ID}.jsonl`);
+    if (chat !== null) writeFileSync(cf, chat);
+    const t = join(dd, `${ID}.jsonl.111.1.rcident.tmp`); writeFileSync(t, 'x'.repeat(size)); utimesSync(t, old, old);
+    assert.equal(cleanIdentityTemps([cf], { now: NOW, pidAlive: () => false }), 0, label);
+    assert.equal(existsSync(t), true, `${label}: the temp file stays`);
+  }
+  assert.equal(cleanIdentityTemps(['C:\\no\\such\\dir\\x.jsonl'], { pidAlive: () => false }), 0, 'a missing folder is not an error');
+});
+
+test('R1 a rewrite cleans an old leftover temp file of a dead process for its own chat (real process list check)', () => {
+  const d = mk();
+  const f = file(d, [keep, cred(OLD_ORG, OLD_ACCT)]);
+  const dead = spawnSync(process.execPath, ['-e', '0'], { windowsHide: true });
+  const left = join(d, `${ID}.jsonl.${dead.pid}.7.rcident.tmp`);
+  writeFileSync(left, 'x'.repeat(10));
+  const old = new Date(Date.now() - 2 * 86400_000); utimesSync(left, old, old);
+  const mine = join(d, `${ID}.jsonl.${process.pid}.7.rcident.tmp`); writeFileSync(mine, 'x'); utimesSync(mine, old, old);
+  assert.equal(rewriteTranscript(f, T, opts(d)).status, 'changed');
+  assert.equal(existsSync(left), false, 'the dead process\'s old temp file is gone');
+  assert.equal(existsSync(mine), true, 'a live process\'s file is never removed');
 });

@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync, appendFileSync, rmSync, existsSync, readFileS
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime, treeHashes } from './fixtures/store.mjs';
 import { lastBridgeEntry, liveRelinkCandidates, liveRelinkPass, suppressedMint, checkRelinkOwed, decideWake, wakeInstruction, stopWasUpdateRelaunch, RELINK_OWED_TEXT, RELINK_OWED_TEXT_UPDATE, relinkOwedFile, RC_DEFAULTS } from '../lib/accounts/rcrestore.mjs';
-import { switchHistoryFile, makeForeign } from '../lib/accounts/rclinks.mjs';
+import { switchHistoryFile, makeForeign, markLinksForgotten } from '../lib/accounts/rclinks.mjs';
 import { rcNameStatus, formatRcNames, appCliVersion, suppressedText } from '../lib/accounts/rcrepair.mjs';
 import { runReady } from '../lib/accounts/ready.mjs';
 import { lockStartedAtMs } from '../lib/accounts/appstate.mjs';
@@ -59,7 +59,7 @@ const sid = (n) => `local_${uuid('c', n)}`;
 function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse_nhb${n}`, later = true } = {}) {
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - 3600_000), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
-  const b = (l, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: l, lastSequenceNum: 7, ownerAccountUuid: OLD, ownerOrganizationUuid: ORG, ...extra });
+  const b = (l, extra = {}) => JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: l, lastSequenceNum: 7, ownerAccountUuid: shape === 'plain' ? ME : OLD, ownerOrganizationUuid: ORG, ...extra });   // a healthy titled link carries the loaded account's owner (0.13.0)
   const lines = [JSON.stringify({ type: 'user', timestamp: at, message: 'hello' }), JSON.stringify({ type: 'assistant', timestamp: at, message: 'hi' })];
   if (shape === 'afterClear' || shape === 'suppressionLine') lines.push(b('cse_old'), CLEAR(cli(n)));
   if (shape === 'bounce') lines.push(b('cse_prev'));
@@ -74,6 +74,8 @@ function session(w, n, { shape = 'afterClear', at = AFTER, rec = {}, link = `cse
 
 const opts = (w, extra = {}) => ({ projects: w.projects, rcLog: null, now: NOW, ...extra });
 const liveAll = (...ns) => () => new Set(ns.map(cli));
+// 0.13.0: a suppressed mint is first a hiddenNext candidate (the mark); suppressedMint is what is left once the once-per-sign-in guard has refused the other. This marks the guard for those chats.
+const guardOn = (w, ...ns) => { const signInAt = liveRelinkCandidates(w.ctx, opts(w)).foreignCheck.signInStart ?? null; for (const n of ns) markLinksForgotten(w.ctx, cli(n), { atMs: NOW, signInAt, why: 'mark' }); };
 
 function shapes() {
   const w = world();
@@ -91,8 +93,10 @@ test('U1 liveRelinkCandidates: a link minted after the sign-in with noHistoryBac
   const c = liveRelinkCandidates(w.ctx, opts(w));
   assert.deepEqual(c.suppressed.map((x) => x.id).sort(), [sid(1), sid(2)].sort());
   assert.ok(c.suppressed.every((x) => x.owner === OLD && Number.isFinite(x.at) && x.at >= SWITCH));
-  // 0.9.10: with 0 foreign identity rows and no history-suppression row the suppressed mint is clearable (once): a candidate of kind suppressedMint
-  assert.deepEqual(c.candidates.filter((x) => [sid(1), sid(2)].includes(x.id)).map((x) => x.why), ['suppressedMint', 'suppressedMint']);
+  // 0.13.0: the mark hides the next link's history: a hiddenNext candidate (once per sign-in); 0.9.10's suppressedMint is what the guard leaves
+  assert.deepEqual(c.candidates.filter((x) => [sid(1), sid(2)].includes(x.id)).map((x) => [x.why, x.hw]), [['hiddenNext', 'mark'], ['hiddenNext', 'mark']]);
+  guardOn(w, 1, 2);
+  assert.deepEqual(liveRelinkCandidates(w.ctx, opts(w)).candidates.filter((x) => [sid(1), sid(2)].includes(x.id)), [], 'once the guard refused: not a candidate (the same guard stops suppressedMint)');
   assert.ok(c.guarded >= 0);
 });
 
@@ -194,25 +198,25 @@ test('U7 accounts ready: the suppressed sessions are a warning (rc-names-suppres
 /* ------------------------------------------------------------------ the wake notice */
 
 const put = (w, n, over = {}) => putRecord(w.folder.path, n, { lastActivityAt: iso(w.now - 60_000), ...over });
-const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(n), now: w.now, projects: w.projects, ...extra });
+const decide = (w, n, extra = {}) => decideWake(w.ctx, { settings: RC_DEFAULTS, sessionId: cli(n), now: w.now, projects: w.projects, liveCliIds: () => new Set(), freeMem: 16 * 1024 ** 3, rcLog: null, ...extra });   // 0.13.0: async; the seams keep it off the process list and the machine's memory
 const tpOf = (w, n) => join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
 
-test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed: the tray line, with the Windows wording', () => {
+test('W1 a quit-fixable relink (a gone-bounce minted before the sign-in) is owed: the tray line, with the Windows wording', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) });
   session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
-  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  const d = await decide(w, 1, { appLog: join(w.root, 'no-such.log') });
   assert.equal(d.relinkOwed, 1);
   assert.ok(d.text.includes(RELINK_OWED_TEXT));
   assert.match(d.text, /not a Windows restart/);
 });
 
-test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', () => {
+test('W2 a suppressed mint is never owed (clearing it does not help): no tray line, no owed record', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) }); put(w, 2, { cliSessionId: cli(2) });
   session(w, 1, { shape: 'afterClear', at: AFTER, rec: { cliSessionId: cli(1) } });
   session(w, 2, { shape: 'afterClear', at: BEFORE, rec: { cliSessionId: cli(2) } });   // dated before the sign-in: foreign/stale by the dating, same shape
-  const d = decide(w, 1, { appLog: join(w.root, 'no-such.log') });
+  const d = await decide(w, 1, { appLog: join(w.root, 'no-such.log') });
   assert.equal(d.act, true);
   assert.equal(d.relinkOwed, undefined);
   assert.equal(d.text.includes(RELINK_OWED_TEXT), false);
@@ -235,7 +239,7 @@ function localTs(ms) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-test('W4 after the app\'s own update relaunch the notice drops the Windows wording; an unrelated or distant log line does not', () => {
+test('W4 after the app\'s own update relaunch the notice drops the Windows wording; an unrelated or distant log line does not', async () => {
   const w = world();
   put(w, 1, { cliSessionId: cli(1) });
   session(w, 1, { shape: 'bounce', at: BEFORE, rec: { cliSessionId: cli(1) } });
@@ -243,7 +247,7 @@ test('W4 after the app\'s own update relaunch the notice drops the Windows wordi
   const log = join(w.root, 'main.log');
   writeFileSync(log, `${localTs(run - 60_000)} [info] stealth-relaunch: Version changed since the last launch (2.1.339 -> 2.1.341)\n`);
   assert.equal(stopWasUpdateRelaunch(log, run), true);
-  const d = decide(w, 1, { appLog: log });
+  const d = await decide(w, 1, { appLog: log });
   assert.equal(d.relinkOwed, 1);
   assert.ok(d.text.includes(RELINK_OWED_TEXT_UPDATE));
   assert.match(d.text, /after the app update/);
@@ -284,7 +288,7 @@ test('U9 an untouched-since-before-the-sign-in link is not suppressed; a post-si
 const credRow = (org, acct) => JSON.stringify({ type: 'attachment', attachment: { type: 'credential_org', organizationUuid: org, accountUuid: acct } });
 const noTitle = (t) => t.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, '');
 
-test('U10 a suppressed mint whose transcript still names another sign-in is reported only; with 0 foreign rows it is cleared once, with the title rows; a live CLI is never touched', async () => {
+test('U10 a suppressed mint is a hiddenNext candidate (0.13.0): the link rows become clear rows in place and foreign identity rows are fixed in the same write, with the title rows; a live CLI is never touched', async () => {
   const w = world();
   const withRows = session(w, 1);
   appendFileSync(withRows, credRow(uuid('e', 9), OLD) + '\n');
@@ -292,28 +296,30 @@ test('U10 a suppressed mint whose transcript still names another sign-in is repo
   const clean = session(w, 2);
   const live = session(w, 3);
   const c = liveRelinkCandidates(w.ctx, opts(w));
-  assert.deepEqual(c.candidates.map((x) => x.id).sort(), [sid(2), sid(3)].sort(), 'the one with foreign identity rows is not a candidate');
+  assert.deepEqual(c.candidates.map((x) => [x.id, x.why]).sort(), [[sid(1), 'hiddenNext'], [sid(2), 'hiddenNext'], [sid(3), 'hiddenNext']], 'the foreign identity rows no longer keep a chat out: the rewrite fixes them too');
   assert.equal(c.suppressed.length, 3, 'all three are still reported as suppressed');
-  const before1 = readFileSync(withRows, 'utf8');
   const before2 = readFileSync(clean, 'utf8');
   const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll(3) });
-  assert.deepEqual(r.cleared.map((x) => x.cliSessionId), [cli(2)]);
-  assert.equal(readFileSync(withRows, 'utf8'), before1, 'foreign rows: untouched');
+  assert.deepEqual(r.cleared.map((x) => x.cliSessionId).sort(), [cli(1), cli(2)].sort());
+  const after1 = readFileSync(withRows, 'utf8');
+  assert.equal(after1.includes(OLD), false, 'neither the foreign identity row nor the old owner stamp is left');
+  assert.equal(lastBridgeEntry(withRows).bridgeSessionId, '');
   const after2 = readFileSync(clean, 'utf8');
-  assert.ok(after2.startsWith(before2));
-  assert.equal(noTitle(after2.slice(before2.length)), `${CLEAR(cli(2))}\n`);
-  assert.match(after2.slice(before2.length), /"type":"custom-title","customTitle":"Session 2"/);
+  assert.equal(noTitle(after2), before2.replace(/\{"type":"bridge-session"[^\n]*\}\n/g, (m) => (m.includes('"bridgeSessionId":"cse_') ? `${CLEAR(cli(2))}\n` : m)), 'in place, nothing appended');
+  assert.match(after2, /"type":"custom-title","customTitle":"Session 2"/);
   assert.equal(r.skippedLive, 1);
   assert.equal(lastBridgeEntry(live).bridgeSessionId, 'cse_nhb3', 'the live one keeps its link');
+  assert.deepEqual(r.hidden.map((x) => x.cliSessionId), [cli(3)], 'idle, CLI live, holds the mark: handed to the waiter (res.hidden)');
 });
 
-test('U11 the ledger guard: a session whose suppressed link was cleared is never cleared again; the next suppressed mint is reported only', async () => {
+test('U11 the guard: a session whose suppressed link was cleared is not cleared again in the same sign-in (a non-sweep pass sets it); the next suppressed mint is reported only', async () => {
   const w = world();
   const tp = session(w, 1);
-  const first = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  setMtime(tp, NOW - 3600_000);
+  const first = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, liveCliIds: liveAll() });
   assert.equal(first.cleared.length, 1);
   const led = JSON.parse(readFileSync(join(w.acc, 'rc-links.json'), 'utf8'));
-  assert.equal(led.suppressedCleared[cli(1)].link, 'cse_nhb1');
+  assert.equal(led.linksForgotten[cli(1)].why, 'mark');
   // the next resume mints a suppressed link again (a different link id)
   appendFileSync(tp, JSON.stringify({ type: 'bridge-session', sessionId: cli(1), bridgeSessionId: 'cse_nhb1b', lastSequenceNum: 1, noHistoryBackfill: true }) + '\n');
   setMtime(tp, NOW - 3600_000);
@@ -321,16 +327,21 @@ test('U11 the ledger guard: a session whose suppressed link was cleared is never
   const c = liveRelinkCandidates(w.ctx, opts(w));
   assert.equal(c.candidates.length, 0, 'not a candidate again');
   assert.equal(c.suppressed.length, 1, 'still reported');
-  const second = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  const second = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, liveCliIds: liveAll() });
   assert.equal(second.cleared.length, 0);
-  assert.equal(readFileSync(tp, 'utf8').length, sizeBefore, 'nothing appended');
+  assert.equal(readFileSync(tp, 'utf8').length, sizeBefore, 'nothing written');
+  // the switch-time pass is the one exception: it ignores the guard (and sets none)
+  const sweep = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
+  assert.equal(sweep.cleared.length, 1);
 });
 
-test('U12 a transcript with a history-suppression row is no suppressed mint and is not cleared by this rule', async () => {
+test('U12 a transcript with a history-suppression row is no suppressed mint (not reported) but is fixed by the hiddenNext rewrite: the suppression row goes, the link rows become clear rows', async () => {
   const w = world();
   const tp = session(w, 1, { shape: 'suppressionLine' });
-  const before = readFileSync(tp, 'utf8');
+  assert.equal(liveRelinkCandidates(w.ctx, opts(w)).suppressed.length, 0);
   const r = await liveRelinkPass(w.ctx, { ...opts(w), settings: RC_DEFAULTS, switchSweep: true, liveCliIds: liveAll() });
-  assert.equal(r.cleared.length, 0);
-  assert.equal(readFileSync(tp, 'utf8'), before);
+  assert.equal(r.cleared.length, 1);
+  const after = readFileSync(tp, 'utf8');
+  assert.equal(after.includes('history-suppression'), false);
+  assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
 });

@@ -239,6 +239,48 @@ export function firstSeenBounds(file, bridgeId) {
   } catch { return none; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }
 
+const ID_MARK = Buffer.from('"bridgeSessionId":"');
+
+/**
+ * P8: firstSeenBounds for many ids in ONE pass over the file (one search per id reads the whole file when the id is far in, or not there at all:
+ * 60 ids in a 200 MB chat took 3.5 to 6.8 s). Same answer per id as firstSeenBounds: the first `bridge-session` line that carries the id, with the
+ * same bounds; an id that is not valid or not found gets {before:null, after:null}. Returns a Map id -> {before, after}.
+ */
+export function firstSeenBoundsMany(file, ids) {
+  const none = () => ({ before: null, after: null });
+  const out = new Map();
+  const want = new Set();
+  for (const id of ids ?? []) { out.set(id, none()); if (LINK_ID.test(id ?? '')) want.add(id); }
+  if (!want.size) return out;
+  let fd; try { fd = openSync(file, 'r'); } catch { return out; }
+  try {
+    const size = fstatSync(fd).size;
+    const tail = ID_MARK.length + 101;   // a marker, an id of up to 100 characters and its closing quote, from a start inside the block
+    const buf = Buffer.alloc(CHUNK + tail);
+    for (let pos = 0; pos < size && want.size; pos += CHUNK) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+      const view = buf.subarray(0, n);
+      let from = 0;
+      for (;;) {
+        const i = view.indexOf(ID_MARK, from);
+        if (i < 0 || i >= CHUNK) break;
+        from = i + 1;
+        const s0 = i + ID_MARK.length;
+        let e = s0; while (e < n && e - s0 <= 100 && view[e] !== 34) e++;
+        if (e >= n || view[e] !== 34) continue;   // no closing quote inside the block (a too long id, or the file ends)
+        const id = view.latin1Slice(s0, e);
+        if (!want.has(id)) continue;
+        const line = bridgeLineStart(fd, pos + i, ID_MARK.length + (e - s0) + 1, size);
+        if (line === null) continue;
+        out.set(id, { before: timestampBefore(fd, line.start), after: timestampAfter(fd, line.end, size) });
+        want.delete(id);
+        if (!want.size) break;
+      }
+    }
+    return out;
+  } catch { return out; } finally { try { closeSync(fd); } catch { /* ignore */ } }
+}
+
 /** The start and end offsets of the line that holds a match at `abs`, when that line is a short `bridge-session` line; else null. */
 function bridgeLineStart(fd, abs, len, size) {
   const a = Math.max(0, abs - 2048);
@@ -289,6 +331,12 @@ function timestampBefore(fd, ls) {
   return null;
 }
 
+/** P8: date the link ids that leave a transcript: one pass over the file when the check can (classifyMany), else one classify per id (a test double). */
+export function classifyAll(fc, ids, transcript) {
+  if (typeof fc?.classifyMany === 'function') fc.classifyMany(ids, transcript);
+  else for (const id of ids) fc?.classify?.(id, transcript);
+}
+
 /* ------------------------------------------------------------------ the decision */
 
 /**
@@ -310,6 +358,8 @@ export function makeForeign(ctx, acct, o = {}) {
   const signInStart = Number.isFinite(o.signInStart) ? o.signInStart : (list.length >= 2 && list[list.length - 1].acct === cur ? list[list.length - 1].at : null);
   const dates = new Map();
   let undatedStale = 0;   // links whose date could not be told and that were judged by the transcript's modified time instead
+  const preBounds = new Map();   // P8: bounds found by classifyMany's one pass, used once by the classify that follows
+  const boundsOf = (transcript, id) => { const k = `${transcript}\0${id}`; const b = preBounds.get(k); if (b) { preBounds.delete(k); return b; } return firstSeenBounds(transcript, id); };
   /** 'foreign' | 'own' (minted under the signed-in account, or no link) | 'undated' (cannot be told; not foreign). */
   function classify(bridgeId, transcript) {
     if (!bridgeId) return 'own';
@@ -318,7 +368,7 @@ export function makeForeign(ctx, acct, o = {}) {
     const led = links[bridgeId];
     if (led?.acct) r = lower(led.acct) !== cur ? 'foreign' : 'own';
     else if (list.length) {
-      const { before: seen, after } = transcript ? firstSeenBounds(transcript, bridgeId) : { before: null, after: null };
+      const { before: seen, after } = transcript ? boundsOf(transcript, bridgeId) : { before: null, after: null };
       if (seen !== null) {
         const a = acctAt(list, seen, cur);
         // the link may have been minted after the last event before it: when the next event is under another account, it cannot be dated
@@ -333,6 +383,15 @@ export function makeForeign(ctx, acct, o = {}) {
     } else r = 'undated';   // no history at all: nothing to date it by
     cache.set(bridgeId, r);
     return r;
+  }
+  /** P8: classify every id of `ids` (the link ids that leave a transcript), the ones the ledger does not know dated in one pass over the file. Same results as one classify per id. */
+  function classifyMany(ids, transcript) {
+    const need = [...new Set(ids)].filter((id) => id && !cache.has(id) && !links[id]?.acct);
+    if (transcript && list.length && need.length > 1) {
+      const m = (o.boundsMany ?? firstSeenBoundsMany)(transcript, need);   // o.boundsMany: a test seam (counts the passes)
+      for (const [id, b] of m) preBounds.set(`${transcript}\0${id}`, b);
+    }
+    try { return ids.map((id) => classify(id, transcript)); } finally { for (const id of need) preBounds.delete(`${transcript}\0${id}`); }
   }
   const foreign = (bridgeId, transcript) => classify(bridgeId, transcript) === 'foreign';
   /**
@@ -370,7 +429,7 @@ export function makeForeign(ctx, acct, o = {}) {
       observeLinks(ctx, fresh);
     } catch { /* a cache: the next pass rebuilds it */ }
   }
-  return { foreign, classify, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
+  return { foreign, classify, classifyMany, staleLink, linkBounds, signInStart, flush, history: list, get undated() { return undated; }, get undatedStale() { return undatedStale; } };
 }
 
 /* ------------------------------------------------------------------ 0.9.10: a suppressed mint is cleared at most once */
@@ -390,4 +449,126 @@ export function markSuppressedCleared(ctx, cliSessionId, link, atMs) {
   const led = readLedger(ctx);
   led.suppressedCleared = { ...(led.suppressedCleared && typeof led.suppressedCleared === 'object' ? led.suppressedCleared : {}), [lower(cliSessionId)]: { link, at: new Date(atMs).toISOString() } };
   writeJsonAtomic(ledgerFile(ctx), led);
+}
+
+/* ------------------------------------------------------------------ 0.13.0: a hidden-history clear happens once per chat per sign-in */
+
+/**
+ * `led.linksForgotten[<cliSessionId>] = {at (ISO), signInAt (ms or null), why}`: a clear for `hiddenNext` is allowed once per chat per sign-in (equal signInAt = no).
+ * Reason: a CLI may stamp a healthy new link with an old cached owner; without this guard such a chat would be cleared every pass. The switch-time pass ignores it.
+ */
+export function linksForgottenAllows(ctx, cliSessionId, signInAt) {
+  const e = readLedger(ctx).linksForgotten?.[lower(cliSessionId)];
+  if (!e || typeof e !== 'object') return true;
+  return (Number.isFinite(e.signInAt) ? e.signInAt : null) !== (Number.isFinite(signInAt) ? signInAt : null);
+}
+
+export function markLinksForgotten(ctx, cliSessionId, { atMs, signInAt, why }) {
+  const led = readLedger(ctx);
+  led.linksForgotten = { ...(led.linksForgotten && typeof led.linksForgotten === 'object' ? led.linksForgotten : {}), [lower(cliSessionId)]: { at: new Date(atMs).toISOString(), signInAt: Number.isFinite(signInAt) ? signInAt : null, why } };
+  writeJsonAtomic(ledgerFile(ctx), led);
+}
+
+/* ------------------------------------------------------------------ 0.13.0: files known to hold no link row */
+
+/**
+ * After a rewrite almost every chat has no id row, and finding that out reads the whole file (up to 190 MB; the hook has 30 s). So a file that was read to
+ * the start with no id row is remembered by size and mtime: in memory (first look) and in `accounts/rc-nolink.json` (a hook is a fresh process every time).
+ * A cache: a missing or wrong entry only costs one more scan. Pruned when a file is gone or changed, and capped.
+ */
+const noLinkMem = new Map();   // file -> {size, mtimeMs}
+const noLinkFile = (ctx) => accPath(ctx, 'rc-nolink.json');
+const NO_LINK_MAX = 4000;
+const cliOf = (file) => String(file).replace(/^.*[\\/]/, '').replace(/\.jsonl$/i, '').toLowerCase();
+
+export function noLinkKnown(ctx, file, st) {
+  const m = noLinkMem.get(file);
+  if (m) return m.size === st.size && m.mtimeMs === st.mtimeMs;
+  if (!ctx?.acc) return false;
+  const e = readJson(noLinkFile(ctx), null)?.files?.[cliOf(file)];
+  if (e && e.size === st.size && e.mtimeMs === st.mtimeMs) { noLinkMem.set(file, { size: st.size, mtimeMs: st.mtimeMs }); return true; }
+  return false;
+}
+
+export function noLinkRemember(ctx, file, st) {
+  noLinkMem.set(file, { size: st.size, mtimeMs: st.mtimeMs });
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(noLinkFile(ctx), null);
+    let files = cur && typeof cur.files === 'object' && cur.files ? cur.files : {};
+    const k = cliOf(file);
+    if (files[k]?.size === st.size && files[k]?.mtimeMs === st.mtimeMs) return;
+    files = { ...files, [k]: { size: st.size, mtimeMs: st.mtimeMs } };
+    const keys = Object.keys(files);
+    if (keys.length > NO_LINK_MAX) for (const x of keys.slice(0, keys.length - NO_LINK_MAX)) delete files[x];
+    writeJsonAtomic(noLinkFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** Test seam: forget the in-memory half (a fresh process). */
+export const noLinkResetMemory = () => { noLinkMem.clear(); overMem.clear(); };
+
+/* ------------------------------------------------------------------ 0.13.0: chats seen over the row limit */
+
+/**
+ * A chat over the row limit (LINK_ROW_LIMIT) cannot have its next link un-hidden: the CLI hides the history whatever the link rows say, and a rewrite of the
+ * link rows does not help. Without a memory such a chat is a candidate on every pass, is read whole under the accounts lock, and takes one of the pass's
+ * `liveMax` slots. The verdict is kept by cli id with the file SIZE it was seen at (`accounts/rc-overlimit.json`, next to rc-nolink.json): a file at least
+ * as large is skipped without a read; a smaller one (a trim cut it) is looked at again. A cache: a missing or stale entry costs one more look.
+ */
+const overMem = new Map();   // file -> size
+const overFile = (ctx) => accPath(ctx, 'rc-overlimit.json');
+
+export function overLimitKnown(ctx, file, size) {
+  const m = overMem.get(file);
+  if (m !== undefined) return size >= m;
+  if (!ctx?.acc) return false;
+  const e = readJson(overFile(ctx), null)?.files?.[cliOf(file)];
+  if (e && Number.isFinite(e.size)) { overMem.set(file, e.size); return size >= e.size; }
+  return false;
+}
+
+export function overLimitRemember(ctx, file, size) {
+  overMem.set(file, size);
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(overFile(ctx), null);
+    let files = cur && typeof cur.files === 'object' && cur.files ? cur.files : {};
+    const k = cliOf(file);
+    if (files[k]?.size === size) return;
+    files = { ...files, [k]: { size } };
+    const keys = Object.keys(files);
+    if (keys.length > NO_LINK_MAX) for (const x of keys.slice(0, keys.length - NO_LINK_MAX)) delete files[x];
+    writeJsonAtomic(overFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** A look found the chat under the limit again: the entry goes. */
+export function overLimitForget(ctx, file) {
+  overMem.delete(file);
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(overFile(ctx), null);
+    const k = cliOf(file);
+    if (!cur?.files?.[k]) return;
+    const files = { ...cur.files }; delete files[k];
+    writeJsonAtomic(overFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** Are there more than `limit` rows in the file? Counts line ends in chunks and stops as soon as the answer is yes. Unreadable: null (unknown). */
+export function rowsOverLimit(file, limit) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const buf = Buffer.allocUnsafe(1 << 20);
+    let rows = 0, last = 10, n;
+    while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      const view = buf.subarray(0, n);
+      for (let at = view.indexOf(10); at !== -1; at = view.indexOf(10, at + 1)) rows++;
+      last = view[n - 1];
+      if (rows > limit) return true;
+    }
+    return rows + (last !== 10 ? 1 : 0) > limit;
+  } catch { return null; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
 }

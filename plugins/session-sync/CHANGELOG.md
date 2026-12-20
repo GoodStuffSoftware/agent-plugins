@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.13.0 - 2026-12-20
+
+### Changed
+
+* **session-sync:** Remote Control comes back after an account switch without an app restart. The plugin keeps a list of the chats that had Remote Control on (`accounts/rc-owed.json`) and names them in the reconnect instruction, so the sending chat no longer lists and chooses. Chats with their Remote Control switch on come first. A batch holds at most `rcRestore.wakeMax` chats, fewer when free memory is short (nothing is sent below 6 GB free), and the next batch follows 10 minutes later. A chat gets up to 3 tries, then is given up until the next restart or switch. A chat that is archived, scheduled, in the cloud, switched off by hand or gone leaves the list. Windows only.
+* **session-sync:** `rcRestore.wakeMax` now counts chats per batch, not per restart, and accepts 1 to 60 (default still 4).
+* **session-sync:** a link that would start with the history hidden is cleared before the chat starts again. This covers a last link with the no-history mark, another account as owner, or no owner. Every link row of the chat becomes the CLI's own clearing row (before, one was added at the end, which the CLI skips), after a backup and only when the chat's CLI is not running. Message rows are not touched. The idle clear runs once per chat per sign-in. A chat of more than 100,000 rows is not cleared, because Claude hides the history of a file that long anyway; it is skipped until its file gets smaller.
+* **session-sync:** an idle chat whose running CLI holds a marked link is repaired at the end of its turn. A busy chat is never stopped: not one with any background shell (also one that runs `home wait`), an MCP server started through bash or PowerShell, a helper that wrote in the last 5 minutes, a question or tool call still waiting, or a state that cannot be told.
+* **session-sync:** the reconnect instruction waits until the identity pass of a switch has run, or 10 minutes.
+* **session-sync:** in the hook (30 seconds), a chat file over 64 MB is left to the watcher, files to be rewritten count against the 200 MB, and no new rewrite starts after about 15 seconds. What is left over goes back on the list without a counted try, after the chats the hook can do; once the watcher has looked at it and the hook still cannot, it counts like any failed try (three, then given up).
+* **session-sync:** `home wait` takes its lock and writes its heartbeat before it looks for its Claude process, and ends with `cli-gone` when that process is gone.
+
+### Added
+
+* **session-sync:** `accounts status` and `accounts ready` print `Remote Control reconnects: ...` with the chats waiting, the number given up, the next try and the trim state. `--json` carries it as `rcProgress`. It is information only and never a NO-GO.
+* **session-sync:** the trim of long chats, off by default and Windows only. `config rcTrim.enabled true` lets the watcher remove the bookkeeping rows a later row replaces from chats of at least `rcTrim.rows` rows (default 85000, 50000 to 99000), one chat every 30 minutes. Messages are never touched, the copy is checked against the original before it replaces it, and a full backup is kept for 14 days. It needs `rcRestore.enabled`. A very long chat can stay over the limit after a trim. A copy that does not match the original is remembered and not tried again; a read or write error is tried again after 1 hour, then 4 hours, then every 24 hours, and the next chats are trimmed meanwhile.
+* **session-sync:** `accounts rc-trim [--dry-run] [--id <id>] [--json]` runs the trim by hand. `--dry-run` leaves the chat, the state and the backups alone; it writes one temporary copy next to the chat, checks it and deletes it again.
+* **session-sync:** `rcTrim.enabled` and `rcTrim.rows` settings.
+
+### Fixed
+
+* **session-sync:** `accounts rc-repair` turns every link row into a clearing row, so a repaired chat no longer comes back with its history hidden.
+* **session-sync:** a trim's temporary file is left out of syncs.
+* **session-sync:** a chat that is idle at the prompt is no longer taken for one with a tool call still waiting. The chat file also holds `api-request-blob` rows, copies of API request messages, written after the real rows; a copy of a call that follows its result looked like an open call. Only the chat's own rows count now, a result closes its call for good, and a finished turn closes the calls before it.
+
 ## 0.12.0 - 2026-12-17
 
 ### Added

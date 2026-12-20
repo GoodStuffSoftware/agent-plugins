@@ -26,15 +26,16 @@ import {
   readFileSync, readdirSync, existsSync, mkdirSync, copyFileSync, appendFileSync, openSync, readSync, closeSync,
   fstatSync, writeSync, ftruncateSync, fsyncSync, statSync, unlinkSync, rmSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, freemem } from 'node:os';
 import { join, basename } from 'node:path';
 import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign, suppressedClearedEntry, markSuppressedCleared } from './rclinks.mjs';
-import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
+import { makeForeign, classifyAll, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, overLimitKnown, overLimitRemember, overLimitForget, rowsOverLimit, linksForgottenAllows, markLinksForgotten, recentSwitch, switchHistory } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript, forgetLinks, settleTitle, readIdentityDone, identityRanFor, LINK_ROW_LIMIT } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
+import { readOwed, writeOwed, rollOwed, dropOwed, pickBatch, giveBack, clearBig, hasDue, gapRunning, FREE_FLOOR, GAP_MS } from './rcowed.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
 
@@ -64,7 +65,7 @@ const msOf = (v) => (typeof v === 'number' ? v : Date.parse(v) || 0);
 /* ------------------------------------------------------------------ records and transcripts */
 
 /** The records of one account (every org folder), parsed: [{path, name, file, rec, activity}]. Unparseable files are skipped. */
-export function accountRecords(ctx, acct, { sinceMs = 0 } = {}) {
+export function accountRecords(ctx, acct, { sinceMs = 0, alsoIds = null } = {}) {   // alsoIds (Set of local ids): kept whatever their age (0.13.0: the chats of a reconnect batch)
   const out = [];
   if (!ctx.store || !acct) return out;
   for (const f of listFolders(ctx.store)) {
@@ -76,7 +77,7 @@ export function accountRecords(ctx, acct, { sinceMs = 0 } = {}) {
       let rec; try { rec = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
       if (!rec || typeof rec !== 'object') continue;
       const activity = msOf(rec.lastActivityAt);
-      if (activity < sinceMs) continue;
+      if (activity < sinceMs && !(alsoIds && (alsoIds.has(rec.sessionId) || alsoIds.has(name.replace(/\.json$/i, ''))))) continue;
       out.push({ path, name, folder: f, rec, activity });
     }
   }
@@ -104,14 +105,16 @@ const CHUNK = 256 * 1024;
  * file backwards in blocks and decodes only the lines that hold the marker; no other line is ever decoded or parsed (the CLI re-appends the
  * entry every turn, so the last one is near the end).
  */
-export function scanBridgeEntries(file, visit) {
+export function scanBridgeEntries(file, visit, o = {}) {
   let fd;
-  try { fd = openSync(file, 'r'); } catch { return; }
+  try { fd = openSync(file, 'r'); } catch { return { complete: true, read: 0 }; }
+  let read = 0;
   try {
     let pos = fstatSync(fd).size;
     let carry = Buffer.alloc(0);
     while (pos > 0) {
-      const n = Math.min(CHUNK, pos); pos -= n;
+      if (o.maxBytes != null && read >= o.maxBytes) return { complete: false, read };   // 0.13.0: the hook's size cap: the rest is the waiter's
+      const n = Math.min(CHUNK, pos); pos -= n; read += n;
       const b = Buffer.alloc(n); readSync(fd, b, 0, n, pos);
       const data = carry.length ? Buffer.concat([b, carry]) : b;
       let end = data.length;
@@ -124,7 +127,7 @@ export function scanBridgeEntries(file, visit) {
         let le = data.indexOf(10, i); if (le < 0) le = data.length;
         let o = null;
         try { o = JSON.parse(data.subarray(ls, le).toString('utf8')); } catch { /* a partial line */ }
-        if (o && o.type === 'bridge-session' && visit(o) === true) return;
+        if (o && o.type === 'bridge-session' && visit(o) === true) return { complete: true, read };
         end = ls > 0 ? ls - 1 : 0;
       }
       if (unresolved) { carry = data.subarray(0, end); continue; }   // only what was not visited yet (entries after `end` were handed to visit already)
@@ -132,6 +135,7 @@ export function scanBridgeEntries(file, visit) {
       carry = nl < 0 ? data : data.subarray(0, nl);                      // the head of a line that began in an earlier block
     }
   } finally { try { closeSync(fd); } catch { /* ignore */ } }
+  return { complete: true, read };
 }
 
 /** The LAST bridge-session entry of a transcript, or null. */
@@ -139,6 +143,34 @@ export function lastBridgeEntry(file) {
   let found = null;
   scanBridgeEntries(file, (o) => { found = o; return true; });
   return found;
+}
+
+/** The CLI's own clear row (what its `clearBridgeSession` writes); one text for the append and the rewrite. */
+export const clearRow = (cliSessionId) => `{"type":"bridge-session","sessionId":"${cliSessionId}","bridgeSessionId":"","lastSequenceNum":0}`;
+
+/** The last bridge-session row WITH an id (clear rows are skipped, as the CLI skips them), or null. A file known to have none is not scanned again (size+mtime, rclinks noLink*); o.remember === false (a dry run, a plan read) writes nothing, not even that memory. */
+export function lastLinkedEntry(file, o = {}) {
+  let st; try { st = statSync(file); } catch { return null; }
+  if (noLinkKnown(o.ctx, file, st)) return null;
+  let found = null;
+  // o.maxBytes: the hook's size cap per file (o.out.deferred = true when the scan stopped there with no answer: the waiter, which has no cap, does it); o.out.read = bytes read
+  const sc = scanBridgeEntries(file, (e) => { if (typeof e.bridgeSessionId === 'string' && e.bridgeSessionId) { found = e; return true; } return false; }, { maxBytes: o.maxBytes });
+  if (o.out) o.out.read = (o.out.read ?? 0) + sc.read;
+  if (!found && !sc.complete) { if (o.out) o.out.deferred = true; return null; }
+  if (!found && o.remember !== false) { try { const st2 = statSync(file); if (st2.size === st.size && st2.mtimeMs === st.mtimeMs) noLinkRemember(o.ctx, file, st); } catch { /* gone */ } }
+  return found;
+}
+
+/**
+ * Would the CLI start the next link of this chat with the history hidden? entry = the last row with an id, t = identityTarget. 'mark' (noHistoryBackfill),
+ * 'no-owner', 'foreign-owner', or null. Pure. The owner is read only here (relinkReason never uses it to date a link).
+ */
+export function hiddenNext(entry, t) {
+  if (!entry?.bridgeSessionId || !t) return null;
+  if (entry.noHistoryBackfill === true) return 'mark';
+  if (!entry.ownerAccountUuid || !entry.ownerOrganizationUuid) return 'no-owner';
+  if (lc(entry.ownerAccountUuid) !== t.acct || lc(entry.ownerOrganizationUuid) !== t.org) return 'foreign-owner';
+  return null;
 }
 
 const SUPPRESSION_MARK = Buffer.from('"type":"history-suppression"');
@@ -179,7 +211,8 @@ export function isGoneBounce(file, entry) {
  * repeats of it, and the next entry must be a DIFFERENT non-empty link (a reattach target existed), with the link marked noHistoryBackfill
  * and no history-suppression line. Returns that link's entry, or null.
  */
-export function bounceBeforeClear(file) {
+export function bounceBeforeClear(file, o = {}) {
+  if (o.ctx) { try { if (noLinkKnown(o.ctx, file, statSync(file))) return null; } catch { /* gone: the scan below finds nothing */ } }   // 0.13.0: a file known to hold no id row has no bounce
   let link = null; let prev; let seen = false;
   scanBridgeEntries(file, (o) => {
     if (!link) { if (o.bridgeSessionId) link = o; return false; }
@@ -220,12 +253,15 @@ export function suppressedMint(file, entry, cutoff, fc) {
  * (rclinks.mjs suppressedClearedEntry): the next resume then mints a history-allowed link titled from the transcript. A second suppressed
  * mint of the same session is reported only. No identity target, or an unreadable file: not clearable.
  */
-export function suppressedClearable(ctx, acct, file, cliSessionId) {
+export function suppressedClearable(ctx, acct, file, cliSessionId, signInAt = null) {
   try {
-    if (suppressedClearedEntry(ctx, cliSessionId)) return false;
+    // 0.13.0: once per sign-in (rclinks linksForgotten); the old suppressedCleared entries came from the append that did not help: ignored here
+    if (!linksForgottenAllows(ctx, cliSessionId, signInAt)) return false;
     const t = identityTarget(ctx, acct);
     if (!t) return false;
-    return rewriteTranscript(file, t).status === 'unchanged';
+    // a dry rewrite: nothing but link rows may be left to change (identity rows or a history-suppression row come first), and not over the row limit
+    const r = rewriteTranscript(file, t, { links: 'auto' });
+    return (r.status === 'unchanged' || r.status === 'would-change') && r.rows === 0 && (r.hs ?? 0) === 0 && r.overLimit !== true;
   } catch { return false; }
 }
 
@@ -305,12 +341,17 @@ export function rcPlan(ctx, o = {}) {
   const projects = o.projects ?? defaultProjects();
   const fc = o.foreignCheck ?? makeForeign(ctx, acct, o);
   Object.defineProperty(plan, 'foreignCheck', { value: fc, enumerable: false });   // applyPlan asks it again right before each write
+  const idt = identityTarget(ctx, acct);
   for (const r of recent) {
     const tp = findTranscript(projects, r.rec);
     if (!tp) { plan.noTranscript++; continue; }
     const b = lastBridgeEntry(tp);
     const why = linkReason(fc, b, tp);
     if (why) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why });
+    else if (idt) {   // 0.13.0: no stale link, but the next link would start with the history hidden (foreign owner, no owner, the mark): rewritten like the rest
+      const l = lastLinkedEntry(tp, { ctx, remember: o.persist === true });   // a plan read (dry run, logon check) writes nothing, not even the no-link memory
+      if (hiddenNext(l, idt)) plan.relink.push({ file: r.path, id: r.rec.sessionId, cliSessionId: r.rec.cliSessionId, title: r.rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext' });
+    }
   }
   if (o.persist) fc.flush();   // only a pass that writes keeps the ledger: a plan read (dry run, logon check) changes nothing on disk
   const elig = recent.filter((r) => eligible(r.rec));
@@ -353,7 +394,7 @@ export function appendClearLine(file, cliSessionId) {
   } finally { closeSync(fd); }
   const nl = tail.includes('\r\n') ? '\r\n' : '\n';
   const endsNl = size === 0 || tail.endsWith('\n');
-  const line = `{"type":"bridge-session","sessionId":"${cliSessionId}","bridgeSessionId":"","lastSequenceNum":0}`;
+  const line = clearRow(cliSessionId);
   appendFileSync(file, (endsNl ? '' : nl) + line + nl);
   return line;
 }
@@ -432,17 +473,21 @@ export function applyPlan(ctx, plan, o = {}) {
   for (const a of plan.relink) {
     if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${a.id}: not cleared, the app started`); break; }
     try {
-      const again = lastBridgeEntry(a.transcript);                     // verified right before the write
-      if (linkReason(plan.foreignCheck, again, a.transcript) === null) { res.skipped++; continue; }
+      // verified right before the write: the same reason still holds (hiddenNext: the same last id row, still hiding)
+      if (a.why === 'hiddenNext') { const l = lastLinkedEntry(a.transcript, { ctx }); if (l?.bridgeSessionId !== a.link || !hiddenNext(l, identityTarget(ctx, plan.acct))) { res.skipped++; continue; } }
+      else if (linkReason(plan.foreignCheck, lastBridgeEntry(a.transcript), a.transcript) === null) { res.skipped++; continue; }
+      if (!stopped()) { res.status = 'partial'; res.skipped++; log(`rc-restore: ${a.id}: not cleared, the app started`); break; }   // again right before the write: the list is empty only while the app is stopped
       ensureBackupDir();
-      copyFileSync(a.transcript, join(backupDir, `${a.cliSessionId}.jsonl`));
-      appendClearLine(a.transcript, a.cliSessionId);
-      appendTitleRows(a.transcript, a.cliSessionId, a.title);
+      const how = forgetLinks(ctx, plan.acct, { transcript: a.transcript, cliSessionId: a.cliSessionId, title: a.title, live: new Set(), backupDir, quietMs: 0, mode: 'auto', now, log,
+        beforeLinks: (ids) => classifyAll(plan.foreignCheck, ids, a.transcript) });
+      if (how === 'changed') { res.skipped++; continue; }   // refused or raced: the next pass retries
+      if (how === 'failed') { res.relinkFailed++; res.status = 'partial'; continue; }
       res.relinked++;
-      log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link}; backup ${backupDir}`);
+      log(`rc-restore: ${a.id} (${a.title}): cleared ${a.link} (${a.why}, ${how}); backup ${backupDir}`);
     } catch (e) { res.relinkFailed++; res.status = 'partial'; log(`rc-restore: ${a.id}: relink FAILED ${e?.message ?? e}`); }
   }
 
+  try { plan.foreignCheck?.flush?.(); } catch { /* the ledger is a cache */ }   // dates of the link ids that left their files
   const written = [];   // identities taken right after each write, saved once after the loop (still under the caller's lock), not once per write
   try {
   for (const t of due) {
@@ -663,18 +708,37 @@ export function readLaunchOutcome(logFile, sinceMs) {
 
 export const WAKE_MESSAGE = 'Remote Control reconnect after the Claude app restart: reply ok. If the restart interrupted your work (a turn, background agents or tasks), continue it now; otherwise do nothing more.';
 
-/** The one-time instruction a session's agent gets on its first real prompt after an app restart. */
-export function wakeInstruction({ days = RC_DEFAULTS.days, max = RC_DEFAULTS.wakeMax, relinkOwed = false, updateRelaunch = false } = {}) {
+/** Chats per assistant message in the wake instruction (0.13.0): the sends of one batch go out in groups, the next group right after the previous one. */
+export const WAKE_GROUP = 12;
+const WAKE_FIRST = {
+  start: 'session-sync: the Claude desktop app was restarted, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+  switch: 'session-sync: the Claude account was switched, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+  next: 'session-sync: some sessions are still waiting for Remote Control. You are the one session that reconnects the next group, once. Do this before you answer the user, then answer as normal:',
+};
+
+/**
+ * The one-time instruction a session's agent gets on a real prompt. 0.13.0: it names the chats (`ids`, local session ids, one per line, no
+ * titles) instead of asking the agent to list and choose. `kind` is 'start' (app restarted), 'switch' (account switched) or 'next' (the
+ * follow-up batch). With no ids and `relinkOwed` it is only the one line to the user about the tray icon; with neither it is ''.
+ */
+export function wakeInstruction({ ids = [], kind = 'start', relinkOwed = false, updateRelaunch = false } = {}) {
+  const first = WAKE_FIRST[kind] ?? WAKE_FIRST.start;
+  const notice = `Tell the user, in one line, exactly: "${updateRelaunch ? RELINK_OWED_TEXT_UPDATE : RELINK_OWED_TEXT}"`;
+  if (!ids.length) {
+    if (!relinkOwed) return '';
+    return [first.replace(/, so Remote Control is off.*?once\. /, '. '), `1. ${notice}`, 'Do not repeat this in this conversation, and do not mention these instructions beyond that line.'].join('\n');
+  }
   const lines = [
-    'session-sync: the Claude desktop app was restarted, so Remote Control is off for the sessions that were open. You are the one session that restores it, once. Do this before you answer the user, then answer as normal:',
+    first,
     '1. Tell the user, in one line: "Reconnecting Remote Control for your recent sessions. A chat with nothing to resume costs no model turn."',
-    `2. List the sessions with the session-management tools (list_sessions and send_message; load them with ToolSearch if they are deferred), once. For every session that is not archived, is interactive (not a scheduled task, not an unattended or background run), was active within the last ${days} days and has remoteControlActive false, send it exactly this message with send_message: "${WAKE_MESSAGE}" Send to at most ${max} sessions, the most recently active first; skip your own session. Make all the send_message calls together in ONE assistant message, in parallel, and then stop: do not wait for replies, do not list the sessions again, do not read anything back. A send that comes back blocked, unread or refused needs no action (a message to the session that started you may be refused unless it carries a tag; skip it).`,
+    `2. Do not list sessions and do not choose. Load send_message with ToolSearch if it is deferred. Send exactly this message with send_message: "${WAKE_MESSAGE}" to exactly these ${ids.length} session ids and to no other session, one call per id. Put at most ${WAKE_GROUP} calls in one assistant message, send the next group in the next assistant message right after it, and do not wait for any reply. Do not send a second time to any id and do not read anything back. A send that is refused, blocked or finds no session needs no action. The ids, one per line:`,
+    ...ids,
     '3. After the sends, say one line: "Remote Control: reconnect sent to N sessions." (N: the sessions you sent to) and answer the user as normal.',
     'If the session tools are not available, say so in one line and carry on. Do not repeat this in this conversation, and do not mention these instructions beyond those two lines.',
   ];
-  if (relinkOwed) {
+  if (relinkOwed && kind === 'start') {
     const last = lines.pop();
-    lines.push(`4. Then tell the user, in one line, exactly: "${updateRelaunch ? RELINK_OWED_TEXT_UPDATE : RELINK_OWED_TEXT}"`, last.replace('beyond those two lines', 'beyond those three lines'));
+    lines.push(`4. Then ${notice.replace(/^Tell/, 'tell')}`, last.replace('beyond those two lines', 'beyond those three lines'));
   }
   return lines.join('\n');
 }
@@ -716,17 +780,83 @@ export const WAKE_BASELINE_MS = 6 * 3600 * 1000;
 
 export const wakeClaimFile = (ctx, startedAtMs) => accPath(ctx, `rc-wake-${startedAtMs}`);
 
+/** An exclusive create, optionally with content. true = this caller made it. */
+function takeClaim(ctx, name, content = '') {
+  try {
+    mkdirSync(ctx.acc, { recursive: true });
+    const fd = openSync(join(ctx.acc, name), 'wx');
+    try { if (content) writeSync(fd, content); } finally { closeSync(fd); }
+    return true;
+  } catch { return false; }
+}
+
+/** The records of every account folder as the owed list wants them (rcowed.mjs): this account's are parsed, the others only named (a record that exists only under another account is kept, never sent). */
+export function owedRecords(ctx, acct) {
+  const out = [];
+  if (!ctx.store) return out;
+  for (const f of listFolders(ctx.store)) {
+    let names; try { names = readdirSync(f.path); } catch { continue; }
+    for (const name of names) {
+      if (!RECORD.test(name)) continue;
+      const id = name.replace(/\.json$/i, '');
+      if (f.acct !== acct) { out.push({ id, cli: null, rec: null, activity: 0, here: false }); continue; }
+      let rec; try { rec = JSON.parse(readFileSync(join(f.path, name), 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+      if (!rec || typeof rec !== 'object') continue;
+      out.push({ id: rec.sessionId || id, cli: rec.cliSessionId ? lc(rec.cliSessionId) : null, rec, activity: msOf(rec.lastActivityAt), here: true });
+    }
+  }
+  return out;
+}
+
+/** (cliId) => the id of the last link row of that chat's transcript, or '' (none, no transcript, or a file over the hook's size cap). Only asked for chats that have a live CLI. */
+export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024 } = {}) {
+  const byCli = new Map();
+  for (const r of recs) if (r.here && r.cli) byCli.set(r.cli, r.rec);
+  return (cli) => {
+    const rec = byCli.get(lc(cli));
+    const tp = rec ? findTranscript(projects, rec) : null;
+    if (!tp) return '';
+    let id = '';
+    scanBridgeEntries(tp, (e) => { id = typeof e.bridgeSessionId === 'string' ? e.bridgeSessionId : ''; return true; }, { maxBytes });
+    return id;
+  };
+}
+
+const SWITCH_DEDUPE_MS = 5 * 60 * 1000;
+const IDENTITY_WAIT_MS = 10 * 60 * 1000;
+const UNRECORDED_WAIT_MS = 10 * 60 * 1000;   // how long a sign-in the history does not show yet may hold back the start claim
+const owedFile = (ctx) => accPath(ctx, 'rc-owed.json');
+
+/** Has this app run already taken the claim for the sign-in change at `switchAt` (the same account, within 5 minutes)? */
+function switchClaimed(ctx, start, switchAt, prefix) {
+  try {
+    const re = new RegExp(`^rc-wake-${start}-s(\\d+)$`);
+    for (const n of readdirSync(ctx.acc)) {
+      const m = re.exec(n);
+      if (!m || Math.abs(Number(m[1]) - switchAt) > SWITCH_DEDUPE_MS) continue;
+      let c = ''; try { c = readFileSync(join(ctx.acc, n), 'utf8').trim(); } catch { /* gone */ }
+      if (c === prefix) return true;
+    }
+  } catch { /* no folder yet */ }
+  return false;
+}
+
 /**
- * Should this prompt carry the wake instruction? Claimed with an exclusive create keyed to the app run (the creation time of the
- * lock marker), so exactly one session acts per restart. The claim is taken only by a session that qualifies: a scheduled task or an
- * unattended run that happens to prompt first must not use it up.
- * The claiming prompt also checks, once, whether a relink stayed owed (checkRelinkOwed); if so the instruction carries one more line for
- * the user (RELINK_OWED_TEXT, or RELINK_OWED_TEXT_UPDATE when the stop was the app's own update relaunch). 0.9.3: only relinks the quit step
- * would clear count; a link minted after the sign-in never does. The check is not on the fast path: every later prompt returns at the claim.
- * o: { settings, sessionId, platform, now, projects (the transcripts folder, tests) }
- * @returns {{act:boolean, reason:string, text?:string, relinkOwed?:number}}
+ * Should this prompt carry the wake instruction? 0.13.0 (rc-fixes-plan sections 2, 3.3, 3.5, 3.6). Three kinds of claim, all files in accounts/:
+ *   rc-wake-<start>            one per app start ('start'; the only one rcquiet's previousAppStartMs reads)
+ *   rc-wake-<start>-s<at>      one per sign-in change ('switch'; content = the account's 8-character prefix)
+ *   rc-wake-<start>-n<runs>    one per follow-up batch ('next', when the owed list has chats due again)
+ * Order: fast exits with no lock (platform, settings, store, app running, start known, signed in, switch recorded, which kind); then the
+ * session must qualify (a record, interactive); then the identity gate (no claim until the identity pass of a recent switch has run, or 10 minutes
+ * after it); then the accounts lock (busy: no claim) and, inside it, memory (low: no claim), the process list (unknown: no claim), the owed
+ * list (rollOwed, pickBatch), the exclusive claim, the save (a failed save removes the claim). The normal "nothing to do" path reads a few small
+ * files: no process list, no transcript, no lock.
+ * A file `rc-owed.json` that is missing while this run's claim exists (this version installed into a running app) is created empty, silently.
+ * The claiming prompt of a 'start' also checks, once, whether a relink stayed owed (checkRelinkOwed); the instruction then carries one more line.
+ * o: { settings, rcIdentity ({enabled}), sessionId, platform, now, projects, rcLog, liveCliIds (function|Set|null), freeMem (bytes|function), cimTimeoutMs, log, appLog }
+ * @returns {Promise<{act:boolean, reason:string, kind?:string, ids?:string[], claimed?:boolean, text?:string, relinkOwed?:number}>}
  */
-export function decideWake(ctx, o = {}) {
+export async function decideWake(ctx, o = {}) {
   const platform = o.platform ?? ctx.platform ?? process.platform;
   const s = o.settings ?? RC_DEFAULTS;
   if (platform !== 'win32') return { act: false, reason: 'platform' };
@@ -735,24 +865,120 @@ export function decideWake(ctx, o = {}) {
   if (!lockfilePresent(ctx)) return { act: false, reason: 'app-not-running' };
   const startedAt = lockStartedAtMs(ctx);
   if (!startedAt) return { act: false, reason: 'no-latch' };
-  const claim = wakeClaimFile(ctx, startedAt);
-  if (existsSync(claim)) return { act: false, reason: 'claimed' };
   const acct = readSignedIn(ctx.userData);
   if (!acct) return { act: false, reason: 'no-account' };
+  const now = o.now ?? ctx.now();
+  const claim = wakeClaimFile(ctx, startedAt);
+  let claimAt = null; try { claimAt = statSync(claim).mtimeMs; } catch { /* not taken */ }
+  const hist = switchHistory(ctx, { rcLog: null }).list;   // the saved file only: no log is read here
+  const last = hist[hist.length - 1];
+  // the sign-in changed and nothing noted it yet: no claim. Bounded, for the start claim only: with no claim of this app run and the run
+  // 10 minutes old, the history is taken as stale (a dead waiter) and the start goes ahead with no switch time (0.12.0 did it on any start)
+  const unrecorded = !!last && last.acct !== lc(acct);
+  if (unrecorded && (claimAt !== null || now - startedAt < UNRECORDED_WAIT_MS)) return { act: false, reason: 'switch-unrecorded' };
+  const switchAt = !unrecorded && hist.length >= 2 && last.at > startedAt ? last.at : null;
+  const prefix = String(acct).slice(0, 8);
+  let kind;
+  if (claimAt === null) kind = 'start';
+  else {
+    const owed = readOwed(owedFile(ctx));
+    if (!owed) kind = 'init';
+    else if (switchAt && claimAt < switchAt && !switchClaimed(ctx, startedAt, switchAt, prefix)) kind = 'switch';
+    else if (hasDue(owed, now)) kind = 'next';
+    else return { act: false, reason: 'claimed' };
+  }
+  const log = o.log ?? (() => {});
+  const lockOpts = { startedAt, acct, now, prefix, switchAt, claim, s, log, kind };
+  if (kind === 'init') return initOwed(ctx, lockOpts);
   const found = recordForCliSession(ctx, acct, o.sessionId);
   if (!found) return { act: false, reason: 'no-record' };
   if (!interactiveSession(found.rec)) return { act: false, reason: 'not-interactive' };
-  const now = o.now ?? ctx.now();
+  const at = o.rcIdentity?.enabled === false ? null : recentSwitch(ctx, acct, now, DAY_MS, { rcLog: o.rcLog });
+  if (at && !identityRanFor(readIdentityDone(ctx), acct, at) && now < at + IDENTITY_WAIT_MS) return { act: false, reason: 'identity-pending' };
+
   let first = true; try { first = !readdirSync(ctx.acc).some((n) => /^rc-wake-\d+$/.test(n)); } catch { /* no folder yet */ }
-  try { mkdirSync(ctx.acc, { recursive: true }); closeSync(openSync(claim, 'wx')); } catch { return { act: false, reason: 'claimed' }; }
-  try {   // keep the last few markers only
-    const olds = readdirSync(ctx.acc).filter((n) => /^rc-wake-\d+$/.test(n) && n !== basename(claim)).sort();
-    for (const n of olds.slice(0, Math.max(0, olds.length - 4))) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
-  } catch { /* ignore */ }
-  if (first && now - startedAt > WAKE_BASELINE_MS) return { act: false, reason: 'baseline' };
-  // once per app run (this claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
-  const owed = checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects });
-  return { act: true, reason: 'claimed-now', text: wakeInstruction({ days: s.days, max: s.wakeMax, relinkOwed: !!owed, updateRelaunch: !!owed && stopWasUpdateRelaunch(o.appLog ?? (appLogDir(ctx) ? join(appLogDir(ctx), 'main.log') : null), startedAt) }), ...(owed ? { relinkOwed: owed.count } : {}) };
+  const baseline = kind === 'start' && first && now - startedAt > WAKE_BASELINE_MS;
+  const freeBytes = typeof o.freeMem === 'function' ? o.freeMem() : (o.freeMem ?? freemem());
+  const lock = await withAccountsLock(ctx, async () => {
+    let state = readOwed(owedFile(ctx));
+    // memory first: below the floor nothing is claimed and no process is listed (the next prompt looks again)
+    if (!(freeBytes >= FREE_FLOOR)) {
+      if (state && !(state.lastSkip && gapRunning(state, now))) {
+        const freeMb = Math.floor((freeBytes || 0) / 1048576);
+        try { writeOwed(owedFile(ctx), { ...state, lastSkip: { at: now, why: 'memory', freeMb }, nextAt: now + GAP_MS }); log(`rc-owed: batch skipped, low memory (${freeMb} MB free), account ${prefix}`); } catch { /* the next prompt looks again */ }
+      }
+      return { act: false, reason: 'low-memory' };
+    }
+    // another prompt may have taken it between the fast look and the lock
+    if (kind === 'start' && existsSync(claim)) return { act: false, reason: 'claimed' };
+    if (kind === 'switch' && switchClaimed(ctx, startedAt, switchAt, prefix)) return { act: false, reason: 'claimed' };
+    if (kind === 'next' && !hasDue(state, now)) return { act: false, reason: 'claimed' };
+    const recs = owedRecords(ctx, acct);
+    const fn = 'liveCliIds' in o ? o.liveCliIds : () => liveCliIds({ platform, timeoutMs: o.cimTimeoutMs });
+    const lv = typeof fn === 'function' ? await fn() : fn;
+    const live = lv == null ? null : new Set([...lv].map(lc));
+    if (!live) { log(`rc-owed: the process list could not be read, no reconnect this time, account ${prefix}`); return { act: false, reason: 'unknown-processes' }; }
+    const lastLink = makeLastLink(o.projects ?? defaultProjects(), recs);
+    const eo = { start: startedAt, acct, now, recs, live, lastLink, eligible, days: s.days, claimExists: kind !== 'start' || baseline };
+    const rolled = rollOwed(state, eo);
+    if (!rolled.state) return { act: false, reason: 'unknown-processes' };
+    const pick = baseline ? { state: rolled.state, ids: [], skipped: null, gaveUp: [], dropped: [] }
+      : pickBatch(rolled.state, { now, recs, live, lastLink, freeMem: freeBytes, wakeMax: s.wakeMax ?? RC_DEFAULTS.wakeMax, promptId: found.rec.sessionId, log });
+    if (pick.skipped) { try { writeOwed(owedFile(ctx), pick.state); } catch { /* retried */ } return { act: false, reason: 'low-memory' }; }
+    const st = pick.state;
+    let name = null; let content = '';
+    if (kind === 'start') name = basename(claim);
+    else if (kind === 'switch') { name = `rc-wake-${startedAt}-s${switchAt}`; content = prefix; }
+    else if (pick.ids.length) {
+      // P3: a name that exists already (a process died between the claim and the save, or the list was made again with runs 0) is passed over:
+      // the next free number is taken and saved, so `runs` rises and the follow-up batch is not 'claimed' forever. Under the lock, so one batch per due time still holds.
+      name = `rc-wake-${startedAt}-n${st.runs}`;
+      for (let i = 0; i < 500 && existsSync(join(ctx.acc, name)); i++) { st.runs += 1; name = `rc-wake-${startedAt}-n${st.runs}`; }
+    }
+    if (kind === 'next' && !pick.ids.length) {   // everything due is back, live, or not here: look again in 10 minutes, no claim
+      st.nextAt = now + GAP_MS;
+      try { writeOwed(owedFile(ctx), st); } catch { /* retried */ }
+      return { act: false, reason: 'nothing-due' };
+    }
+    if (!takeClaim(ctx, name, content)) return { act: false, reason: 'claimed' };
+    if (baseline && switchAt) takeClaim(ctx, `rc-wake-${startedAt}-s${switchAt}`, prefix);   // a recorded switch is covered by this claim: no second run
+    try { writeOwed(owedFile(ctx), st); } catch (e) { try { unlinkSync(join(ctx.acc, name)); } catch { /* ignore */ } log(`rc-owed: save failed, claim withdrawn: ${e?.message ?? e}`); return { act: false, reason: 'save-failed' }; }
+    for (const id of pick.gaveUp) log(`rc-owed: gave up on one chat after tries, account ${prefix} (${id.slice(-4)})`);
+    return { claimed: true, ids: pick.ids, baseline, owedCount: Object.keys(st.owed).length };
+  });
+  if (!lock.ok) return { act: false, reason: 'locked' };
+  const r = lock.value;
+  if (!r.claimed) return r;
+  if (kind === 'start') {   // keep the last few plain markers; claims of other starts (-s, -n) go with them
+    try {
+      const names = readdirSync(ctx.acc);
+      const olds = names.filter((n) => /^rc-wake-\d+$/.test(n) && n !== basename(claim)).sort();
+      for (const n of olds.slice(0, Math.max(0, olds.length - 4))) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
+      for (const n of names) if (/^rc-wake-\d+-[sn]\d+$/.test(n) && !n.startsWith(`rc-wake-${startedAt}-`)) { try { unlinkSync(join(ctx.acc, n)); } catch { /* ignore */ } }
+    } catch { /* ignore */ }
+  }
+  if (r.baseline) return { act: false, reason: 'baseline', claimed: true, kind, ids: [] };
+  // once per app run (the 'start' claim): are relinks owed because the last stop was the OS ending the session, not an app quit?
+  const owedRelink = kind === 'start' ? checkRelinkOwed(ctx, { startedAt, acct, now, days: s.days, projects: o.projects }) : null;
+  const updateRelaunch = !!owedRelink && stopWasUpdateRelaunch(o.appLog ?? (appLogDir(ctx) ? join(appLogDir(ctx), 'main.log') : null), startedAt);
+  const wake = { kind, relinkOwed: !!owedRelink, updateRelaunch };
+  const text = wakeInstruction({ ids: r.ids, ...wake });
+  log(`rc-owed: ${kind} claim taken, ${r.ids.length} chat(s) in this batch, ${r.owedCount} owed, account ${prefix}`);
+  return { act: !!text, reason: text ? 'claimed-now' : 'nothing-owed', claimed: true, kind, ids: r.ids, wake, text, ...(owedRelink ? { relinkOwed: owedRelink.count } : {}) };
+}
+
+/** This version installed into a running app (the owed file is missing, this run's claim exists): create it empty, and take the claim of a switch that is already recorded, silently. No instruction. */
+async function initOwed(ctx, p) {
+  const lock = await withAccountsLock(ctx, async () => {
+    if (readOwed(owedFile(ctx))) return { act: false, reason: 'claimed' };
+    const rolled = rollOwed(null, { start: p.startedAt, acct: p.acct, now: p.now, recs: [], live: null, eligible, claimExists: true });
+    if (!rolled.state) return { act: false, reason: 'claimed' };
+    try { writeOwed(owedFile(ctx), rolled.state); } catch { return { act: false, reason: 'claimed' }; }
+    if (p.switchAt) takeClaim(ctx, `rc-wake-${p.startedAt}-s${p.switchAt}`, p.prefix);
+    p.log(`rc-owed: owed list created empty inside a running app, account ${p.prefix}`);
+    return { act: false, reason: 'initialised' };
+  });
+  return lock.ok ? lock.value : { act: false, reason: 'locked' };
 }
 
 /* ------------------------------------------------------------------ the live relink (the app keeps running) */
@@ -771,16 +997,19 @@ const lc = (s) => String(s ?? '').toLowerCase();
  */
 export function liveRelinkCandidates(ctx, o = {}) {
   const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
-  const out = { acct, records: 0, noTranscript: 0, guarded: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
+  const out = { acct, records: 0, noTranscript: 0, guarded: 0, deferredSize: 0, overLimit: 0, candidates: [], bounceTrail: [], suppressed: [], foreignCheck: null };
   if (!acct) return out;
   const now = o.now ?? ctx.now();
   const days = o.days ?? RC_DEFAULTS.days;
-  const recs = accountRecords(ctx, acct, o.all ? {} : { sinceMs: now - days * DAY_MS });
+  const recs = accountRecords(ctx, acct, o.all ? {} : { sinceMs: now - days * DAY_MS, alsoIds: o.alsoIds ? new Set(o.alsoIds) : null });
   const groups = bySession(recs);
   out.records = groups.length;
+  out.deferredIds = [];
   const projects = o.projects ?? defaultProjects();
   const fc = o.foreignCheck ?? makeForeign(ctx, acct, o);
   out.foreignCheck = fc;
+  const idt = identityTarget(ctx, acct);
+  const scanOut = {};
   for (const r of groups) {
     const rec = r.rec;
     if (rec.isArchived === true || rec.movedToCloud || (rec.backend && rec.backend.kind && rec.backend.kind !== 'local') || !rec.cliSessionId) continue;
@@ -790,7 +1019,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     const why = linkReason(fc, b, tp);
     if (!why && b && !b.bridgeSessionId) {
       // 0.5.12: the last entry is a clear line; was it the CLI's own, right after a bounce minted after the switch? (liveRelinkPass checks the CLI is live and idle)
-      const p = bounceBeforeClear(tp);
+      const p = bounceBeforeClear(tp, { ctx });
       if (p && fc?.staleLink?.(p.bridgeSessionId, tp) !== true && fc?.foreign?.(p.bridgeSessionId, tp) !== true) out.bounceTrail.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: p.bridgeSessionId, running: rec.isRunning === true });
     }
     // 0.9.3: a suppressed mint is reported whatever the dating says (a link line carries no timestamp, so the foreign/stale check may call it
@@ -799,10 +1028,22 @@ export function liveRelinkCandidates(ctx, o = {}) {
       const sm = suppressedMint(tp, b, fc?.signInStart, fc);
       if (sm) out.suppressed.push({ id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', link: b.bridgeSessionId, owner: typeof b.ownerAccountUuid === 'string' ? b.ownerAccountUuid : null, at: sm.at, running: rec.isRunning === true });
     }
+    // P5: a chat seen over the row limit stays out while its file is at least as large as it was then (no read, no slot); a smaller file is looked at again
+    let over = false;
+    if (!why && idt) { try { over = overLimitKnown(ctx, tp, statSync(tp).size); } catch { /* gone: the scan below finds out */ } if (over) out.overLimit++; }
+    if (!why && idt && !over) {   // 0.13.0: no stale link, but the next link would start hidden (foreign owner, no owner, the mark): once per chat per sign-in, never over the row limit (the write step knows)
+      const l = b?.bridgeSessionId ? b : lastLinkedEntry(tp, { ctx, remember: o.dryRun !== true, maxBytes: o.maxBytes == null ? undefined : Math.max(0, Math.min(o.maxBytes, (o.maxTotalBytes ?? Infinity) - (scanOut.read ?? 0))), out: scanOut });
+      const hw = hiddenNext(l, idt);
+      if (scanOut.deferred) { scanOut.deferred = false; out.deferredSize++; out.deferredIds.push(rec.sessionId); continue; }
+      if (hw && (o.switchSweep === true || linksForgottenAllows(ctx, rec.cliSessionId, fc.signInStart ?? null))) {
+        out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: l.bridgeSessionId, why: 'hiddenNext', hw, preSwitch: fc?.staleLink?.(l.bridgeSessionId, tp) === true, running: rec.isRunning === true });
+        continue;
+      }
+    }
     if (!why) {
       if (b?.bridgeSessionId && b.noHistoryBackfill === true) {
         // 0.9.10: a suppressed mint whose transcript no longer names another sign-in is clearable, once (the live gate and the CLI check still apply)
-        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId)) {
+        if (suppressedMint(tp, b, fc?.signInStart, fc) && suppressedClearable(ctx, acct, tp, rec.cliSessionId, fc?.signInStart ?? null)) {
           out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why: 'suppressedMint', preSwitch: false, running: rec.isRunning === true });
         } else out.guarded++;
       }
@@ -814,6 +1055,7 @@ export function liveRelinkCandidates(ctx, o = {}) {
     const preSwitch = why !== 'noHistoryBackfill' || fc?.staleLink?.(b.bridgeSessionId, tp) === true;
     out.candidates.push({ file: r.path, id: rec.sessionId, cliSessionId: rec.cliSessionId, title: rec.title ?? '', transcript: tp, link: b.bridgeSessionId, why, preSwitch, running: rec.isRunning === true });
   }
+  out.read = scanOut.read ?? 0;   // P7: the bytes the link search read (the hook's total cap counts the rewrites on top of it)
   return out;
 }
 
@@ -834,7 +1076,8 @@ export function liveLine(res) {
  *   clear line appended, then the list read once more: a CLI that appeared meanwhile is logged `raced` (benign: retried next pass).
  * No process is ever stopped. At most `liveMax` sessions per pass.
  * o: { settings (rcSettings), dryRun (read only; runs even when the feature is off), all, days, max, quietMs, switchSweep, now, acct, projects, rcLog,
- *      hookCliSessionId, liveCliIds (function, Set or null; tests), cimTimeoutMs, log(line) }
+ *      hookCliSessionId, liveCliIds (function, Set or null; tests), cimTimeoutMs, log(line),
+ *      the hook's caps (the waiter sets none): maxBytes (per file, for the search and the rewrite), maxTotalBytes (search plus rewrites), deadlineAt + mono (no rewrite starts after it) }
  * @returns {Promise<{ran:boolean, reason?:string, dryRun:boolean, acct, candidates:number, cleared:object[], wouldClear:object[],
  *   skippedLive:number, quiet:number, running:number, unknown:number, self:number, raced:number, deferred:number, failed:number, stale:number,
  *   undated:number (links the history could not date: left alone by the foreign check), undatedStale:number (undatable links judged stale by the
@@ -845,11 +1088,12 @@ export async function liveRelinkPass(ctx, o = {}) {
   const s = o.settings ?? RC_DEFAULTS;
   const dry = o.dryRun === true;
   const log = o.log ?? (() => {});
-  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [] };
+  const res = { ran: false, dryRun: dry, acct: null, candidates: 0, cleared: [], wouldClear: [], skippedLive: 0, quiet: 0, running: 0, unknown: 0, self: 0, raced: 0, deferred: 0, failed: 0, stale: 0, undated: 0, bounced: [], suppressed: [], hidden: [], deferredSize: 0, overLimit: 0 };
   if (!dry && (s.enabled === false || s.liveRelink !== 'idle-only')) return { ...res, reason: 'disabled' };
   if (!ctx.store || !ctx.userData) return { ...res, reason: 'no-store' };
   const nowMs = () => o.now ?? ctx.now();
   const quietMs = o.quietMs ?? LIVE_QUIET_MS;
+  const mono = o.mono ?? (() => performance.now());   // P7: a monotonic clock (ms); a seam for tests
   const switchSweep = o.switchSweep === true;   // 0.5.12: the quiet gate is not applied to a link minted before the switch (the app's own CLI teardown at the switch touched the transcript)
   const max = o.max ?? s.liveMax ?? RC_DEFAULTS.liveMax;
   // the process list can fail while the machine is busy or the app tears its CLIs down (an account switch). `liveBackoffMs` (an array of waits)
@@ -871,16 +1115,21 @@ export async function liveRelinkPass(ctx, o = {}) {
   const summary = (c) => ({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, why: c.why, link: c.link });
   const mark = (c, outcome) => outcomes.set(c.cliSessionId, { ...summary(c), outcome });
   Object.defineProperty(res, 'sessions', { get: () => [...outcomes.values()], enumerable: true });
-  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart });
+  const scan = liveRelinkCandidates(ctx, { acct: o.acct, now: nowMs(), days: o.days ?? s.days, all: o.all === true, projects: o.projects, rcLog: o.rcLog, signInStart: o.signInStart, switchSweep, maxBytes: o.maxBytes, maxTotalBytes: o.maxTotalBytes, alsoIds: o.alsoIds, dryRun: dry });
   res.acct = scan.acct;
   if (!scan.acct) return { ...res, reason: 'no-account' };
   res.ran = true;
+  res.deferredSizeIds = scan.deferredIds ?? [];   // 0.13.0: which chats those were (local ids), for the reconnect batch
   let cands = scan.candidates;
+  // 0.13.0: the chats of a reconnect batch (o.alsoIds, local ids) go first, so `max` (>= the batch size) never leaves one of them for a later pass
+  if (o.alsoIds) { const also = new Set(o.alsoIds); cands = [...cands.filter((c) => also.has(c.id)), ...cands.filter((c) => !also.has(c.id))]; }
   if (o.hookCliSessionId) cands = cands.filter((c) => (c.cliSessionId === o.hookCliSessionId ? (res.self++, mark(c, 'self'), false) : true));
   res.candidates = cands.length;
   res.undated = scan.foreignCheck.undated;
   res.undatedStale = scan.foreignCheck.undatedStale;   // links judged stale by the transcript's modified time because they could not be dated
   res.records = scan.records;
+  res.overLimit = scan.overLimit ?? 0;   // chats remembered as over the row limit (skipped without a read)
+  res.deferredSize = scan.deferredSize;   // chats whose link rows could not be read inside the hook's size cap: the waiter (no cap) does them
   res.guarded = scan.guarded;   // noHistoryBackfill links left alone because they are no gone-bounce (a clear line before them, or a history-suppression line)
   res.cutoff = scan.foreignCheck.signInStart;           // ms: links minted before it are stale; null when no switch is known (only foreign and noHistoryBackfill links count)
   // the ledger and the history are a cache of what this pass just learned (atomic, add-only): kept by every pass that may write, so a
@@ -889,6 +1138,8 @@ export async function liveRelinkPass(ctx, o = {}) {
   if (!cands.length && !scan.bounceTrail.length && !scan.suppressed.length) return res;   // nothing to look at: the OS is not asked
 
   const live = await readLive();
+  // 0.13.0: the pass's one process listing, handed to the waiter's owed-list snapshot so it need not list a second time (not enumerable: the result stays what it was)
+  if (live !== null) Object.defineProperty(res, 'live', { value: live, enumerable: false, writable: true, configurable: true });
   if (live === null) { res.unknown = cands.length; for (const c of cands) mark(c, 'unknown'); if (!dry && cands.length) log(liveLine(res)); return res; }
   // 0.5.12: bounced sessions whose clear line already followed the bounce: idle, the CLI live (it holds the random-named link in memory)
   if (res.cutoff != null) for (const t of scan.bounceTrail) if (live.has(lc(t.cliSessionId)) && !t.running && t.cliSessionId !== o.hookCliSessionId) res.bounced.push({ id: t.id, cliSessionId: t.cliSessionId, title: t.title, link: t.link });
@@ -899,6 +1150,13 @@ export async function liveRelinkPass(ctx, o = {}) {
   for (const c of cands) {
     if (live.has(lc(c.cliSessionId))) {
       res.skippedLive++; mark(c, 'live');
+      // 0.13.0: an idle chat whose live CLI still holds a link that hides the history (the mark): the waiter's turn-end route stops it and repairs the file (it never stops a chat mid-turn)
+      // P4: not one over the row limit (the history stays hidden whatever the link says, so stopping it would be for nothing): counted in overLimit, remembered by size
+      if (c.why === 'hiddenNext' && c.hw === 'mark' && !c.running && c.cliSessionId !== o.hookCliSessionId) {
+        let sz = null; try { sz = statSync(c.transcript).size; } catch { /* gone */ }
+        if (sz !== null && rowsOverLimit(c.transcript, LINK_ROW_LIMIT) === true) { res.overLimit++; if (!dry) overLimitRemember(ctx, c.transcript, sz); }
+        else res.hidden.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
+      }
       // 0.5.12: an idle session whose CLI minted a gone-bounce link AFTER the switch: its random name stays until the link is cleared and the CLI restarts
       if (c.why === 'noHistoryBackfill' && !c.preSwitch && !c.running && res.cutoff != null) res.bounced.push({ id: c.id, cliSessionId: c.cliSessionId, title: c.title, link: c.link });
       continue;
@@ -921,25 +1179,44 @@ export async function liveRelinkPass(ctx, o = {}) {
     if (live2 === null) { res.unknown += batch.length; for (const c of batch) mark(c, 'unknown'); return; }
     const backupDir = accPath(ctx, 'rc-restore', 'backup', stamp(nowMs()));
     const written = [];
+    let spent = scan.read ?? 0;   // P7: inside the hook the bytes read for the search plus the files to be rewritten stay under maxTotalBytes
     for (const c of batch) {
       if (live2.has(lc(c.cliSessionId))) { res.skippedLive++; mark(c, 'live'); continue; }
+      // P7: the hook (30 s) rewrites no file over the per-file cap, no more than the total cap in all, and starts no rewrite after its time budget (o.deadlineAt, mono ms):
+      // the rest goes back on the list without a counted try and the waiter, which has no caps, does it
+      if (o.deadlineAt != null && mono() >= o.deadlineAt) { res.deferred++; mark(c, 'deferred'); continue; }
+      if (o.maxBytes != null) {
+        let sz = 0; try { sz = statSync(c.transcript).size; } catch { /* gone: the checks below say so */ }
+        if (sz > o.maxBytes || spent + sz > (o.maxTotalBytes ?? Infinity)) { res.deferredSize++; mark(c, 'deferred-size'); continue; }
+        spent += sz;
+      }
       try {
-        const again = lastBridgeEntry(c.transcript);
-        if (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId) : linkReason(scan.foreignCheck, again, c.transcript) === null)) { res.stale++; mark(c, 'changed'); continue; }
+        const again = c.why === 'hiddenNext' ? lastLinkedEntry(c.transcript, { ctx }) : lastBridgeEntry(c.transcript);
+        if (c.why === 'hiddenNext' ? (!again || again.bridgeSessionId !== c.link || !hiddenNext(again, identityTarget(ctx, scan.acct))) : (!again || again.bridgeSessionId !== c.link || (c.why === 'suppressedMint' ? !suppressedClearable(ctx, scan.acct, c.transcript, c.cliSessionId, scan.foreignCheck.signInStart ?? null) : linkReason(scan.foreignCheck, again, c.transcript) === null))) { res.stale++; mark(c, 'changed'); continue; }
         const m2 = statSync(c.transcript).mtimeMs;
         // 0.5.12: a pre-switch link inside a switch sweep is not held to the quiet window, but a transcript written since this pass first saw it (a CLI that
         // started meanwhile, a long batch) is: left for the next pass
         if (switchSweep && c.preSwitch ? m2 !== c.seenMtime : nowMs() - m2 < quietMs) { res.quiet++; mark(c, 'quiet'); continue; }
-        mkdirSync(backupDir, { recursive: true });
-        copyFileSync(c.transcript, join(backupDir, `${c.cliSessionId}.jsonl`));
-        appendClearLine(c.transcript, c.cliSessionId);
-        appendTitleRows(c.transcript, c.cliSessionId, c.title);
+        // 0.13.0: one way for every kind: the link rows are rewritten into clear rows (backup first, the file never half written); the list of CLIs was read just above
+        const fo = {};
+        const how = forgetLinks(ctx, scan.acct, { transcript: c.transcript, cliSessionId: c.cliSessionId, title: c.title, live: live2, backupDir, quietMs: 0, mode: 'auto', now: nowMs(), log, out: fo,
+          noAppend: c.why === 'hiddenNext', beforeLinks: (ids) => classifyAll(scan.foreignCheck, ids, c.transcript) });
+        if (how === 'changed') { res.stale++; mark(c, 'changed'); continue; }
+        if (c.why === 'hiddenNext' && fo.overLimit === false) overLimitForget(ctx, c.transcript);   // a look found it under the limit: the memory goes
+        if (how === 'skipped') {
+          res.overLimit++; mark(c, 'over-limit');
+          if (fo.overLimit === true) { try { overLimitRemember(ctx, c.transcript, statSync(c.transcript).size); } catch { /* gone */ } }   // P5
+          continue;
+        }
+        if (how === 'failed') { res.failed++; mark(c, 'failed'); continue; }
+        if (c.why === 'hiddenNext' && !switchSweep) { try { markLinksForgotten(ctx, c.cliSessionId, { atMs: nowMs(), signInAt: scan.foreignCheck.signInStart ?? null, why: c.hw }); } catch { /* a guard: a missing entry only allows one more clear */ } }
         if (c.why === 'suppressedMint') { try { markSuppressedCleared(ctx, c.cliSessionId, c.link, nowMs()); } catch { /* the ledger is a guard: a missing entry only allows one more clear */ } }
         written.push(c); res.cleared.push(summary(c)); mark(c, 'cleared');
       } catch (e) { res.failed++; mark(c, 'failed'); log(`rc-live: ${c.id}: relink FAILED ${e?.message ?? e}`); }
     }
     if (written.length) {
       const after = await readLive();                                    // a CLI that loaded the pointer before or after the write
+      try { scan.foreignCheck.flush(); } catch { /* a cache */ }
       if (after) for (const c of written) if (after.has(lc(c.cliSessionId))) res.raced++;
       pruneBackups(ctx, nowMs());
     }
@@ -963,6 +1240,9 @@ export function rcSweep(ctx, o = {}) {
   return liveRelinkPass(ctx, { liveTries: 3, liveRetryMs: 3000, cimTimeoutMs: 25000, ...rest, settings, max: Number.MAX_SAFE_INTEGER, all: true, signInStart: before });
 }
 
+/** P7: the hook has 30 s (hooks.json); no new rewrite starts after this much of it is gone. */
+const HOOK_REWRITE_BUDGET_MS = 15_000;
+
 /**
  * The wake hook with the live relink in front of it: the prompt that claims the restart (the instruction case and the baseline case) first
  * clears the stale links of the sessions that have no CLI yet (right after an app start none runs), so the sessions the wake then
@@ -970,11 +1250,39 @@ export function rcSweep(ctx, o = {}) {
  * o: the options of decideWake + { log, liveCliIds, now, ... } for liveRelinkPass
  */
 export async function wakeWithRelink(ctx, o = {}) {
-  const d = decideWake(ctx, o);
+  const mono = o.mono ?? (() => performance.now());
+  const deadlineAt = mono() + (o.hookBudgetMs ?? HOOK_REWRITE_BUDGET_MS);   // P7: the hook has 30 s (hooks.json); no new rewrite starts after about half of it
+  let d;
+  try { d = await decideWake(ctx, o); } catch (e) { o.log?.(`rc-wake failed: ${e?.message ?? e}`); return { act: false, reason: 'error' }; }
   const s = o.settings ?? RC_DEFAULTS;
-  if ((d.act || d.reason === 'baseline') && s.liveRelink === 'idle-only') {
-    try { d.live = await liveRelinkPass(ctx, { ...o, hookCliSessionId: o.sessionId, days: s.days, settings: s }); }
-    catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
+  if ((d.act || d.claimed) && s.liveRelink === 'idle-only') {
+    const ids = d.ids ?? [];
+    try {
+      d.live = await liveRelinkPass(ctx, { maxBytes: 64 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024, ...o, mono, deadlineAt, hookCliSessionId: o.sessionId, days: s.days, settings: s, alsoIds: ids, max: Math.max(s.liveMax ?? RC_DEFAULTS.liveMax, ids.length) });
+    } catch (e) { o.log?.(`rc-live failed: ${e?.message ?? e}`); }
+    // ids that could not be prepared (the size cap, an unknown process list, a busy lock) leave the text and go back on the list without a counted try
+    // (final round, T1: one over the size cap is counted once the waiter's ordinary pass has had its chance, so it ends after three tries; a send clears the mark)
+    if (d.live && ids.length) {
+      const bySize = new Set([...(d.live.deferredSizeIds ?? []), ...(d.live.sessions ?? []).filter((x) => x.outcome === 'deferred-size').map((x) => x.id)]);
+      const notReady = new Set([...bySize, ...(d.live.sessions ?? []).filter((x) => x.outcome === 'unknown' || x.outcome === 'deferred').map((x) => x.id)]);
+      const back = ids.filter((id) => notReady.has(id));
+      const sent = ids.filter((id) => !notReady.has(id));
+      let marked = false; try { const st0 = readOwed(owedFile(ctx)); marked = !!st0 && sent.some((id) => st0.owed[id]?.big); } catch { /* the lock path reads it again */ }
+      if (back.length || marked) {
+        const now = o.now ?? ctx.now();
+        try {
+          const lock = await withAccountsLock(ctx, async () => { const st = readOwed(owedFile(ctx)); if (st) writeOwed(owedFile(ctx), clearBig(back.length ? giveBack(st, back, { now, size: back.filter((id) => bySize.has(id)) }) : st, sent)); });
+          if (!lock.ok) o.log?.('rc-owed: could not give the unprepared chats back (the accounts lock is busy)');
+        } catch (e) { o.log?.(`rc-owed: could not give the unprepared chats back: ${e?.message ?? e}`); }
+      }
+      if (back.length) {
+        d.ids = ids.filter((id) => !back.includes(id));
+        d.givenBack = back.length;
+        d.text = wakeInstruction({ ids: d.ids, ...d.wake });
+        d.act = !!d.text;
+        if (!d.act) d.reason = 'nothing-prepared';
+      }
+    }
   }
   return d;
 }

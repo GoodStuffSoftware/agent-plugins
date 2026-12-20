@@ -7,16 +7,18 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { homeCommand, pluginUpdated, newerCopy, cliOfCopy, installedCopies, WAIT_LIFE_MS, UPDATE_MIN_RUN_MS } from '../lib/home/cmd.mjs';
 import { readHome, writeHome, readAck, readAlive, readUpdateSeen } from '../lib/home/state.mjs';
+import { homeRunning } from '../lib/home/route.mjs';
 import { addWatch, writeRegistry, readRegistry } from '../lib/home/comments.mjs';
 import { saveConfig, CONFIG_FILE } from '../lib/config.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
+import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
 after(cleanupWorlds);
 const roots = [];
@@ -356,4 +358,130 @@ test('plugin-updated: when the seen-list cannot be written the waiter keeps wait
   const copy = { kind: 'cache', path: CACHE_COPY, version: '0.12.0' };
   const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '120'], { deps: { selfVersion: '0.11.0', installed: () => [copy] } });
   assert.deepEqual(r.line, { reason: 'timeout' }, 'no plugin-updated exit');
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review W1: a waiter does not outlive the Claude process it was started from */
+
+const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${SID}`], [11, 10, 'bash.exe', 'bash -c "source shell-snapshots/s.sh"'], [4242, 11, 'node.exe', 'node cli.mjs home wait'], [30, 1, 'explorer.exe', 'explorer'], ...rows]
+  .map(([pid, ppid, name, cmd]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}`).join('\n') + '\nok-end\n');
+/** deps for a waiter that is node pid 4242 below claude pid 10; `st.alive` is the pid's state, `st.checked` the pids asked about. */
+const orphanDeps = (st, t = tree()) => ({ pid: 4242, listTree: async () => t, alive: (pid) => { st.checked.push(pid); return st.alive; } });
+
+test('W1 the waiter ends when the claude process it was started from is gone: heartbeat removed, nothing consumed, the exit says cli-gone', async () => {
+  const w = world(); const st = { alive: true, checked: [] };
+  // two polls with the process alive, then it is stopped (an account switch, a repair)
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { ...orphanDeps(st), sleep: async (ms) => { w.clock.advance(ms); if (w.clock.now > 1_800_000_000_000 + 100_000) st.alive = false; } } });
+  assert.equal(r.code, 0); assert.deepEqual(r.line, { reason: 'cli-gone' });
+  assert.equal(readAlive(w.ctx), null, 'the heartbeat is removed (home show no longer says "waiter running")');
+  assert.ok(st.checked.length >= 2 && st.checked.every((p) => p === 10), 'it asked about the claude pid, each poll');
+  assert.equal(existsSync(join(w.acc, 'home-alive.json')), false);
+  assert.equal(existsSync(join(w.acc, 'home-wait.lock')) || existsSync(join(w.acc, 'home-wait.lock.json')), false, 'the wait lock is released, so the next waiter starts');
+});
+
+test('W1b when the process is already gone with an item waiting, nothing is acknowledged or consumed: no `new` exit, no last-new mark, no relay claim, the ack list untouched', async () => {
+  const w = world(); w.putGoLive();
+  const st = { alive: true, checked: [] };
+  const ackBefore = JSON.stringify(readAck(w.ctx));
+  // gone before the first poll's work (the check is the first step, before --ack and each poll)
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60', '--ack', 'all'], { deps: { ...orphanDeps(st), alive: (pid) => { st.checked.push(pid); return st.checked.length < 1; } } });
+  assert.deepEqual(r.line, { reason: 'cli-gone' }, r.text);
+  assert.equal(readAlive(w.ctx), null);
+  assert.equal(JSON.stringify(readAck(w.ctx)), ackBefore, 'nothing acknowledged');
+  assert.equal(existsSync(join(w.acc, 'home-wait.json')), false, 'no last-new mark: the item set is still owed to the next waiter');
+});
+
+test('W1c a live process leaves the waiter as it was; a process that cannot be found (no listing, no claude above it, not in the listing) behaves as today', async () => {
+  for (const [what, deps] of [
+    ['alive', orphanDeps({ alive: true, checked: [] })],
+    ['no listing', { pid: 4242, listTree: async () => null, alive: () => assert.fail('nothing to ask about') }],
+    ['listing throws', { pid: 4242, listTree: async () => { throw new Error('boom'); }, alive: () => assert.fail('nothing to ask about') }],
+    ['no claude above', { pid: 4242, listTree: async () => tree([4243, 30, 'node.exe', 'node other']), alive: () => assert.fail('nothing to ask about'), ...{ pid: 4243 } }],
+    ['own pid not listed', { pid: 5555, listTree: async () => tree(), alive: () => assert.fail('nothing to ask about') }],
+  ]) {
+    const w = world();
+    const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { ...deps, lifeMs: 3 * 3600 * 1000 } });
+    assert.deepEqual(r.line, { reason: 'timeout', why: 'life-cap' }, what);
+  }
+});
+
+test('W1d a test run never lists the real processes on its own: without an injected listing nothing is looked up (the sandbox preload sets SESSION_SYNC_TEST_SANDBOX)', async () => {
+  assert.ok(process.env.SESSION_SYNC_TEST_SANDBOX, 'the preload ran');
+  const w = world();
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { alive: () => assert.fail('no claude process was looked up'), lifeMs: 3600 * 1000 } });
+  assert.deepEqual(r.line, { reason: 'timeout', why: 'life-cap' });
+});
+
+/* ---------------------------------------------------------------- 0.13.0 item C: the lock and the heartbeat come before the (slow) process listing */
+
+/** A `home wait` whose process listing stays pending until `release(tree)`; resolves to the exit line once it ends. */
+function pendingWait(w, extraDeps = {}) {
+  let release; const gate = new Promise((res) => { release = res; });
+  const lines = []; let listed = 0;
+  const run = homeCommand('wait', ['--session', SID, '--poll-sec', '60'], {
+    ctx: w.ctx, cfg: CFG, out: (s) => lines.push(s),
+    deps: { pid: 4242, listTree: async () => { listed++; return gate; }, alive: () => true, sleep: async (ms) => w.clock.advance(ms), installed: () => [], lifeMs: 3 * 3600 * 1000, ...extraDeps },
+  });
+  return { run, release, lines, listed: () => listed };
+}
+const realTick = (ms) => new Promise((res) => setTimeout(res, ms));
+const lockFile = (w) => join(w.acc, 'home-wait.lock');
+
+test('C while the process listing runs the waiter already holds the lock and the heartbeat (a second waiter is refused, home show sees one); both are gone on every way out', async () => {
+  for (const [how, finishWith] of [
+    ['the chat process is gone', (p, w) => p.release(tree())],                    // alive() says true below, so make it gone through the listing's pid
+    ['the home moved meanwhile', (p, w) => { rmSync(join(w.acc, 'home.json'), { force: true }); p.release(null); }],
+    ['the listing fails', (p) => p.release(Promise.reject(new Error('boom')))],
+  ]) {
+    const w = world(); const st = { alive: true };
+    const p = pendingWait(w, how === 'the chat process is gone' ? { alive: () => st.alive } : {});
+    await realTick(60);
+    assert.equal(p.listed(), 1, `${how}: the listing was asked for`);
+    const a = readAlive(w.ctx);
+    assert.ok(a && a.pid === process.pid && a.cliSessionId === SID, `${how}: the heartbeat is written before the listing returns`);
+    assert.equal(readFileSync(lockFile(w), 'utf8').trim(), String(process.pid), `${how}: the lock is taken before the listing returns`);
+    assert.equal(homeRunning(w.ctx, readHome(w.ctx), w.clock.now), true, `${how}: home show says a waiter runs`);
+    if (how === 'the chat process is gone') st.alive = false;
+    finishWith(p, w);
+    await p.run;
+    assert.equal(readAlive(w.ctx), null, `${how}: heartbeat removed`);
+    assert.equal(existsSync(lockFile(w)), false, `${how}: lock removed`);
+    const last = JSON.parse(p.lines[p.lines.length - 1]);
+    if (how === 'the chat process is gone') assert.deepEqual(last, { reason: 'cli-gone' });
+    if (how === 'the home moved meanwhile') assert.equal(last.reason, 'moved');
+  }
+});
+
+test('C the heartbeat and the lock are renewed while the listing is slow (they cannot go stale during it)', async () => {
+  const w = world();
+  const p = pendingWait(w, { keepaliveMs: 15 });
+  await realTick(60);
+  const at0 = readAlive(w.ctx).at;
+  w.clock.advance(90_000);
+  await realTick(120);
+  assert.equal(readAlive(w.ctx).at, w.clock.now, 'the heartbeat carries the new time');
+  assert.equal(statSync(lockFile(w)).mtimeMs, w.clock.now, 'the lock too');
+  assert.ok(w.clock.now - at0 === 90_000);
+  p.release(null);
+  w.clock.advance(1);
+  await realTick(30);
+  // the waiter now polls on; end it through a moved home
+  rmSync(join(w.acc, 'home.json'), { force: true });
+  w.clock.advance(60_000); await p.run;
+  assert.equal(readAlive(w.ctx), null); assert.equal(existsSync(lockFile(w)), false);
+});
+
+test('C a second waiter started during the listing is refused (already-running) and leaves the first one\'s files alone', async () => {
+  const w = world();
+  const p = pendingWait(w);
+  await realTick(60);
+  // the first waiter's heartbeat belongs to another process: the second is refused by it
+  const a = readAlive(w.ctx);
+  writeFileSync(join(w.acc, 'home-alive.json'), JSON.stringify({ ...a, pid: process.ppid }));
+  writeFileSync(lockFile(w), String(process.ppid));
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60']);
+  assert.deepEqual(r.line, { reason: 'already-running', pid: process.ppid });
+  assert.equal(readFileSync(lockFile(w), 'utf8').trim(), String(process.ppid));
+  p.release(null);
+  rmSync(join(w.acc, 'home.json'), { force: true });
+  await p.run;
 });

@@ -163,7 +163,7 @@ test('P3d 0.9.10: an unchanged transcript (identity rows already right) still ha
 
 test('P3e 0.9.10: a history-allowed last link, a cleared link and a missing record title are left or handled quietly', async () => {
   const w = world(); const b = transcript(w, 1);
-  withLink(b, 1, { bridgeSessionId: 'cse_01good' });
+  withLink(b, 1, { bridgeSessionId: 'cse_01good', ownerAccountUuid: ME, ownerOrganizationUuid: ORG });   // 0.13.0: a healthy link carries the target's owner (no owner = hidden history)
   writePending(w.ctx, [entry(w, b)]);
   const r = await servePending(w.ctx, { acct: ME, listProcs: running() });
   assert.equal(r.fixed, 1); assert.equal(r.cleared ?? 0, 0);

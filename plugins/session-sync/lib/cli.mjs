@@ -42,6 +42,9 @@ import { liveCliProcs } from './accounts/proc.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
+import { trimStep, trimOne, trimCandidates, trimFindOne, trimLine, countRows } from './accounts/rctrim.mjs';
+import { rcProgress, rcProgressLine } from './accounts/rcprogress.mjs';
+import { readSignedIn as trimSignedIn } from './accounts/appstate.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
 import { rcRepair, turnEndHook, runTurnEnd, rcNameStatus } from './accounts/rcrepair.mjs';
 import { recentSwitch, readSweepDone, writeSweepDone } from './accounts/rclinks.mjs';
@@ -387,6 +390,13 @@ let waiterArmedHere = false;   // this process already armed (or joined) the wai
 const armWaiter = (ctx, reason) => { waiterArmedHere = true; return ensureWaiter(ctx, reason, spawnWaiter); };
 
 /** The Remote Control restore settings (config rcRestore.*), read afresh. Windows only: elsewhere the whole feature is off. */
+/** 0.13.0: the information-only reconnect/trim line of `accounts status` and `accounts ready` (never throws, never decides anything): { progress, line } */
+function rcProgressNow(ctx) {
+  try {
+    const progress = rcProgress(ctx, { trimEnabled: platform() === 'win32' && loadConfig().rcTrim?.enabled === true });
+    return { progress, line: rcProgressLine(progress, ctx.now()) };
+  } catch { return { progress: null, line: null }; }
+}
 const rcRestoreNow = () => (platform() === 'win32' ? rcSettings(loadConfig()) : { enabled: false, days: 3, wake: false, quietReconnect: false, wakeMax: 4, liveRelink: 'off' });
 
 /** The watcher also prepares Remote Control at the quit, with one account or several: a session start with the app running makes sure it is there. */
@@ -853,6 +863,40 @@ async function rcSweepCommand(ctx, args) {
   }
   emit(facts, lines);
   return r.ran && r.failed === 0 && !r.unknown ? 0 : 1;   // unknown: the process list could not be read, so nothing was written
+}
+
+/**
+ * `accounts rc-trim [--dry-run] [--id <id>] [--json]` (0.13.0): the trim of superseded bookkeeping rows in very long chats, by hand (rctrim.mjs).
+ * Without --id: the biggest chat at or over rcTrim.rows rows (same gates as the waiter's step, applied also when rcTrim.enabled is off).
+ * With --id (a record id, a CLI session id or an 8-character prefix): that chat, whatever its size. --dry-run reads, writes a temp file, checks it
+ * and deletes it: the chat itself is never touched. A chat with a running process, an unknown process list, low disk or a changed file is not written.
+ */
+async function rcTrimCommand(ctx, args) {
+  const dry = args.includes('--dry-run');
+  const ii = args.indexOf('--id');
+  const idArg = ii >= 0 ? args[ii + 1] : null;
+  if (ii >= 0 && (!idArg || idArg.startsWith('--'))) { console.error('Usage: accounts rc-trim [--dry-run] [--id <id>] [--json]'); return 2; }
+  const acct = trimSignedIn(ctx.userData);
+  let result;
+  if (!acct) result = { status: 'skipped', reason: 'no-account' };
+  else if (idArg) {
+    const one = trimFindOne(ctx, acct, idArg);
+    if (!one) result = { status: 'skipped', reason: 'not-found' };
+    else if (one.ambiguous) result = { status: 'skipped', reason: `ambiguous (${one.ambiguous} chats)` };
+    else result = await trimOne(ctx, one, { dryRun: dry, log });
+  } else if (dry) {
+    const cfg = loadConfig().rcTrim;
+    let pick = null;
+    for (const c of trimCandidates(ctx, acct)) { if (await countRows(c.file, c.size) >= cfg.rows) { pick = c; break; } }
+    result = pick ? await trimOne(ctx, pick, { dryRun: true, log }) : { status: 'skipped', reason: 'none-due' };
+  } else {
+    const r = await trimStep(ctx, { settings: { ...loadConfig().rcTrim, enabled: true }, force: true, log });
+    result = r.ran ? r.result : { status: 'skipped', reason: r.reason };
+  }
+  const good = ['trimmed', 'over-limit', 'nothing-to-trim', 'would-trim'].includes(result.status);
+  const line = result.cli ? trimLine(result) : `rc-trim: ${result.status} (${result.reason})`;
+  emit({ ok: good, command: 'rc-trim', dryRun: dry, ...result }, [dry ? `Dry run: ${line}` : line, ...(result.backup ? ['A full backup is under the accounts folder, rc-restore/backup/<stamp>/.'] : [])]);
+  return good ? 0 : 1;
 }
 
 /**
@@ -1450,6 +1494,9 @@ async function accountsCommand(sub, args) {
       const text = formatReady(r);
       const hl = holdReadyLine(hold);
       if (hl) text.splice(1 + r.reasons.length + (r.warnings?.length ?? 0), 0, hl);
+      const rp = rcProgressNow(ctx);   // 0.13.0: information only, set after the verdict
+      r.rcProgress = rp.progress;
+      if (rp.line) text.push(rp.line);
       emit(r, text);
       return r.verdict === 'GO' ? 0 : 1;
     } catch (e) {
@@ -1467,6 +1514,7 @@ async function accountsCommand(sub, args) {
     try { const le = await localEntriesStatus(ctx, { signedIn: st.app.signedIn ?? null, live: has('--live') }); if (le) st.localEntries = { entries: le.entries.map((e) => ({ name: e.name, url: e.url, state: e.state, auth: e.auth ?? null })), lines: le.lines, warnings: le.warnings }; } catch { /* a status line, never a failure */ }   // 0.5.22: a dry run, WARN only
     try { st.cliIdentity = identityReport(ctx); } catch { /* a status line, never a failure */ }   // 0.9.4: prefixes and codes only
     const lines = formatStatus(st, { all: has('--all') });
+    { const rp = rcProgressNow(ctx); st.rcProgress = rp.progress; if (rp.line) lines.push(rp.line); }   // 0.13.0: information only
     try {   // 0.5.24: sessions asked to check their connectors after the latest switch
       const sw = newestSwitchMs(ctx.acc);
       if (sw) {
@@ -1620,6 +1668,9 @@ async function accountsCommand(sub, args) {
   // 0.5.10: the live relink by hand for every stale link of the signed-in account (accounts rc-sweep [--before <iso>] [--dry-run] [--json])
   if (sub === 'rc-sweep') return rcSweepCommand(ctx, args);
 
+  // 0.13.0: the trim of bookkeeping rows in very long chats (accounts rc-trim [--dry-run] [--id <id>] [--json])
+  if (sub === 'rc-trim') return rcTrimCommand(ctx, args);
+
   // 0.5.14: scheduled tasks whose connector is not connected on the account the app switched to (accounts connector-check [--since <iso>] [--json] [--dry-run])
   if (sub === 'connector-check') return connectorCheckCommand(ctx, args);
 
@@ -1688,12 +1739,12 @@ async function accountsCommand(sub, args) {
     const i = args.indexOf('--reason');
     // ui (S4): every pass that runs with Claude closed shows a tray icon and balloons (a notification on macOS and Linux); config progressIcon turns it off
     const ui = createProgressUi({ enabled: loadConfig().progressIcon !== false });
-    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false, rcIdentity: () => (platform() === 'win32' ? rcIdentitySettings(loadConfig()) : { enabled: false }) });
+    const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, rcTrim: () => (platform() === 'win32' ? loadConfig().rcTrim : { enabled: false }), cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false, rcIdentity: () => (platform() === 'win32' ? rcIdentitySettings(loadConfig()) : { enabled: false }) });
     log(`accounts waiter: ${out.exit}${out.report ? ` (${out.report.op} ${out.report.ok ? 'ok' : out.report.error ?? out.report.reason ?? 'not ok'})` : ''}`);
     return 0;
   }
 
-  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--no-hold] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
+  console.error('Usage: accounts status [--all] [--remote] [--live] [--json] | answer yes|no | go-live [--yes] [--no-relaunch] [--quit-app] [--json] | ready [--to <acct>] [--live] [--checkpoint] [--no-fix] [--no-hold] [--json] | link [--now] | rectify [--no-remote] | unlink [--when-app-exits] | rollback [--exact] [--dry-run] | rc-restore --if-app-stopped|install-logon-task|uninstall-logon-task | rc-sweep [--before <iso>] [--dry-run] [--json] | rc-trim [--dry-run] [--id <id>] [--json] | rc-repair <id> [--stop-cli | --at-turn-end] | rc-identity [--to <acct>] [--apply] [--days <n>] [--json] | rc-spawn-fix [--dry-run] [--json] | connector-check [--since <iso>] [--dry-run] [--json] [--background] | connectors [--json] [--backfill] | connectors --restore-plan [--to <acct>] [--json] | connector-add-web <name> [--to <acct>] [--json] | connector-add-web --all [--to <acct>] [--json] | cli-profile add <folder> | remove <folder> | list | check [--json] | cli-identity status | capture [--profile <folder>] | align [--dry-run] [--json] | after-switch [--apply] [--session <cliId>] [--done] [--json] | connector-stale [--days <n>] [--all] [--json] | bus-failures [--since <iso>] [--json] | plugins [--json] | plugins mirror [--dry-run] [--json] | plugins restore <plugin> [--account <id>] [--json] | local-entry add <name> <https url> | remove <name> | list | apply [--dry-run] | off | connector-waive <name|url> [--account <acct>] [--reason <text>] | --remove <name|url> [--account <acct>] | --list [--json] | connector-approve [--account <acct>] [--standing] [--org-name <name>] [--provider <name>=<email>] | --list | --remove [--provider <name>]');
   return 2;
 }
 
@@ -1940,6 +1991,22 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
+  if (key === 'rcTrim.enabled') {   // 0.13.0: true = the waiter trims bookkeeping rows of very long chats (off by default)
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config rcTrim.enabled <true|false>'); process.exit(2); }
+    const on = /^(true|1|yes|on)$/i.test(value);
+    saveConfig({ rcTrim: { enabled: on } });
+    log(`config: ${key} -> ${on}`);
+    console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'rcTrim.rows') {
+    const n = Number(value);
+    if (!String(value ?? '').trim() || !Number.isInteger(n) || n < 50000 || n > 99000) { console.error(`"${value}" is not a valid rcTrim.rows: use a whole number from 50000 to 99000.`); process.exit(2); }
+    saveConfig({ rcTrim: { rows: n } });
+    log(`config: ${key} -> ${n}`);
+    console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
   if (key === 'connectorParity.busUrls') {   // config connectorParity.busUrls <https url> [<https url> ...]
     const urls = value.split(/[\s,]+/).filter(Boolean);
     if (!urls.length || !urls.every((u) => /^https:\/\/\S+$/i.test(u))) { console.error('usage: config connectorParity.busUrls <https URL> [<https URL> ...]'); process.exit(2); }
@@ -1970,8 +2037,8 @@ if (cmd === 'config') {
   }
   if (key === 'rcRestore.wakeMax') {
     const n = Number(value);
-    if (!Number.isInteger(n) || n < 1 || n > 50) {
-      console.error(`"${value}" is not a valid rcRestore.wakeMax: use a whole number of sessions from 1 to 50.`);
+    if (!Number.isInteger(n) || n < 1 || n > 60) {
+      console.error(`"${value}" is not a valid rcRestore.wakeMax: use a whole number of sessions from 1 to 60.`);
       process.exit(2);
     }
     saveConfig({ rcRestore: { wakeMax: n } });
@@ -1990,7 +2057,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -2095,7 +2162,7 @@ if (cmd === 'rc-wake') {
     }
     if (settings.enabled && settings.wake && input.session_id && prompt && !prompt.startsWith('/')) {
       // the prompt that claims the restart also clears the stale links of the sessions that have no CLI yet (liveRelink), before the instruction goes out
-      const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000 });
+      const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000, rcIdentity: rcIdentitySettings(loadConfig()) });
       if (d.act) {
         woke = true;
         log(`rc-wake: instruction given to session ${String(input.session_id).slice(0, 8)}${d.relinkOwed ? `; relink owed for ${d.relinkOwed} session(s), the user is asked to quit Claude once from the tray icon` : ''}`);

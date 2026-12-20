@@ -30,14 +30,14 @@ function world() {
 }
 const live = () => { const st = { list: [{ pid: 77, ids: [cli], resume: [cli] }] }; return { listProcs: async () => st.list.map((p) => ({ ...p })), stopPids: (p) => { st.list = st.list.filter((x) => !p.includes(x.pid)); return p; } }; };
 
-test('rc-repair --stop-cli rewrites identity rows once, backs up the original, then appends the clear line', async () => {
+test('rc-repair --stop-cli rewrites identity rows once, backs up the original, then clears the link row in place (0.13.0: nothing is appended)', async () => {
   const w = world(); const before = readFileSync(w.tp, 'utf8');
   const r = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, ...live() });
   assert.equal(r.status, 'cleared'); assert.equal(r.identityRows, 1);
   const now = readFileSync(w.tp, 'utf8').split('\n');
   assert.equal(JSON.parse(now[1]).attachment.organizationUuid, ORG);
   assert.equal(JSON.parse(now[1]).attachment.accountUuid, ME);
-  assert.equal(JSON.parse(now[3]).bridgeSessionId, '');
+  assert.equal(JSON.parse(now[2]).bridgeSessionId, '', '0.13.0: the link row itself became the clear row');
   const root = join(w.acc, 'rc-restore', 'backup');
   const dirs = readdirSync(root); assert.equal(dirs.length, 1);   // one backup only: the rewrite took none
   assert.equal(readFileSync(join(root, dirs[0], `${cli}.jsonl`), 'utf8'), before);
@@ -66,9 +66,9 @@ test('0.9.6 rc-repair --stop-cli deletes history-suppression rows (dry run count
   const r = await rcRepair(w.ctx, { id: cli, projects: w.projects, stopCli: true, ...live() });
   assert.equal(r.status, 'cleared'); assert.equal(r.historySuppressionRows, 2); assert.equal(r.writePath, 'rename');
   const now = readFileSync(w.tp, 'utf8').split('\n');
-  assert.equal(now[0], lines[0]); assert.equal(now[1], lines[3]);
+  assert.equal(now[0], lines[0]); assert.equal(JSON.parse(now[1]).bridgeSessionId, '', '0.13.0: the link row is a clear row, in place');
   assert.ok(!now.some((l) => l.includes('history-suppression')));
-  assert.equal(JSON.parse(now[2]).bridgeSessionId, '');
+  assert.ok(now[2].startsWith('{"type":"custom-title"'), 'the title rows follow');
   const root = join(w.acc, 'rc-restore', 'backup'); const dirs = readdirSync(root);
   assert.equal(readFileSync(join(root, dirs[0], `${cli}.jsonl`), 'utf8'), before);
 });
