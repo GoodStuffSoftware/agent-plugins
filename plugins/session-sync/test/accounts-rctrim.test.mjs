@@ -127,6 +127,14 @@ test('a tampered temp file means no swap, the original untouched, the temp file 
   assert.equal(trimDue(loadTrimState(w.ctx).files[cliOf(6)], 90000, { rows: 85000 }), false, 'not retried until the rules change');
 });
 
+test('a same-size change inside a kept bookkeeping row of the temp file is caught too (no swap)', async () => {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const file = chat(w, 19, orig);
+  const r = await trimOne(w.ctx, one(w, 19, file), seams({ afterRead: (f) => { const t = `${f}.trim-${process.pid}.tmp`; writeFileSync(t, readFileSync(t, 'utf8').replace('"mode":"last"', '"mode":"lost"')); } }));
+  assert.equal(r.status, 'check-failed');
+  assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
+});
+
 test('no write when: the process runs, the list is unknown, the record runs, the file is recent, disk is low or unknown', async () => {
   const w = world(); const orig = render(fixture(), '\n', true, true);
   const file = chat(w, 7, orig);
