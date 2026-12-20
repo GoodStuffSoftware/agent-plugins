@@ -13,7 +13,8 @@ import { existsSync, readFileSync, statSync, openSync, writeSync, closeSync, cop
 import { join, basename } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, loadState } from './state.mjs';
 import { listFolders } from './folders.mjs';
-import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords, eligible } from './rcrestore.mjs';
+import { makeForeign, noLinkRemember } from './rclinks.mjs';
+import { stamp, pruneBackups, defaultProjects, DAY_MS, lastBridgeEntry, appendClearLine, appendTitleRows, accountRecords, eligible, hiddenNext, clearRow } from './rcrestore.mjs';
 import { writeTurnEndRequest, turnEndFile } from './rcrepair.mjs';   // a cycle with rcrepair.mjs: each uses the other only inside functions
 import { readPending, writePending, applyPassToPending, pendingExpired, pendingCount } from './identity-pending.mjs';
 
@@ -70,9 +71,12 @@ function fixRow(o, t) {
 }
 
 /** Scan a transcript Buffer: [{start, end (exclusive of \n), bytes (new row bytes), changes}] for the rows that must change, plus counts. Pure. */
-export function inspectBuffer(buf, t) {
+export const LINK_ROW_LIMIT = 100000;   // measured: over about this many rows the CLI hides the history whatever the link rows say
+const BRIDGE_NEEDLE = Buffer.from('"bridge-session"');
+
+export function inspectBuffer(buf, t, { links = false } = {}) {
   const spans = new Map();
-  for (const nd of NEEDLES) {
+  for (const nd of links ? [...NEEDLES, BRIDGE_NEEDLE] : NEEDLES) {
     let at = buf.indexOf(nd);
     while (at >= 0) {
       const s = buf.lastIndexOf(10, at) + 1;
@@ -81,17 +85,32 @@ export function inspectBuffer(buf, t) {
       at = buf.indexOf(nd, e);
     }
   }
-  const rows = []; let cand = 0; let unparsable = 0; let hs = 0;
+  const rows = []; let cand = 0; let unparsable = 0; let hs = 0; const idRows = [];
   for (const s of [...spans.keys()].sort((x, y) => x - y)) {
     const e = spans.get(s); cand++;
     const cr = e > s && buf[e - 1] === 13;
     let o; try { o = JSON.parse(buf.toString('utf8', s, cr ? e - 1 : e)); } catch { unparsable++; continue; }
+    if (links && o && typeof o === 'object' && o.type === 'bridge-session') {   // only a parsed row of that type: a message that quotes the text is none
+      if (typeof o.bridgeSessionId === 'string' && o.bridgeSessionId) idRows.push({ s, e, cr, o });
+      continue;
+    }
     // 0.9.6: a history-suppression metadata row (no uuid, nothing chains to it) makes the CLI refuse the history backfill: the whole line goes
     if (o && typeof o === 'object' && o.type === 'history-suppression') { hs++; rows.push({ start: s, end: e < buf.length ? e + 1 : e, changes: 0, del: true, bytes: Buffer.alloc(0) }); continue; }
     const changes = fixRow(o, t);
     if (changes) rows.push({ start: s, end: e, changes, bytes: Buffer.from(JSON.stringify(o) + (cr ? '\r' : ''), 'utf8') });
   }
-  return { rows, hs, candidates: cand, unparsable };
+  if (!links) return { rows, hs, candidates: cand, unparsable };
+  // 1.2: every id row becomes the CLI's own clear row (the CLI skips clear rows when it looks for the last link, so appending one never helped)
+  const last = idRows.length ? idRows[idRows.length - 1].o : null;
+  const linkWhy = hiddenNext(last, t);
+  let nl = 0; for (let i = buf.indexOf(10); i >= 0; i = buf.indexOf(10, i + 1)) nl++;
+  const overLimit = nl + (buf.length && buf[buf.length - 1] !== 10 ? 1 : 0) > LINK_ROW_LIMIT;
+  let linkRows = 0;
+  if (idRows.length && (links === 'force' || (linkWhy && !overLimit))) {
+    for (const r of idRows) { rows.push({ start: r.s, end: r.e, changes: 1, link: true, bytes: Buffer.from(clearRow(r.o.sessionId) + (r.cr ? '\r' : ''), 'utf8') }); linkRows++; }
+    rows.sort((x, y) => x.start - y.start);
+  }
+  return { rows, hs, candidates: cand, unparsable, linkRows, linkWhy, overLimit, linkIds: [...new Set(idRows.map((r) => r.o.bridgeSessionId))] };
 }
 
 const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait available */ } };
@@ -130,7 +149,7 @@ export function replaceFile(tmp, file, st0, o = {}) {
       throw Object.assign(new Error(`in-place write failed (${e1?.code ?? 'error'}); target may be truncated; finished copy kept at ${tmp}`), { code: 'in-place-failed', keepTmp: true, tmp });
     }
   }
-  try { utimesSync(file, st0.atime, st0.mtime); } catch { /* best effort */ }
+  try { utimesSync(file, st0.atime, o.mtimeMs != null ? new Date(o.mtimeMs) : st0.mtime); } catch { /* best effort */ }
   void err;
   try { unlinkSync(tmp); } catch { /* best effort */ }
   return 'in-place';
@@ -152,8 +171,11 @@ export function rewriteTranscript(file, t, o = {}) {
   const res = { status: 'unchanged', rows: 0, cli: p8(cli), cliFull: cli };
   let st0; let buf;
   try { st0 = statSync(file); buf = readFileSync(file); } catch (e) { return { ...res, status: 'unreadable', reason: String(e?.code ?? 'read').slice(0, 20) }; }
-  const { rows, hs, unparsable } = inspectBuffer(buf, t);
-  res.rows = rows.length - hs; res.hs = hs; res.unparsable = unparsable;
+  const ins = inspectBuffer(buf, t, { links: o.links ? o.links : false });
+  const { rows, hs, unparsable } = ins;
+  const linkRows = ins.linkRows ?? 0;
+  res.rows = rows.length - hs - linkRows; res.hs = hs; res.unparsable = unparsable;
+  if (o.links) { res.links = linkRows; res.linkWhy = ins.linkWhy; res.overLimit = ins.overLimit; res.linkIds = ins.linkIds; if (!ins.linkIds.length) noLinkRemember(o.ctx, file, st0); }
   if (!rows.length) return res;
   if (!o.apply) return { ...res, status: 'would-change', running: o.live ? o.live.has(cli) : null };
   if (o.live == null) return { ...res, status: 'refused-unknown' };
@@ -165,11 +187,12 @@ export function rewriteTranscript(file, t, o = {}) {
     if (o.backupDir !== null) {
       const dir = o.backupDir ?? accPath(o.ctx, 'rc-restore', 'backup', stamp(o.now ?? o.ctx.now()));
       mkdirSync(dir, { recursive: true });
-      const b = join(dir, `${cli}.identity.jsonl`);
+      const b = join(dir, o.backupName ?? `${cli}.identity.jsonl`);
       copyFileSync(file, b);
       if (statSync(b).size !== st0.size) return { ...res, status: 'error', reason: 'backup-size-mismatch' };
       res.backup = dir;
     }
+    if (linkRows) o.beforeLinks?.(ins.linkIds);   // the caller dates the ids that leave the file (rc-links.json) before they go
     const fd = openSync(tmp, 'w');
     try {
       let pos = 0;
@@ -178,17 +201,19 @@ export function rewriteTranscript(file, t, o = {}) {
     } finally { closeSync(fd); }
     let want = buf.length; for (const r of rows) want += r.bytes.length - (r.end - r.start);
     if (statSync(tmp).size !== want) { unlinkSync(tmp); return { ...res, status: 'error', reason: 'short-write' }; }
-    try { utimesSync(tmp, st0.atime, st0.mtime); } catch { /* best effort */ }
+    // link rows changed: the mtime moves up by at most 2 s. A pull uses `rclone --update`: an equal mtime with a different size could let an older remote copy win.
+    const mt = linkRows ? new Date(Math.min(o.now ?? Date.now(), st0.mtimeMs + 2000)) : st0.mtime;
+    try { utimesSync(tmp, st0.atime, mt); } catch { /* best effort */ }
     o.beforeRename?.();
     const st1 = statSync(file);
     if (st1.size !== st0.size || st1.mtimeMs !== st0.mtimeMs) { unlinkSync(tmp); return { ...res, status: 'aborted', reason: 'file-changed' }; }
     let how;
-    try { how = replaceFile(tmp, file, st0, o); } catch (e) {
+    try { how = replaceFile(tmp, file, st0, linkRows ? { ...o, mtimeMs: mt.getTime() } : o); } catch (e) {
       if (e?.code === 'file-changed') { try { unlinkSync(tmp); } catch { /* none */ } return { ...res, status: 'aborted', reason: 'file-changed' }; }
       throw e;
     }
     res.writePath = how;
-    o.log?.(`rc-identity: ${res.cli}: ${res.rows} row(s) now name ${p8(t.acct)}/${p8(t.org)}${hs ? `, ${hs} history-suppression row(s) removed` : ''} (${how})`);
+    o.log?.(`rc-identity: ${res.cli}: ${res.rows} row(s) now name ${p8(t.acct)}/${p8(t.org)}${hs ? `, ${hs} history-suppression row(s) removed` : ''}${linkRows ? `, ${linkRows} link row(s) cleared (${ins.linkWhy ?? 'forced'})` : ''} (${how})`);
     if (o.ctx && o.backupDir !== null) { try { pruneBackups(o.ctx, o.now ?? o.ctx.now()); } catch { /* best effort */ } }
     return { ...res, status: 'changed' };
   } catch (e) {
@@ -225,13 +250,14 @@ export const ID_RETRY_GAPS_MS = [60000, 300000, 1200000];
 
 export async function identityPass(ctx, o = {}) {
   const t = identityTarget(ctx, o.acct);
-  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, hsRows: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false, pendingAdded: 0, pending: 0 };
+  const out = { ok: false, apply: o.apply === true, target: t ? { acct: p8(t.acct), org: p8(t.org) } : null, files: [], changed: 0, hsRows: 0, linkRows: 0, changedFiles: 0, running: [], failed: 0, gaveUp: 0, deferred: 0, nextRetryAt: null, unknown: false, pendingAdded: 0, pending: 0 };
   if (!t) return { ...out, reason: 'no-target' };
   const now = o.now ?? ctx.now();
   const procs = o.listProcs ? await o.listProcs() : null;
   const live = procs ? new Set(procs.flatMap((p) => p.ids.map(lc))) : null;
   out.unknown = live === null;
   const dir = o.apply ? accPath(ctx, 'rc-restore', 'backup', stamp(now)) : null;
+  const fc = o.apply && o.acct ? makeForeign(ctx, o.acct, { rcLog: o.rcLog }) : null;   // 0.13.0: dates the link ids that leave a file (rc-links.json), flushed once
   const fails = o.failures instanceof Map ? o.failures : new Map();   // file -> {n, until}: a file that keeps failing is tried a few times with growing gaps, then left
   const days = o.days ?? 30;
   let recs = null;
@@ -241,17 +267,17 @@ export async function identityPass(ctx, o = {}) {
     const fl = o.apply ? fails.get(f) : null;
     if (fl && fl.n >= MAX_ID_TRIES) { out.gaveUp++; continue; }
     if (fl && now < fl.until) { out.deferred++; out.nextRetryAt = out.nextRetryAt === null ? fl.until : Math.min(out.nextRetryAt, fl.until); continue; }
-    const r = rewriteTranscript(f, t, { apply: o.apply, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+    const r = rewriteTranscript(f, t, { apply: o.apply, links: 'auto', beforeLinks: fc ? (ids) => ids.forEach((id) => fc.classify(id, f)) : undefined, live, backupDir: dir, ctx, now, log: o.log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
     if (r.status === 'unchanged') { fails.delete(f); settled.push(f); continue; }
-    out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, writePath: r.writePath ?? null, file: f });
-    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.changedFiles++; settled.push(f); }
+    out.files.push({ cli: r.cli, cliFull: r.cliFull, status: r.status, rows: r.rows, hs: r.hs ?? 0, links: r.links ?? 0, writePath: r.writePath ?? null, file: f });
+    if (r.status === 'changed') { out.changed += r.rows; out.hsRows += r.hs ?? 0; out.linkRows += r.links ?? 0; out.changedFiles++; settled.push(f); }
     else if (r.status === 'refused-live' || r.status === 'refused-recent') {
-      out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
+      out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) + (r.links ?? 0) });
       if (o.apply) {
         skipped.push({ file: f, cli: r.cliFull, acct: t.acct, org: t.org });
         // 0.9.10: a live CLI with Remote Control on keeps minting history-suppressed links until its transcript is right: also queue the turn-end repair
         // (stop at turn end, rewrite, clear, title rows), so the fix does not wait for the CLI to exit by itself. Only a CLI that is live, never a recent write.
-        if (r.status === 'refused-live' && o.turnEnd !== false && (r.rows + (r.hs ?? 0)) > 0) {   // only while the file still needs the rewrite
+        if (r.status === 'refused-live' && o.turnEnd !== false && (r.rows + (r.hs ?? 0) + (r.links ?? 0)) > 0) {   // only while the file still needs the rewrite
           try {
             if (!recs) { recs = new Map(); for (const g of accountRecords(ctx, t.acct)) if (g.rec.cliSessionId) recs.set(lc(g.rec.cliSessionId), g.rec); }
             const rec = recs.get(r.cliFull);
@@ -260,7 +286,7 @@ export async function identityPass(ctx, o = {}) {
         }
       }
     }
-    else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) });
+    else if (r.status === 'would-change' && r.running) out.running.push({ cli: r.cli, rows: r.rows + (r.hs ?? 0) + (r.links ?? 0) });
     else if (r.status !== 'would-change') {
       if (r.status === 'error' || r.status === 'aborted' || r.status === 'unreadable') {
         const n = r.damaged ? MAX_ID_TRIES : (fails.get(f)?.n ?? 0) + 1;   // a half-written file is never retried (the finished copy is kept)
@@ -272,6 +298,7 @@ export async function identityPass(ctx, o = {}) {
     }
   }
   out.ok = true;
+  try { fc?.flush(); } catch { /* a cache */ }
   if (o.apply && o.pending !== false) {
     try {
       const cur = readPending(ctx);
@@ -283,6 +310,42 @@ export async function identityPass(ctx, o = {}) {
     try { out.pending = pendingCount(ctx, now); } catch { /* report only */ }   // a dry run records nothing but reports what waits
   }
   return out;
+}
+
+/* ------------------------------------------------------------------ 0.13.0: forget the links (hidden history) */
+
+/** Append the title rows, then put the mtime back to what it was (an append must not make the file look "just written"). Never throws; returns the rows appended. */
+export function settleTitle(file, cli, title) {
+  let st = null; try { st = statSync(file); } catch { return []; }
+  try { return appendTitleRows(file, cli, title); } catch { return []; } finally { try { utimesSync(file, st.atime, st.mtime); } catch { /* best effort */ } }
+}
+
+/**
+ * The one way every path now clears the Remote Control links of a chat: rewrite EVERY id row into a clear row (a clear row is skipped by the CLI when it looks for
+ * the last link, and an id row with a foreign owner or the mark makes it start with the history hidden). Backup first, the file never half-written.
+ * o: {transcript, cliSessionId, title, live (Set, null = unknown: nothing is written), backupDir, quietMs, mode ('auto'|'force'), log, now, beforeLinks, writeSeams, out}
+ * @returns {'cleared'|'cleared-append'|'changed'|'failed'}  cleared: link rows rewritten; cleared-append: the old way (nothing to rewrite, over the row limit,
+ *   unreadable, no identity target); changed: refused or aborted, retried next pass; failed: an error.
+ */
+export function forgetLinks(ctx, acct, o) {
+  const cli = String(o.cliSessionId).toLowerCase();
+  const out = o.out ?? {};
+  if (!o.live || o.live.has(cli)) return 'changed';   // an unknown process list is never "no process"
+  const t = identityTarget(ctx, acct);
+  let r = null;
+  if (t) {
+    r = rewriteTranscript(o.transcript, t, { apply: true, links: o.mode ?? 'auto', live: o.live, backupDir: o.backupDir, backupName: `${cli}.jsonl`, quietMs: o.quietMs, ctx, now: o.now, log: o.log, beforeLinks: o.beforeLinks, ...(o.writeSeams ?? {}) });
+    Object.assign(out, r);
+    if (r.status === 'changed' && r.links > 0) { settleTitle(o.transcript, cli, o.title); return 'cleared'; }
+    if (r.status === 'aborted' || String(r.status).startsWith('refused-')) return 'changed';
+    if (r.status === 'error') return 'failed';
+  }
+  try {
+    if (!r?.backup) { mkdirSync(o.backupDir, { recursive: true }); copyFileSync(o.transcript, join(o.backupDir, `${cli}.jsonl`)); }
+    appendClearLine(o.transcript, cli);
+    appendTitleRows(o.transcript, cli, o.title);
+    return 'cleared-append';
+  } catch (e) { o.log?.(`rc-forget: ${p8(cli)}: not cleared (${e?.message ?? e})`); return 'failed'; }
 }
 
 /* ------------------------------------------------------------------ 0.9.7: serve the pending list */
@@ -317,6 +380,7 @@ export async function servePending(ctx, o = {}) {
   // 0.9.10: a link the CLI minted with noHistoryBackfill took its title from a message, not from the transcript. The identity rows are right now, so
   // clear that link (backup first) and put the title rows in the tail: the next resume mints a link with history and the desktop title. Never throws.
   let titles = null;
+  const titleOf = (cli) => { if (!titles) { titles = new Map(); for (const g of accountRecords(ctx, o.acct)) if (g.rec.cliSessionId) titles.set(lc(g.rec.cliSessionId), g.rec.title ?? ''); } return titles.get(cli); };
   const clearSuppressedLink = (e) => {
     try {
       const b = lastBridgeEntry(e.file);
@@ -325,8 +389,7 @@ export async function servePending(ctx, o = {}) {
       mkdirSync(bdir, { recursive: true });
       copyFileSync(e.file, join(bdir, `${e.cli}.jsonl`));
       appendClearLine(e.file, e.cli);
-      if (!titles) { titles = new Map(); for (const g of accountRecords(ctx, o.acct)) if (g.rec.cliSessionId) titles.set(lc(g.rec.cliSessionId), g.rec.title ?? ''); }
-      appendTitleRows(e.file, e.cli, titles.get(e.cli));
+      appendTitleRows(e.file, e.cli, titleOf(e.cli));
       out.cleared = (out.cleared ?? 0) + 1;
       log?.(`rc-identity pending: ${p8(e.cli)}: cleared suppressed link ${p8(b.bridgeSessionId)}`);
     } catch (err) { log?.(`rc-identity pending: ${p8(e.cli)}: suppressed link not cleared (${err?.message ?? err})`); }
@@ -357,8 +420,10 @@ export async function servePending(ctx, o = {}) {
       if (procsNow === null) { out.unknown = true; out.still++; keep.push(e); continue; }
       for (const p of procsNow) for (const id of p.ids) live.add(lc(id));
       if (live.has(e.cli)) { out.still++; keep.push(e); continue; }
-      const r = rewriteTranscript(e.file, t, { apply: true, live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
-      if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
+      const r = rewriteTranscript(e.file, t, { apply: true, links: 'auto', live, backupDir: dir, ctx, now, log, quietMs: o.quietMs, ...(o.writeSeams ?? {}) });
+      // 0.13.0: a rewrite that cleared the link rows already did what the appended clear line tried; only the titles are left to settle
+      if (r.status === 'changed' && r.links > 0) settleTitle(e.file, e.cli, titleOf(e.cli));
+      else if (r.status === 'changed' || r.status === 'unchanged') clearSuppressedLink(e);
       if (r.status === 'changed') { out.fixed++; drop(e, `fixed after its CLI closed (${r.rows} row(s)${r.hs ? `, ${r.hs} history-suppression row(s) removed` : ''}, ${r.writePath ?? 'rename'})`); continue; }
       if (r.status === 'unchanged') { out.dropped++; drop(e, 'nothing to change, dropped'); continue; }
       if (r.status === 'refused-live' || r.status === 'refused-recent' || r.status === 'aborted') { out.still++; keep.push(e); continue; }   // a CLI or a writer came back: try later

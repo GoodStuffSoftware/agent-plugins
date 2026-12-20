@@ -391,3 +391,60 @@ export function markSuppressedCleared(ctx, cliSessionId, link, atMs) {
   led.suppressedCleared = { ...(led.suppressedCleared && typeof led.suppressedCleared === 'object' ? led.suppressedCleared : {}), [lower(cliSessionId)]: { link, at: new Date(atMs).toISOString() } };
   writeJsonAtomic(ledgerFile(ctx), led);
 }
+
+/* ------------------------------------------------------------------ 0.13.0: a hidden-history clear happens once per chat per sign-in */
+
+/**
+ * `led.linksForgotten[<cliSessionId>] = {at (ISO), signInAt (ms or null), why}`: a clear for `hiddenNext` is allowed once per chat per sign-in (equal signInAt = no).
+ * Reason: a CLI may stamp a healthy new link with an old cached owner; without this guard such a chat would be cleared every pass. The switch-time pass ignores it.
+ */
+export function linksForgottenAllows(ctx, cliSessionId, signInAt) {
+  const e = readLedger(ctx).linksForgotten?.[lower(cliSessionId)];
+  if (!e || typeof e !== 'object') return true;
+  return (Number.isFinite(e.signInAt) ? e.signInAt : null) !== (Number.isFinite(signInAt) ? signInAt : null);
+}
+
+export function markLinksForgotten(ctx, cliSessionId, { atMs, signInAt, why }) {
+  const led = readLedger(ctx);
+  led.linksForgotten = { ...(led.linksForgotten && typeof led.linksForgotten === 'object' ? led.linksForgotten : {}), [lower(cliSessionId)]: { at: new Date(atMs).toISOString(), signInAt: Number.isFinite(signInAt) ? signInAt : null, why } };
+  writeJsonAtomic(ledgerFile(ctx), led);
+}
+
+/* ------------------------------------------------------------------ 0.13.0: files known to hold no link row */
+
+/**
+ * After a rewrite almost every chat has no id row, and finding that out reads the whole file (up to 190 MB; the hook has 30 s). So a file that was read to
+ * the start with no id row is remembered by size and mtime: in memory (first look) and in `accounts/rc-nolink.json` (a hook is a fresh process every time).
+ * A cache: a missing or wrong entry only costs one more scan. Pruned when a file is gone or changed, and capped.
+ */
+const noLinkMem = new Map();   // file -> {size, mtimeMs}
+const noLinkFile = (ctx) => accPath(ctx, 'rc-nolink.json');
+const NO_LINK_MAX = 4000;
+const cliOf = (file) => String(file).replace(/^.*[\\/]/, '').replace(/\.jsonl$/i, '').toLowerCase();
+
+export function noLinkKnown(ctx, file, st) {
+  const m = noLinkMem.get(file);
+  if (m) return m.size === st.size && m.mtimeMs === st.mtimeMs;
+  if (!ctx?.acc) return false;
+  const e = readJson(noLinkFile(ctx), null)?.files?.[cliOf(file)];
+  if (e && e.size === st.size && e.mtimeMs === st.mtimeMs) { noLinkMem.set(file, { size: st.size, mtimeMs: st.mtimeMs }); return true; }
+  return false;
+}
+
+export function noLinkRemember(ctx, file, st) {
+  noLinkMem.set(file, { size: st.size, mtimeMs: st.mtimeMs });
+  if (!ctx?.acc) return;
+  try {
+    const cur = readJson(noLinkFile(ctx), null);
+    let files = cur && typeof cur.files === 'object' && cur.files ? cur.files : {};
+    const k = cliOf(file);
+    if (files[k]?.size === st.size && files[k]?.mtimeMs === st.mtimeMs) return;
+    files = { ...files, [k]: { size: st.size, mtimeMs: st.mtimeMs } };
+    const keys = Object.keys(files);
+    if (keys.length > NO_LINK_MAX) for (const x of keys.slice(0, keys.length - NO_LINK_MAX)) delete files[x];
+    writeJsonAtomic(noLinkFile(ctx), { v: 1, files });
+  } catch { /* a cache */ }
+}
+
+/** Test seam: forget the in-memory half (a fresh process). */
+export const noLinkResetMemory = () => noLinkMem.clear();

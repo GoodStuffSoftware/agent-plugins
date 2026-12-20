@@ -32,8 +32,8 @@ import { RC_DEFAULTS, rcSettings } from '../config.mjs';
 import { accPath, readJson, writeJsonAtomic, detectFormat, serializeJson, withAccountsLock, refreshRecordedIdentity, takeIdentity } from './state.mjs';
 import { listFolders, RECORD } from './folders.mjs';
 import { lockfilePresent, lockStartedAtMs, readSignedIn, appState } from './appstate.mjs';
-import { makeForeign, suppressedClearedEntry, markSuppressedCleared } from './rclinks.mjs';
-import { identityTarget, rewriteTranscript } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
+import { makeForeign, suppressedClearedEntry, markSuppressedCleared, noLinkKnown, noLinkRemember, linksForgottenAllows, markLinksForgotten } from './rclinks.mjs';
+import { identityTarget, rewriteTranscript, forgetLinks, settleTitle } from './transcript-identity.mjs';   // a cycle with transcript-identity.mjs: each uses the other only inside functions
 import { liveCliIds } from './proc.mjs';
 import { appLogDir } from './connsets.mjs';
 import { spawnFixCore, spawnFixMode, spawnPlan, spawnFixStep } from './rcspawn.mjs';
@@ -139,6 +139,31 @@ export function lastBridgeEntry(file) {
   let found = null;
   scanBridgeEntries(file, (o) => { found = o; return true; });
   return found;
+}
+
+/** The CLI's own clear row (what its `clearBridgeSession` writes); one text for the append and the rewrite. */
+export const clearRow = (cliSessionId) => `{"type":"bridge-session","sessionId":"${cliSessionId}","bridgeSessionId":"","lastSequenceNum":0}`;
+
+/** The last bridge-session row WITH an id (clear rows are skipped, as the CLI skips them), or null. A file known to have none is not scanned again (size+mtime, rclinks noLink*). */
+export function lastLinkedEntry(file, o = {}) {
+  let st; try { st = statSync(file); } catch { return null; }
+  if (noLinkKnown(o.ctx, file, st)) return null;
+  let found = null;
+  scanBridgeEntries(file, (e) => { if (typeof e.bridgeSessionId === 'string' && e.bridgeSessionId) { found = e; return true; } return false; });
+  if (!found) { try { const st2 = statSync(file); if (st2.size === st.size && st2.mtimeMs === st.mtimeMs) noLinkRemember(o.ctx, file, st); } catch { /* gone */ } }
+  return found;
+}
+
+/**
+ * Would the CLI start the next link of this chat with the history hidden? entry = the last row with an id, t = identityTarget. 'mark' (noHistoryBackfill),
+ * 'no-owner', 'foreign-owner', or null. Pure. The owner is read only here (relinkReason never uses it to date a link).
+ */
+export function hiddenNext(entry, t) {
+  if (!entry?.bridgeSessionId || !t) return null;
+  if (entry.noHistoryBackfill === true) return 'mark';
+  if (!entry.ownerAccountUuid || !entry.ownerOrganizationUuid) return 'no-owner';
+  if (lc(entry.ownerAccountUuid) !== t.acct || lc(entry.ownerOrganizationUuid) !== t.org) return 'foreign-owner';
+  return null;
 }
 
 const SUPPRESSION_MARK = Buffer.from('"type":"history-suppression"');
@@ -353,7 +378,7 @@ export function appendClearLine(file, cliSessionId) {
   } finally { closeSync(fd); }
   const nl = tail.includes('\r\n') ? '\r\n' : '\n';
   const endsNl = size === 0 || tail.endsWith('\n');
-  const line = `{"type":"bridge-session","sessionId":"${cliSessionId}","bridgeSessionId":"","lastSequenceNum":0}`;
+  const line = clearRow(cliSessionId);
   appendFileSync(file, (endsNl ? '' : nl) + line + nl);
   return line;
 }
