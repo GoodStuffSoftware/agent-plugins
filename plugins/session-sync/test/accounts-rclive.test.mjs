@@ -15,7 +15,7 @@ import {
 import { switchHistory, readLedger, recordSwitch, parseIdentityLog, firstSeenOfLink, acctAt, ledgerFile, switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { parseCliIds, liveCliIds } from '../lib/accounts/proc.mjs';
 
-// the shape of the machine this was found on: the app is signed in as ME, every link carries the OLD account's owner stamp
+// the shape of the machine this was found on: the app is signed in as ME. 0.13.0: a healthy link carries the loaded account's owner and org (session() default); a link stamped with another owner is a hidden-history link (hiddenNext)
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const OLD = '00000000-0000-4000-8000-0000000000a2';
 const ORG = uuid('f', 1);
@@ -23,6 +23,8 @@ const SWITCH = Date.parse('2026-11-16T18:21:47Z');
 const NOW = Date.parse('2026-11-18T15:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
 const CLEAR = (cli) => `{"type":"bridge-session","sessionId":"${cli}","bridgeSessionId":"","lastSequenceNum":0}`;
+// 0.13.0: a relink rewrites the file in place, every bridge-session row that names a link becomes a clear row (the history is shown again), nothing is appended
+const inPlaceClear = (s) => s.replace(/\{"type":"bridge-session","sessionId":"([^"]+)","bridgeSessionId":"[^"]+"[^\r\n]*\}/g, (_m, id) => CLEAR(id));
 const noTitle = (s) => s.replace(/\{"type":"(?:custom-title|agent-name)"[^\n]*?\}\r?\n/g, "");   // 0.9.10: a clear line is followed by the title rows
 
 function world({ history = true } = {}) {
@@ -47,10 +49,10 @@ const tpOf = (w, n) => join(w.projects, keyOf(n), `${cli(n)}.jsonl`);
  * A session whose transcript was first linked at `at` (ISO) and ends with `link`: user and assistant lines carry a timestamp, the
  * bridge-session line (written once, then repeated before the tail) carries none, as in a real transcript.
  */
-function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-17T06:10:00.000Z', rec = {}, ageMs = 3600_000, eol = '\n', trailing = true, laterMs = 60_000 } = {}) {
+function session(w, n, { link = 'cse_a', nhb = false, at = '2026-11-17T06:10:00.000Z', rec = {}, ageMs = 3600_000, eol = '\n', trailing = true, laterMs = 60_000, owner = ME, org = ORG } = {}) {
   putRecord(w.folder.path, n, { lastActivityAt: iso(NOW - ageMs), title: `Session ${n}`, remoteControlUserEnabled: true, bridgeSessionIds: [`session_${n}`], ...rec });
   mkdirSync(join(w.projects, keyOf(n)), { recursive: true });
-  const bridge = JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: link, lastSequenceNum: 7, ownerAccountUuid: OLD, ownerOrganizationUuid: ORG, ...(nhb ? { noHistoryBackfill: true } : {}) });
+  const bridge = JSON.stringify({ type: 'bridge-session', sessionId: cli(n), bridgeSessionId: link, lastSequenceNum: 7, ...(owner ? { ownerAccountUuid: owner } : {}), ...(org ? { ownerOrganizationUuid: org } : {}), ...(nhb ? { noHistoryBackfill: true } : {}) });
   const dated = Number.isFinite(Date.parse(at));     // an undated transcript has no timestamp tokens at all
   const lines = [
     JSON.stringify({ type: 'user', ...(dated ? { timestamp: at } : {}), message: 'hello' }),
@@ -177,14 +179,14 @@ test('L8 an idle session with a noHistoryBackfill link and no CLI: the clear lin
   assert.equal(r.cleared.length, 1);
   assert.equal(r.cleared[0].why, 'noHistoryBackfill');
   const after = readFileSync(tp, 'utf8');
-  assert.ok(after.startsWith(before));
-  assert.equal(noTitle(after.slice(before.length)), `${CLEAR(cli(1))}\n`);
+  assert.equal(noTitle(after), inPlaceClear(before), 'in place: every link row is a clear row, nothing is appended');
   assert.equal(lastBridgeEntry(tp).bridgeSessionId, '');
   const dirs = readdirSync(join(w.acc, 'rc-restore', 'backup'));
   assert.equal(dirs.length, 1);
   assert.equal(readFileSync(join(w.acc, 'rc-restore', 'backup', dirs[0], `${cli(1)}.jsonl`), 'utf8'), before);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0], /^rc-live: cleared 1 \(.{8}\), skipped live 0, quiet 0, raced 0$/);
+  const live = logs.filter((l) => l.startsWith('rc-live:'));
+  assert.equal(live.length, 1);
+  assert.match(live[0], /^rc-live: cleared 1 \(.{8}\), skipped live 0, quiet 0, raced 0$/);
   // idempotent: the link is cleared now
   assert.equal((await pass(w)).candidates, 0);
   assert.equal(readFileSync(tp, 'utf8'), after);
@@ -256,8 +258,8 @@ test('L14 the race: a CLI that appears between the checks is logged as raced; th
   assert.equal(calls, 3, 'the list, the list again right before the write, the list once more after it');
   assert.equal(r.raced, 1);
   assert.equal(r.cleared.length, 1);
-  assert.match(logs[0], /raced 1/);
-  assert.equal(noTitle(readFileSync(tp, "utf8")), `${before}${CLEAR(cli(1))}\n`);
+  assert.ok(logs.some((l) => /raced 1/.test(l)));
+  assert.equal(noTitle(readFileSync(tp, "utf8")), inPlaceClear(before));
   // a CLI that shows up between the first list and the write is skipped, nothing is written
   const w2 = world();
   const tp2 = session(w2, 1, { link: 'cse_nhb', nhb: true });
@@ -275,8 +277,8 @@ test('L15 a transcript with no final newline gets one first; CRLF files keep CRL
   const b = session(w, 2, { link: 'cse_nhb2', nhb: true, eol: '\r\n' });
   const beforeA = readFileSync(a, 'utf8'); const beforeB = readFileSync(b, 'utf8');
   await pass(w);
-  assert.equal(noTitle(readFileSync(a, "utf8")), `${beforeA}\n${CLEAR(cli(1))}\n`);
-  assert.equal(noTitle(readFileSync(b, "utf8")), `${beforeB}${CLEAR(cli(2))}\r\n`);
+  assert.equal(noTitle(readFileSync(a, "utf8")), inPlaceClear(beforeA).replace(/\n?$/, '\n'), 'a missing final newline is added');
+  assert.equal(noTitle(readFileSync(b, "utf8")), inPlaceClear(beforeB), 'CRLF stays CRLF (in-place clear rows keep the line ends)');
 });
 
 test('L16 off: liveRelink off or rcRestore off is a no-op (a dry run still runs); archived, cloud and scheduled-free records are left out', async () => {
