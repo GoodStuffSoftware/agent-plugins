@@ -17,6 +17,7 @@ import { addWatch, writeRegistry, readRegistry } from '../lib/home/comments.mjs'
 import { saveConfig, CONFIG_FILE } from '../lib/config.mjs';
 import { makeRoot, addFolder, putRecord, uuid } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
+import { parseTree } from '../lib/accounts/rcbusy.mjs';
 
 after(cleanupWorlds);
 const roots = [];
@@ -356,4 +357,55 @@ test('plugin-updated: when the seen-list cannot be written the waiter keeps wait
   const copy = { kind: 'cache', path: CACHE_COPY, version: '0.12.0' };
   const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '600', '--max-min', '120'], { deps: { selfVersion: '0.11.0', installed: () => [copy] } });
   assert.deepEqual(r.line, { reason: 'timeout' }, 'no plugin-updated exit');
+});
+
+/* ---------------------------------------------------------------- 0.13.0 review W1: a waiter does not outlive the Claude process it was started from */
+
+const tree = (...rows) => parseTree([[10, 1, 'claude.exe', `claude.exe --resume ${SID}`], [11, 10, 'bash.exe', 'bash -c "source shell-snapshots/s.sh"'], [4242, 11, 'node.exe', 'node cli.mjs home wait'], [30, 1, 'explorer.exe', 'explorer'], ...rows]
+  .map(([pid, ppid, name, cmd]) => `P\t${pid}\t${ppid}\t${name}\t${cmd}`).join('\n') + '\nok-end\n');
+/** deps for a waiter that is node pid 4242 below claude pid 10; `st.alive` is the pid's state, `st.checked` the pids asked about. */
+const orphanDeps = (st, t = tree()) => ({ pid: 4242, listTree: async () => t, alive: (pid) => { st.checked.push(pid); return st.alive; } });
+
+test('W1 the waiter ends when the claude process it was started from is gone: heartbeat removed, nothing consumed, the exit says cli-gone', async () => {
+  const w = world(); const st = { alive: true, checked: [] };
+  // two polls with the process alive, then it is stopped (an account switch, a repair)
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { ...orphanDeps(st), sleep: async (ms) => { w.clock.advance(ms); if (w.clock.now > 1_800_000_000_000 + 100_000) st.alive = false; } } });
+  assert.equal(r.code, 0); assert.deepEqual(r.line, { reason: 'cli-gone' });
+  assert.equal(readAlive(w.ctx), null, 'the heartbeat is removed (home show no longer says "waiter running")');
+  assert.ok(st.checked.length >= 2 && st.checked.every((p) => p === 10), 'it asked about the claude pid, each poll');
+  assert.equal(existsSync(join(w.acc, 'home-alive.json')), false);
+  assert.equal(existsSync(join(w.acc, 'home-wait.lock')) || existsSync(join(w.acc, 'home-wait.lock.json')), false, 'the wait lock is released, so the next waiter starts');
+});
+
+test('W1b when the process is already gone with an item waiting, nothing is acknowledged or consumed: no `new` exit, no last-new mark, no relay claim, the ack list untouched', async () => {
+  const w = world(); w.putGoLive();
+  const st = { alive: true, checked: [] };
+  const ackBefore = JSON.stringify(readAck(w.ctx));
+  // gone before the first poll's work (the check is the first step, before --ack and each poll)
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60', '--ack', 'all'], { deps: { ...orphanDeps(st), alive: (pid) => { st.checked.push(pid); return st.checked.length < 1; } } });
+  assert.deepEqual(r.line, { reason: 'cli-gone' }, r.text);
+  assert.equal(readAlive(w.ctx), null);
+  assert.equal(JSON.stringify(readAck(w.ctx)), ackBefore, 'nothing acknowledged');
+  assert.equal(existsSync(join(w.acc, 'home-wait.json')), false, 'no last-new mark: the item set is still owed to the next waiter');
+});
+
+test('W1c a live process leaves the waiter as it was; a process that cannot be found (no listing, no claude above it, not in the listing) behaves as today', async () => {
+  for (const [what, deps] of [
+    ['alive', orphanDeps({ alive: true, checked: [] })],
+    ['no listing', { pid: 4242, listTree: async () => null, alive: () => assert.fail('nothing to ask about') }],
+    ['listing throws', { pid: 4242, listTree: async () => { throw new Error('boom'); }, alive: () => assert.fail('nothing to ask about') }],
+    ['no claude above', { pid: 4242, listTree: async () => tree([4243, 30, 'node.exe', 'node other']), alive: () => assert.fail('nothing to ask about'), ...{ pid: 4243 } }],
+    ['own pid not listed', { pid: 5555, listTree: async () => tree(), alive: () => assert.fail('nothing to ask about') }],
+  ]) {
+    const w = world();
+    const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { ...deps, lifeMs: 3 * 3600 * 1000 } });
+    assert.deepEqual(r.line, { reason: 'timeout', why: 'life-cap' }, what);
+  }
+});
+
+test('W1d a test run never lists the real processes on its own: without an injected listing nothing is looked up (the sandbox preload sets SESSION_SYNC_TEST_SANDBOX)', async () => {
+  assert.ok(process.env.SESSION_SYNC_TEST_SANDBOX, 'the preload ran');
+  const w = world();
+  const r = await runHome(w, 'wait', ['--session', SID, '--poll-sec', '60'], { deps: { alive: () => assert.fail('no claude process was looked up'), lifeMs: 3600 * 1000 } });
+  assert.deepEqual(r.line, { reason: 'timeout', why: 'life-cap' });
 });

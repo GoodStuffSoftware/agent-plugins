@@ -30,6 +30,7 @@ import { takeConnectorReport } from '../accounts/connectors.mjs';
 import { takeLocalEntryNotice } from '../accounts/localentries.mjs';
 import { collectItems, fingerprint, ITEM_ACTIONS } from './items.mjs';
 import { pendingLinks } from '../accounts/cliprofiles.mjs';
+import { listTreeReal, claudeAncestor } from '../accounts/rcbusy.mjs';
 import { routeFor, homeLive, homeRunning, aliveWindowMs, MAX_POLL_SEC } from './route.mjs';
 import { SID_RE, readHome, writeHome, clearHome, readAck, writeAck, readAlive, writeAlive, clearAlive, readReports, writeReport, readLastNew, writeLastNew, clearLastNew, readUpdateSeen, writeUpdateSeen, claimRelay, acquireWaitLock, touchWaitLock, releaseWaitLock } from './state.mjs';
 
@@ -236,6 +237,15 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
     const wantCheck = has('--check');
     const started = now();
     const announced = new Set();   // plugin-updated keys this waiter has handled (in-process: survives a failing state write)
+    // 0.13.0 (review W1): the Claude process this waiter was started from, found once now (listTreeReal gives the parents). When that process is stopped (an account switch, a repair) the waiter
+    // would live on as an orphan: its exit reaches nobody, `home show` says 'waiter running', and the next `home wait` of the chat ends 'already-running'. So each poll checks that the pid still
+    // exists and, when it is gone, removes the heartbeat and exits without acknowledging or consuming anything. Not found (no listing, not Windows, no claude above this process): as before.
+    // A test run (the sandbox preload sets SESSION_SYNC_TEST_SANDBOX, children inherit it) never lists the real processes unless it injects deps.listTree.
+    const selfPid = deps.pid ?? process.pid;
+    const isAlive = deps.alive ?? ((pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } });
+    let parentPid = null;
+    try { const lt = deps.listTree ?? (process.env.SESSION_SYNC_TEST_SANDBOX ? null : () => listTreeReal()); const tree = lt ? await lt() : null; parentPid = tree ? claudeAncestor(tree, selfPid) : null; } catch { parentPid = null; }
+    const parentGone = () => { if (parentPid === null) return false; try { return !isAlive(parentPid); } catch { return false; } };
     // already-running: the heartbeat belongs to the other waiter (clearAlive is pid-guarded too, but this exit never touches it)
     const finish = (obj) => { if (obj.reason !== 'already-running') clearAlive(ctx); log(`home wait: exit ${obj.reason}${obj.why ? ` (${obj.why})` : ''}`); out(JSON.stringify(obj)); return 0; };
     // config.json is read again whenever it changed (a stat per poll), so `comments.relay false`, `comments.batchAheadMin 0` and the like reach a waiter that lives for days
@@ -248,6 +258,7 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
       cfgSeen = st;
       try { cfg = (deps.loadConfig ?? loadConfig)(); log('home wait: config changed, reloaded'); } catch (e) { log(`home wait: config reload failed: ${e?.message || e}`); }   // the old settings stay
     };
+    if (parentGone()) return finish({ reason: 'cli-gone' });
     // --ack before the first poll, whatever the waiter then does (also when it exits already-running): the keys the home handled in its last wake, or `all`.
     // Only in the home: a session that is not the home (it exits `moved` below) must not acknowledge the home's items.
     if (has('--ack') && readHome(ctx)?.cliSessionId === sid) {
@@ -262,6 +273,7 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
     let locked = false;
     try {
       for (let first = true; ; first = false) {
+        if (parentGone()) return finish({ reason: 'cli-gone' });   // the chat's Claude process is gone: nobody hears this exit; nothing is acknowledged or consumed
         try {
           // the home first (a waiter of a session that is not the home never touches the real heartbeat), then another live waiter
           const home = readHome(ctx);
@@ -285,6 +297,7 @@ export async function homeCommand(sub, args, { ctx, cfg: cfg0, log = () => {}, o
             const last = readLastNew(ctx);
             const age = last ? now() - last.at : Infinity;
             if (!last || (last.fp !== fp && (age < 0 || age >= gapMs))) {
+              if (parentGone()) return finish({ reason: 'cli-gone' });   // it ended during this poll: the set stays for the next waiter
               writeLastNew(ctx, fp, now());
               claimRelay(ctx, fp);   // the home is handling this set: no other session relays it
               let check = null;
