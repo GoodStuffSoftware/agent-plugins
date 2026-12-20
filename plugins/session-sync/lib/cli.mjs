@@ -30,7 +30,7 @@
 
 import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
 import { gate, recordOwner, adoptClaim, releaseClaim, markDone, READ_MAX_MS } from './remote-check.mjs';
-import { notify, ensureSender, configureNotify } from './notify.mjs';
+import { notify, configureNotify } from './notify.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
@@ -86,14 +86,13 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
 const CFG = loadConfig();
-configureNotify({ senderName: CFG.senderName });
+configureNotify({ alertSender: CFG.alertSender, alertApp: CFG.alertApp });
 const REMOTE = CFG.remote;
 const STATE_DIR = join(homedir(), '.claude', 'session-sync');
 const LOG = join(STATE_DIR, 'sync.log');
 const LAST_PULL = join(STATE_DIR, 'last-pull.txt');
 const LAST_PUSH = join(STATE_DIR, 'last-push.txt');
 const SETUP_NAGGED = join(STATE_DIR, 'setup-reminded.txt');
-const SENDER_REGISTERED = join(STATE_DIR, 'sender-registered.txt');
 const LOCK_FILE = join(STATE_DIR, 'sync.lock');
 const DEFER_FILE = join(STATE_DIR, 'deferred-push.json');
 const DEBOUNCE_MS = Math.max(0, Number(CFG.debounceMinutes) || 0) * 60000;
@@ -261,24 +260,6 @@ function spawnDetachedSelf(args) {
   return child.pid;
 }
 
-/**
- * "Claude Session Sync" toasts instead of "Windows PowerShell": a real-registry write via winalert.mjs,
- * no admin, idempotent (checked-and-skipped after the first successful run).
- * Best-effort: a failure here must never block or fail a sync.
- */
-function ensureWindowsSenderRegistered() {
-  if (platform() !== 'win32') return;
-  try {
-    const r = ensureSender({
-      stateDir: STATE_DIR, markerFile: SENDER_REGISTERED, name: CFG.senderName,
-      iconSetting: CFG.senderIcon, defaultIcon: join(dirname(process.argv[1]), '..', 'assets', 'icon.ico'),
-    });
-    // The marker records what was registered (id, name, icon) and whether it read back from the REAL registry (notify.mjs).
-    if (r.action === 'registered') log(`alerts: registered "${CFG.senderName}" in the real registry${r.reason ? ' ' + r.reason : ''}`);
-    else if (r.action === 'failed') log(`alerts: registering the sender failed (${r.reason}); alerts go out as PowerShell with the name in front`);
-  } catch { /* alerts still work, just under PowerShell's name - never worth failing a sync over */ }
-}
-
 const cmd = process.argv[2] || 'status';
 const strict = process.argv.includes('--strict');
 const quiet = process.argv.includes('--quiet') || CFG.notifications === false;
@@ -303,7 +284,7 @@ function remindSetupOnce(reason, missing) {
     notify(
       'Claude conversations are NOT syncing',
       `${reason} Steps to fix: ${instructionsPath} — or run /session-sync:setup in Claude.`,
-      { persist: true, urgent: true, tag: 'session-sync-setup' },
+      { persist: true, tag: 'session-sync-setup' },
     );
     log(`wrote setup instructions to ${instructionsPath}`);
   } catch {}
@@ -444,7 +425,7 @@ function accountsToast(title, body, { needsUser = false } = {}) {
 /** The connector alert toast: honours `notifications` (not `notifyMode`: a failure alert is never a "done" toast). */
 function connectorToast(title, body) {
   if (CFG.notifications === false) return;
-  notify(title, body, { persist: true, urgent: true, tag: 'connectors' });
+  notify(title, body, { persist: true, tag: 'connectors' });
 }
 
 function stampRecent(file, ms, now = Date.now()) {
@@ -1788,20 +1769,19 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, notifyMode: value, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'senderName') {
+  if (key === 'alertApp') {
     const v = String(value).trim();
-    if (!v || v.length > 100) { console.error('senderName must be 1 to 100 characters: the name Windows alerts show.'); process.exit(2); }
-    saveConfig({ senderName: v });
-    log(`config: senderName -> ${v}`);
-    console.log(JSON.stringify({ ok: true, senderName: v, configFile: CONFIG_FILE }, null, 2));
+    if (!v || v.length > 100) { console.error('alertApp must be 1 to 100 characters: the app name passed to the shared alert sender.'); process.exit(2); }
+    saveConfig({ alertApp: v });
+    log(`config: alertApp -> ${v}`);
+    console.log(JSON.stringify({ ok: true, alertApp: v, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'senderIcon') {
-    const v = String(value).trim();   // blank = the plugin's own icon
-    if (v && !existsSync(v)) { console.error(`senderIcon: no file at "${v}". Give the path of an .ico or .png file, or "" for the plugin's own icon.`); process.exit(2); }
-    saveConfig({ senderIcon: v });
-    log(`config: senderIcon -> ${v || '(plugin icon)'}`);
-    console.log(JSON.stringify({ ok: true, senderIcon: v, configFile: CONFIG_FILE }, null, 2));
+  if (key === 'alertSender') {
+    const v = String(value).trim();   // a PowerShell script file; blank = the default location
+    saveConfig({ alertSender: v });
+    log(`config: alertSender -> ${v || '(default)'}`);
+    console.log(JSON.stringify({ ok: true, alertSender: v, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
   if (key === 'backupAlertHours') {
@@ -2083,7 +2063,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, senderName, senderIcon, backupAlertHours, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, alertSender, alertApp, backupAlertHours, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -2280,7 +2260,6 @@ if (cmd === 'push' || cmd === 'pull' || cmd === 'auto-pull') {
   if (!p.remoteConfigured) { remindSetupOnce(`No rclone remote matching "${REMOTE}".`, 'remote'); process.exit(0); }
   // Configured again after a lapse — allow a future reminder.
   try { if (existsSync(SETUP_NAGGED)) unlinkSync(SETUP_NAGGED); } catch {}
-  ensureWindowsSenderRegistered();
 }
 
 try {

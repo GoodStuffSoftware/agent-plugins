@@ -230,9 +230,10 @@ export const DEFAULTS = Object.freeze({
   // Failures, the pull "please wait" warning, and conflict notices are NEVER
   // gated by this — see notify.mjs's own doc comment on `persist`.
   notifyMode: 'first-run',
-  // Windows alerts: the name they show and the icon file (blank = the plugin's own icon). Registered with Windows once; a change registers again.
-  senderName: 'Claude Session Sync',
-  senderIcon: '',
+  // Windows alerts go through the user's ONE shared alert sender script, not through session-sync.
+  // alertSender: the script file; alertApp: the app name it is called with (the shared tools own the name and the look).
+  alertSender: join(homedir(), '.claude', 'tools', 'tell-me-when-alert.ps1'),
+  alertApp: 'Session Sync',
   // A failed backup alerts only when no push has succeeded for this many hours (1 to 720), then at most once a day until one does.
   backupAlertHours: 24,
   // Minimum minutes between two successful pushes, independent of the sync
@@ -403,8 +404,8 @@ export function describeConfig(cfg = loadConfig()) {
     enabled: cfg.enabled !== false,
     notifications: cfg.notifications !== false,
     notifyMode: cfg.notifyMode || DEFAULTS.notifyMode,
-    senderName: cfg.senderName || DEFAULTS.senderName,
-    senderIcon: cfg.senderIcon || '',
+    alertSender: cfg.alertSender || DEFAULTS.alertSender,
+    alertApp: cfg.alertApp || DEFAULTS.alertApp,
     backupAlertHours: cfg.backupAlertHours ?? DEFAULTS.backupAlertHours,
     debounceMinutes: Number.isFinite(cfg.debounceMinutes) ? cfg.debounceMinutes : DEFAULTS.debounceMinutes,
     remoteCheckMinutes: remoteCheckMinutes(cfg.remoteCheckMinutes),

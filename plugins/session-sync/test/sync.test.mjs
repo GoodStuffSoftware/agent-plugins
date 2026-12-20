@@ -158,8 +158,7 @@ test('a failed push alerts only after backupAlertHours without a good push, not 
     const badMap = [{ local: localSrc, remote: bad, excludes: [], label: '~/.claude' }];
     const healthFile = join(root, 'health.json');
     const alerts = [];
-    const notifyFn = (title, _b, opts) => { alerts.push(title); urgentFlags.push(opts.urgent); };
-    const urgentFlags = [];
+    const notifyFn = (title) => { alerts.push(title); };
     const T0 = Date.parse('2026-12-01T00:00:00Z');
     let t = T0;
     const o = { map: badMap, manifestFile, healthFile, seedFile: join(root, 'none.txt'), notifyFn, now: () => t, backupAlertAfterHours: 24 };
@@ -171,7 +170,6 @@ test('a failed push alerts only after backupAlertHours without a good push, not 
     t = T0 + 25 * 3600000;
     assert.equal((await push(bad, o)).alerted, true);
     assert.equal(alerts.length, 1);
-    assert.deepEqual(urgentFlags, [true], 'the backup alert is urgent');
     t = T0 + 26 * 3600000;
     await push(bad, o);
     assert.equal(alerts.length, 1, 'at most one a day');
