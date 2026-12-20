@@ -226,9 +226,15 @@ export const DEFAULTS = Object.freeze({
   //                 toasts once, ever, to confirm the plugin is alive, then
   //                 go quiet. DEFAULT.
   //   'failures'  — routine toasts never show; only failures and conflicts do.
+  //   'needs-you' — only alerts you must act on: no routine toasts and no "please wait" one either.
   // Failures, the pull "please wait" warning, and conflict notices are NEVER
   // gated by this — see notify.mjs's own doc comment on `persist`.
   notifyMode: 'first-run',
+  // Windows alerts: the name they show and the icon file (blank = the plugin's own icon). Registered with Windows once; a change registers again.
+  senderName: 'Claude Session Sync',
+  senderIcon: '',
+  // A failed backup alerts only when no push has succeeded for this many hours (1 to 720), then at most once a day until one does.
+  backupAlertHours: 24,
   // Minimum minutes between two successful pushes, independent of the sync
   // lock. The lock only stops two pushes running AT ONCE; on its own, a hook
   // that fires seconds after the last one finished gets a fresh lock instantly
@@ -397,6 +403,9 @@ export function describeConfig(cfg = loadConfig()) {
     enabled: cfg.enabled !== false,
     notifications: cfg.notifications !== false,
     notifyMode: cfg.notifyMode || DEFAULTS.notifyMode,
+    senderName: cfg.senderName || DEFAULTS.senderName,
+    senderIcon: cfg.senderIcon || '',
+    backupAlertHours: cfg.backupAlertHours ?? DEFAULTS.backupAlertHours,
     debounceMinutes: Number.isFinite(cfg.debounceMinutes) ? cfg.debounceMinutes : DEFAULTS.debounceMinutes,
     remoteCheckMinutes: remoteCheckMinutes(cfg.remoteCheckMinutes),
     accountLink: cfg.accountLink || DEFAULTS.accountLink,

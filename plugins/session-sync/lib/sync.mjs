@@ -20,6 +20,7 @@ import { planIncremental, commitManifest, loadManifest } from './manifest.mjs';
 import { classifyReplacement, lostCount } from './transcript.mjs';
 import { runRclone, copyFlags, findRclone, findRcloneConf, hasRemote, isLocalRemote, parseRcloneLog, formatRcloneLine, classifyCopyErrors } from './rclone.mjs';
 import { notify } from './notify.mjs';
+import { recordPushOutcome, backupAlertHours } from './backup-alert.mjs';
 import { makeCtx, loadState, accPath, readJson, journalRead, ACC } from './accounts/state.mjs';
 import { listFolders, groupOf, homeOf, RECORD, TOMB, UUID, OURTMP } from './accounts/folders.mjs';
 
@@ -30,12 +31,18 @@ const FIRST_SUCCESS_MARKER = join(homedir(), '.claude', 'session-sync', '.first-
 // The files the last push could not copy because they were changing under it.
 // Informational only (the manifest is what makes the next pass retry them).
 const DEFERRED_FILES = join(homedir(), '.claude', 'session-sync', 'deferred-files.json');
+// Push outcomes, for the rule that decides when a failed backup is worth an alert (backup-alert.mjs).
+const BACKUP_HEALTH_FILE = join(homedir(), '.claude', 'session-sync', 'backup-health.json');
+const LAST_PUSH_FILE = join(homedir(), '.claude', 'session-sync', 'last-push.txt');
 
 /**
  * Gate a ROUTINE (non-failure) toast behind `notifyMode`.
  *   'all'       — always show it (legacy behaviour, still the default for
  *                 direct callers of push()/pull() that don't pass a mode).
  *   'failures'  — never show it; only ERROR/conflict notify() calls remain.
+ *   'needs-you' — like 'failures', and the pull's persistent "please wait" alert
+ *                 is not sent either, so none is left on screen without the
+ *                 one that replaces it. Only alerts the user must act on go out.
  *   'first-run' — show it once, ever, to confirm the plugin is actually
  *                 talking to the remote, then go quiet. This is cli.mjs's
  *                 configured default: failures and the pull "please wait"
@@ -50,7 +57,7 @@ const DEFERRED_FILES = join(homedir(), '.claude', 'session-sync', 'deferred-file
  * Returns whether it actually notified, for tests to assert on directly.
  */
 export function notifyRoutine(mode, title, body, opts = {}, { markerFile = FIRST_SUCCESS_MARKER, notifyFn = notify } = {}) {
-  if (mode === 'failures') return false;
+  if (mode === 'failures' || mode === 'needs-you') return false;
   if (mode === 'first-run') {
     if (existsSync(markerFile)) return false;
     try {
@@ -347,7 +354,8 @@ export function readDeferredFiles(file = DEFERRED_FILES) {
  * against a local-folder "remote") without ever touching the user's actual
  * home directory.
  */
-export async function push(remote, { quiet = false, onLog = () => {}, force = false, map: mapOverride = null, manifestFile = MANIFEST_FILE, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, deferredFile = DEFERRED_FILES, snapshotOpts = {}, runner = runRclone } = {}) {
+export async function push(remote, { quiet = false, onLog = () => {}, force = false, map: mapOverride = null, manifestFile = MANIFEST_FILE, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, deferredFile = DEFERRED_FILES, snapshotOpts = {}, runner = runRclone, healthFile = BACKUP_HEALTH_FILE, seedFile = LAST_PUSH_FILE, backupAlertAfterHours = null, now = Date.now, notifyFn = notify } = {}) {
+  const alertAfterMs = backupAlertHours(backupAlertAfterHours) * 3600000;
   const { map, resolved } = mapOverride ? { map: mapOverride, resolved: { missing: [] } } : buildMap(remote);
   const paced = !isLocalRemote(remote);   // API pacing is pointless on a local disk
   if (resolved.missing.length) {
@@ -363,6 +371,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
     const gone = plan.reduce((n, p) => n + (p.removed?.length || 0), 0);
     onLog(`nothing to push — no local changes since last sync${gone ? ` (${gone} file(s) removed locally; left on the remote)` : ''}`);
     recordDeferred(deferredFile, []);   // nothing is pending any more: drop a stale deferred list
+    recordPushOutcome({ file: healthFile, ok: true, now: now(), afterMs: alertAfterMs, seedFile });   // nothing to send = the backup is current
     return { ok: true, failed: 0, mins: '0.0', skipped: true };
   }
 
@@ -458,8 +467,12 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
   const mins = ((Date.now() - t0) / 60000).toFixed(1);
   if (deferred.length) onLog(summarizeDeferred(deferred));
   if (failed) {
-    if (!quiet) notify('Claude backup FAILED', `Sync did not complete after ${mins} min. Your data is still safe locally.`, { persist: true, tag: 'sync' });
-    return { ok: false, failed, mins };
+    // One failed attempt is not worth an alert (the worker retries and nearly always succeeds): alert only when no push
+    // has succeeded for backupAlertHours, then at most once a day until one does. See backup-alert.mjs.
+    const h = recordPushOutcome({ file: healthFile, ok: false, now: now(), afterMs: alertAfterMs, seedFile });
+    onLog(`backup failed (${mins} min): ${h.why}`);
+    if (!quiet && h.alert) notifyFn('Claude backup is FAILING', `No backup has completed for ${Math.floor(h.sinceOkMs / 3600000)} hours. Your data is still safe locally. Check the sync log.`, { persist: true, tag: 'sync' });
+    return { ok: false, failed, mins, alerted: !quiet && h.alert };
   }
 
   // Only now is the new state a valid baseline. Committing it after a partial
@@ -477,6 +490,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
     onLog(`warning: manifest commit did not persist to ${manifestFile} — the next sync will re-diff more than it needs to`);
   }
   await writeMarker(remote, onLog);
+  recordPushOutcome({ file: healthFile, ok: true, now: now(), afterMs: alertAfterMs, seedFile });
   if (!quiet) notifyRoutine(notifyMode, 'Claude backed up', `Conversations and memory are current (${mins} min${deferred.length ? `; ${deferred.length} file(s) still being written will follow next time` : ''}). Safe to pick up on another machine.`, { tag: 'sync' }, { markerFile: firstRunMarker });
   return { ok: true, failed: 0, mins, committed, deferred, vanished, staged };
 }
@@ -558,7 +572,7 @@ export async function pull(remote, opts = {}) {
 async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, map: mapOverride = null, runner = runRclone } = {}) {
   const { map } = mapOverride ? { map: mapOverride } : buildMap(remote);
   const paced = !isLocalRemote(remote);
-  if (!quiet) notify('Restoring your conversations…', 'Pulling the latest from your remote. Please wait before asking anything — history is still loading.', { persist: true, tag: 'sync' });
+  if (!quiet && notifyMode !== 'needs-you') notify('Restoring your conversations…', 'Pulling the latest from your remote. Please wait before asking anything — history is still loading.', { persist: true, tag: 'sync' });
 
   const t0 = Date.now();
   let failed = 0;

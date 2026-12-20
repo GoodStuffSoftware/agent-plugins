@@ -105,6 +105,7 @@ export function createProgressUi(o = {}) {
   const launchFn = o.launchFn ?? (o.spawnFn ? null : launchProgram);
   let fallbackChild = null;
   const notifyFn = o.notifyFn ?? notify;
+  const routineQuiet = o.routineQuiet === true;   // notifyMode 'needs-you': the start and the all-well end are routine; only a failed end is sent (macOS and Linux; the Windows tray has its own switch, progressIcon)
   const script = o.script ?? TRAY_SCRIPT;
   const icon = o.icon ?? TRAY_ICON;
   return {
@@ -131,7 +132,7 @@ export function createProgressUi(o = {}) {
           fallbackChild = child;
           return;
         }
-        notifyFn(TITLE, text, { tag: 'accounts-progress' });
+        if (!routineQuiet) notifyFn(TITLE, text, { tag: 'accounts-progress' });
       } catch { /* the indicator is never worth failing the go-live over */ }
     },
     end(result = {}) {
@@ -145,6 +146,7 @@ export function createProgressUi(o = {}) {
           return new Promise((resolve) => { const t = setTimeout(resolve, o.endWaitMs ?? END_WAIT_MS); child.once('exit', () => { clearTimeout(t); resolve(); }); });
         }
         if (result.quiet) return undefined;   // the pass never ran (the app came back): the start notice is withdrawn by saying nothing more
+        if (routineQuiet && result.status === 'ok') return undefined;
         notifyFn(TITLE, result.headline ?? endText(result.status), { tag: 'accounts-progress', persist: result.status !== 'ok' });
       } catch { /* best effort */ }
     },
