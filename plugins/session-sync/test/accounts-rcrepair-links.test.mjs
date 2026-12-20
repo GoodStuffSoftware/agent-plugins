@@ -113,8 +113,9 @@ test('L4b --dry-run reads a chat with no link row and writes nothing: no rc-noli
   const before = files(w.acc); const text = readFileSync(tp, 'utf8');
   const d1 = await run(w, cli(1), { dryRun: true });
   assert.equal(d1.reason, 'not-stale');
-  const d2 = await run(w, cli(1), { dryRun: true, force: true });
-  assert.equal(d2.status, 'dry-run');
+  // the process list is injected: without it the real machine is asked (PowerShell on win32, where this world's ctx.platform says so), and CI on ubuntu or macos has none ('unknown-processes')
+  const d2 = await run(w, cli(1), { dryRun: true, force: true, listProcs: async () => [] });
+  assert.equal(d2.status, 'dry-run', JSON.stringify(d2));
   assert.deepEqual(files(w.acc), before); assert.equal(existsSync(join(w.acc, 'rc-nolink.json')), false); assert.equal(readFileSync(tp, 'utf8'), text);
   noLinkResetMemory();
   await run(w, cli(1), {});   // not a dry run: the memory is kept as before
