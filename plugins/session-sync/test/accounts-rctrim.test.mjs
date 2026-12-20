@@ -135,6 +135,20 @@ test('a same-size change inside a kept bookkeeping row of the temp file is caugh
   assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
 });
 
+test('R3 a read or write error (EIO, EEXIST) is no verdict on the copy: status error, no state entry, the original untouched, the temp file removed, due again later', async () => {
+  for (const [n, code] of [[20, 'EIO'], [21, 'EEXIST']]) {
+    const w = world(); const orig = render(fixture(), '\n', true, true);
+    const file = chat(w, n, orig);
+    const r = await trimOne(w.ctx, one(w, n, file), seams({ afterRead: () => { throw Object.assign(new Error(`${code}: made up`), { code }); } }));
+    assert.equal(r.status, 'error', code);
+    assert.equal(loadTrimState(w.ctx).files[cliOf(n)], undefined, `${code}: nothing is remembered, so the chat is tried again`);
+    assert.equal(readFileSync(file, 'utf8'), orig);
+    assert.deepEqual(strays(file), []);
+    const again = await trimOne(w.ctx, one(w, n, file), seams());
+    assert.equal(again.status, 'trimmed', 'the next try works');
+  }
+});
+
 test('no write when: the process runs, the list is unknown, the record runs, the file is recent, disk is low or unknown', async () => {
   const w = world(); const orig = render(fixture(), '\n', true, true);
   const file = chat(w, 7, orig);

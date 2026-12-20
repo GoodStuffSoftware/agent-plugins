@@ -313,8 +313,11 @@ export async function trimOne(ctx, c, o = {}) {
       rm(tmp);
       if (e?.code === 'source-changed') return res('busy', { reason: 'file-changed' });
       if (e?.code === 'plan-mismatch') return res('busy', { reason: 'file-changed' });
+      // R3: 'check-failed' (never tried again) is the verdict on a real mismatch between the copy and the original only; a read or write error
+      // (EIO, ENOSPC, EEXIST, EBUSY) says nothing about the copy: nothing is remembered, the chat is tried again at a later step
+      if (e?.code !== 'check-failed') return res('error', { reason: e?.code ?? e?.message ?? 'error' });
       if (!dry) remember({ ...entryBase, rowsAfter: null, status: 'check-failed' });
-      return res('check-failed', { reason: e?.code === 'check-failed' ? 'mismatch' : (e?.message ?? 'error') });
+      return res('check-failed', { reason: 'mismatch' });
     }
     const rowsAfter = w.kept;
     const out = { rowsBefore: plan.rows, rowsAfter, dropped: plan.dropped, bytesBefore: st0.size, bytesAfter: w.bytes };
