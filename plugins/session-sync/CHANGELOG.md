@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.14.0 - 2026-12-20
+
+### Fixed
+
+* **session-sync:** Windows alerts now go through the one shared alert sender script (setting `alertSender`, default `.claude/tools/tell-me-when-alert.ps1` in your home folder), called as `powershell.exe -NoProfile -NonInteractive -File <script> "<text>" -App "<name>" -Title "<title>"` with a 15 second limit and a hidden window. Session-sync no longer registers a sender name, copies an icon or builds a toast: the shared tools own the name and how an alert looks. A missing script sends nothing and the log says "shared sender not installed".
+* **session-sync:** every Windows alert leaves one line in `alerts.log` in the state folder: shown as which name, or not shown and why.
+* **session-sync:** a failed backup no longer alerts on every failed attempt. It alerts when no push has succeeded for `backupAlertHours` (default 24), then at most once a day until one does.
+
+### Added
+
+* **session-sync:** `notifyMode` value `needs-you`: only alerts you must act on are shown, with no routine toast and no "please wait" one.
+* **session-sync:** settings `alertSender`, `alertApp` and `backupAlertHours`.
+* **session-sync:** `assets/icon-512.png`, the app icon for Windows alerts (with its SVG source).
+
 ## 0.13.0 - 2026-12-20
 
 ### Changed

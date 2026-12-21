@@ -255,7 +255,6 @@ mkdirSync(USERDATA, { recursive: true });
 writeFileSync(EMPTY_CONF, '');
 writeFileSync(join(HOME, '.claude', 'CLAUDE.md'), 'scratch rules\n');
 writeFileSync(join(STATE_DIR, 'config.json'), JSON.stringify({ notifications: false }, null, 2));
-writeFileSync(join(STATE_DIR, 'sender-registered.txt'), new Date().toISOString());
 cpSync(SOURCE, STORE, { recursive: true, preserveTimestamps: true, errorOnExist: true, force: false });
 
 const folders0 = listFolders(STORE);

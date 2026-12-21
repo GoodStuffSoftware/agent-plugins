@@ -446,7 +446,6 @@ function world({ config = {}, mode = 'ok', marker = REMOTE_MARKER } = {}) {
   writeFileSync(join(home, '.claude', 'CLAUDE.md'), 'rules');
   const stateDir = join(home, '.claude', 'session-sync');
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(join(stateDir, 'sender-registered.txt'), new Date().toISOString());
   writeFileSync(join(stateDir, 'config.json'), JSON.stringify({ notifications: false, ...config }));
   writeFileSync(join(fakeDir, 'mode.txt'), mode);
   writeFileSync(join(fakeDir, 'marker.txt'), marker);

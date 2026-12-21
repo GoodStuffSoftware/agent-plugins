@@ -30,7 +30,8 @@
 
 import { push, pull, preflight, remoteNewer, remoteCheck, remoteRecordList, readDeferredFiles } from './sync.mjs';
 import { gate, recordOwner, adoptClaim, releaseClaim, markDone, READ_MAX_MS } from './remote-check.mjs';
-import { notify, registerWindowsSender } from './notify.mjs';
+import { notify, configureNotify, flushAlerts } from './notify.mjs';
+import { makeToasts } from './toastgate.mjs';
 import { loadConfig, saveConfig, validateRemote, describeConfig, CONFIG_FILE, remoteCheckMinutes, ACCOUNT_LINK_MODES, LIVE_RELINK_MODES, SPAWN_FIX_MODES, rcIdentitySettings } from './config.mjs';
 import { acquireLock } from './lock.mjs';
 import { requestDeferred, refreshDeferred, settleDeferred, readDeferred } from './defer.mjs';
@@ -86,13 +87,13 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
 const CFG = loadConfig();
+configureNotify({ alertSender: CFG.alertSender, alertApp: CFG.alertApp });
 const REMOTE = CFG.remote;
 const STATE_DIR = join(homedir(), '.claude', 'session-sync');
 const LOG = join(STATE_DIR, 'sync.log');
 const LAST_PULL = join(STATE_DIR, 'last-pull.txt');
 const LAST_PUSH = join(STATE_DIR, 'last-push.txt');
 const SETUP_NAGGED = join(STATE_DIR, 'setup-reminded.txt');
-const SENDER_REGISTERED = join(STATE_DIR, 'sender-registered.txt');
 const LOCK_FILE = join(STATE_DIR, 'sync.lock');
 const DEFER_FILE = join(STATE_DIR, 'deferred-push.json');
 const DEBOUNCE_MS = Math.max(0, Number(CFG.debounceMinutes) || 0) * 60000;
@@ -198,7 +199,7 @@ async function deferredPushWorker() {
     let r;
     try {
       await accountsSync('push');
-      r = await push(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+      r = await push(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     } finally {
       lock.release();
     }
@@ -258,24 +259,6 @@ function spawnDetachedSelf(args) {
   child.on('error', () => {});
   child.unref();
   return child.pid;
-}
-
-/**
- * "Claude Session Sync" toasts instead of "Windows PowerShell" — HKCU only,
- * no admin, idempotent (checked-and-skipped after the first successful run).
- * Best-effort: a failure here must never block or fail a sync.
- */
-function ensureWindowsSenderRegistered() {
-  if (platform() !== 'win32' || existsSync(SENDER_REGISTERED)) return;
-  try {
-    const icon = join(dirname(process.argv[1]), '..', 'assets', 'icon.ico');
-    const ok = registerWindowsSender('Claude Session Sync', existsSync(icon) ? icon : null);
-    // Only remember "done" when it actually succeeded (registerWindowsSender
-    // is synchronous now specifically so this is trustworthy) — otherwise a
-    // one-time failure (locked-down HKCU, no powershell on PATH, whatever)
-    // would silently disable branding forever instead of retrying next time.
-    if (ok) { ensureState(); writeFileSync(SENDER_REGISTERED, new Date().toISOString()); }
-  } catch { /* toasts still work, just unbranded — never worth failing a sync over */ }
 }
 
 const cmd = process.argv[2] || 'status';
@@ -433,17 +416,8 @@ function replaceStaleWaiter(ctx) {
   } catch (e) { log(`accounts: replacing the old waiter failed: ${e?.message ?? e}`); return { replaced: false, reason: 'error' }; }
 }
 
-/** A "done" toast, honouring `notifications` and `notifyMode: failures`. */
-function accountsToast(title, body) {
-  if (CFG.notifications === false || CFG.notifyMode === 'failures') return;
-  notify(title, body, { tag: 'accounts' });
-}
-
-/** The connector alert toast: honours `notifications` (not `notifyMode`: a failure alert is never a "done" toast). */
-function connectorToast(title, body) {
-  if (CFG.notifications === false) return;
-  notify(title, body, { persist: true, tag: 'connectors' });
-}
+/** The toast gates (lib/toastgate.mjs): notifications and notifyMode decide which go out. */
+const { accountsToast, connectorToast } = makeToasts(() => CFG, (...a) => notify(...a));
 
 function stampRecent(file, ms, now = Date.now()) {
   const t = Number(readFileSyncSafe(file));
@@ -623,7 +597,7 @@ function takeLinkAskText(ctx, state, accts, pend) {
 function takeRestartText(ctx, state, group) {
   const told = claimRestartNotice(ctx, state, group);
   if (!told.length) return null;
-  accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.');
+  accountsToast('Restart Claude to sync your accounts', 'A newly signed-in account gets its conversations after one restart of Claude.', { needsUser: true });
   log(`accounts: restart notice for ${told.length} new account(s)`);
   return `session-sync: ${told.length === 1 ? 'A Claude account' : 'Some Claude accounts'} (${told.map((a) => a.slice(0, 8)).join(', ')}) joined the linked accounts. ${RESTART_LEAD_WAITER}`;
 }
@@ -708,7 +682,7 @@ const goLiveDeps = () => ({
   setPush: (on) => { saveConfig({ enabled: !!on }); log(`config: enabled -> ${!!on} (go-live)`); },
   rectify: async (ctx) => summarizePass(await accountsPass(ctx, 'go-live')),
   remoteCheck: accountsRemoteCheck,
-  ui: createProgressUi({ enabled: loadConfig().progressIcon !== false }),   // config progressIcon (default on): the tray icon, or notifications on macOS and Linux
+  ui: createProgressUi({ enabled: loadConfig().progressIcon !== false, routineQuiet: loadConfig().notifyMode === 'needs-you' }),   // config progressIcon (default on): the tray icon, or notifications on macOS and Linux
 });
 
 /** y/n on a terminal; null when there is no terminal to ask on. */
@@ -1738,7 +1712,7 @@ async function accountsCommand(sub, args) {
   if (sub === 'wait') {
     const i = args.indexOf('--reason');
     // ui (S4): every pass that runs with Claude closed shows a tray icon and balloons (a notification on macOS and Linux); config progressIcon turns it off
-    const ui = createProgressUi({ enabled: loadConfig().progressIcon !== false });
+    const ui = createProgressUi({ enabled: loadConfig().progressIcon !== false, routineQuiet: loadConfig().notifyMode === 'needs-you' });
     const out = await runWaiter(ctx, { reason: i >= 0 ? args[i + 1] : 'deferred', watch: true, notify: accountsToast, log, ui, logFile: LOG, rcRestore: rcRestoreNow, rcTrim: () => (platform() === 'win32' ? loadConfig().rcTrim : { enabled: false }), cliIdentityAlign: () => loadConfig().cliIdentity?.align !== false, rcIdentity: () => (platform() === 'win32' ? rcIdentitySettings(loadConfig()) : { enabled: false }) });
     log(`accounts waiter: ${out.exit}${out.report ? ` (${out.report.op} ${out.report.ok ? 'ok' : out.report.error ?? out.report.reason ?? 'not ok'})` : ''}`);
     return 0;
@@ -1777,13 +1751,36 @@ if (cmd === 'config') {
     process.exit(0);
   }
   if (key === 'notifyMode') {
-    if (!['all', 'first-run', 'failures'].includes(value)) {
-      console.error(`"${value}" is not a valid notifyMode. Use: all, first-run, failures.`);
+    if (!['all', 'first-run', 'failures', 'needs-you'].includes(value)) {
+      console.error(`"${value}" is not a valid notifyMode. Use: all, first-run, failures, needs-you.`);
       process.exit(2);
     }
     saveConfig({ notifyMode: value });
     log(`config: notifyMode -> ${value}`);
     console.log(JSON.stringify({ ok: true, notifyMode: value, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'alertApp') {
+    const v = String(value).trim();
+    if (!v || v.length > 100) { console.error('alertApp must be 1 to 100 characters: the app name passed to the shared alert sender.'); process.exit(2); }
+    saveConfig({ alertApp: v });
+    log(`config: alertApp -> ${v}`);
+    console.log(JSON.stringify({ ok: true, alertApp: v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'alertSender') {
+    const v = String(value).trim();   // a PowerShell script file; blank = the default location
+    saveConfig({ alertSender: v });
+    log(`config: alertSender -> ${v || '(default)'}`);
+    console.log(JSON.stringify({ ok: true, alertSender: v, configFile: CONFIG_FILE }, null, 2));
+    process.exit(0);
+  }
+  if (key === 'backupAlertHours') {
+    const n = Number(value);
+    if (value === '' || !Number.isFinite(n) || n < 1 || n > 720) { console.error(`"${value}" is not a valid backupAlertHours: use hours from 1 to 720.`); process.exit(2); }
+    saveConfig({ backupAlertHours: n });
+    log(`config: backupAlertHours -> ${n}`);
+    console.log(JSON.stringify({ ok: true, backupAlertHours: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
   if (key === 'remoteCheckMinutes') {
@@ -2057,7 +2054,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, alertSender, alertApp, backupAlertHours, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -2250,11 +2247,10 @@ if (CFG.enabled === false && (cmd === 'push' || cmd === 'pull' || cmd === 'auto-
 // up front, so the failure is a clear message rather than a stack trace.
 if (cmd === 'push' || cmd === 'pull' || cmd === 'auto-pull') {
   const p = preflight(REMOTE);
-  if (!p.rclone) { remindSetupOnce('rclone is not installed.', 'rclone'); process.exit(0); }
-  if (!p.remoteConfigured) { remindSetupOnce(`No rclone remote matching "${REMOTE}".`, 'remote'); process.exit(0); }
+  if (!p.rclone) { remindSetupOnce('rclone is not installed.', 'rclone'); await flushAlerts(); process.exit(0); }
+  if (!p.remoteConfigured) { remindSetupOnce(`No rclone remote matching "${REMOTE}".`, 'remote'); await flushAlerts(); process.exit(0); }
   // Configured again after a lapse — allow a future reminder.
   try { if (existsSync(SETUP_NAGGED)) unlinkSync(SETUP_NAGGED); } catch {}
-  ensureWindowsSenderRegistered();
 }
 
 try {
@@ -2305,9 +2301,10 @@ try {
     process.on('exit', () => lock.release());
     log(`push -> ${REMOTE}`);
     await accountsSync('push');
-    const r = await push(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+    const r = await push(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PUSH, new Date().toISOString()); await accountsDailyRemoteCheck(); }
     log(`push ${r.ok ? 'ok' : 'FAILED'} (${r.mins} min)${r.deferred?.length ? `, ${r.deferred.length} file(s) still changing were left for the next pass` : ''}`);
+    await flushAlerts();
     process.exit(r.ok || !strict ? 0 : 1);
   }
 
@@ -2316,9 +2313,10 @@ try {
     if (!lock.acquired) { log(`pull skipped — ${lock.reason}`); process.exit(0); }
     process.on('exit', () => lock.release());
     log(`pull <- ${REMOTE}`);
-    const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+    const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); }
     log(`pull ${r.ok ? 'ok' : 'FAILED'} (${r.secs}s)`);
+    await flushAlerts();
     process.exit(r.ok || !strict ? 0 : 1);
   }
 
@@ -2368,9 +2366,10 @@ try {
       process.on('exit', () => lock.release());
       if (windowed) recordOwner(REMOTE_CLAIM, claimId, process.pid, 'pull');
       log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — pulling`);
-      const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+      const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
       if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); done(); }
       else log('auto-pull: pull failed — will check again at the next start');
+      await flushAlerts();
       process.exit(0);
     }
     const lock = acquireLock(LOCK_FILE);
@@ -2382,8 +2381,9 @@ try {
     const hit = await remoteNewer(REMOTE, since);
     if (!hit) { log('auto-pull: nothing newer'); process.exit(0); }
     log(`auto-pull: ${hit.machine} pushed at ${hit.ts} — pulling`);
-    const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode });
+    const r = await pull(REMOTE, { quiet, onLog: log, notifyMode: CFG.notifyMode, backupAlertAfterHours: CFG.backupAlertHours });
     if (r.ok) { ensureState(); writeFileSync(LAST_PULL, new Date().toISOString()); await accountsSync('pull'); }
+    await flushAlerts();
     process.exit(0);
   }
 

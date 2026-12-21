@@ -128,7 +128,7 @@ const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } ca
 /** A snapshot of the live things that must not change: the store shape, config and state files. */
 function liveSnapshot() {
   const files = {};
-  for (const n of ['config.json', 'sender-registered.txt']) {
+  for (const n of ['config.json']) {
     const p = join(LIVE_STATE_DIR, n);
     files[n] = existsSync(p) ? sha(readFileSync(p)) : null;
   }
@@ -161,7 +161,6 @@ mkdirSync(USERDATA, { recursive: true });
 writeFileSync(EMPTY_CONF, '');
 writeFileSync(join(HOME, '.claude', 'CLAUDE.md'), 'scratch rules\n');
 writeFileSync(CONFIG, JSON.stringify({ notifications: false }, null, 2));
-writeFileSync(join(STATE_DIR, 'sender-registered.txt'), new Date().toISOString());
 cpSync(SOURCE, STORE, { recursive: true, preserveTimestamps: true, errorOnExist: true, force: false });
 
 const folders0 = listFolders(STORE);
