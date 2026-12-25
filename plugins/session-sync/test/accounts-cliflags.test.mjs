@@ -49,9 +49,10 @@ test('every flag the skills, hooks and README pass to an accounts command is acc
   for (const f of files) {
     if (!existsSync(f)) continue;
     for (const m of readFileSync(f, 'utf8').matchAll(/accounts ([a-z][a-z-]*)([^`\n|.;]*)/g)) {
-      const flags = m[2].match(/--[a-z][a-z-]*/g) ?? [];
-      const r = checkFlags(m[1], flags);
-      if (r) refused.push(`${m[1]} ${flags.join(' ')}`);
+      const word = m[2].match(/^ +(mirror|restore|capture|align|status|add|remove|list|apply|off|check|install-logon-task|uninstall-logon-task)\b/)?.[1];   // the mode decides which flags are read
+      const args = [...(word ? [word] : []), ...(m[2].match(/--[a-z][a-z-]*/g) ?? [])];
+      const r = checkFlags(m[1], args);
+      if (r) refused.push(`${m[1]} ${args.join(' ')}: ${r.text.split('\n')[0]}`);
     }
   }
   assert.deepEqual(refused, []);
@@ -81,6 +82,28 @@ test('a stray word is refused on every subcommand, and the words a subcommand ta
     ['connector-waive', 'Gmail', '--reason', 'x y'], ['connector-waive', '--remove', 'Gmail', '--account', 'ab'], ['cli-profile', 'add', 'C:/x'],
     ['cli-identity', 'capture', '--profile', 'C:/x'], ['plugins', 'restore', 'p', '--account', 'ab'], ['local-entry', 'add', 'n', 'https://x'],
     ['after-switch', '--apply', '--session', 'ab'], ['wait', '--reason', 'link'], ['connectors', '--restore-plan', '--to', 'ab']]) assert.equal(checkFlags(sub, a), null, `${sub} ${a.join(' ')}`);
+});
+
+test('R2: a stray word or a flag the mode does not read is refused, and nothing runs', () => {
+  const cases = [['plugins', 'mirror', 'dry-run'], ['local-entry', 'off', 'dry-run'], ['local-entry', 'apply', 'dry-run'], ['local-entry', 'off', '--dry-run'],
+    ['local-entry', 'add', 'n', 'https://x', '--dry-run'], ['local-entry', 'remove', 'n', '--dry-run'], ['rc-restore', 'install-logon-task', '--dry-run'],
+    ['rc-restore', 'uninstall-logon-task', '--dry-run'], ['rc-restore', '--if-app-stopped', '--dry-run'], ['plugins', 'restore', 'p', '--dry-run'],
+    ['cli-identity', 'capture', '--dry-run'], ['cli-identity', 'status', '--dry-run'], ['connector-check', '--background', '--dry-run'],
+    ['connector-waive', 'dry-run'], ['connector-waive', 'list'], ['connector-waive', '--remove', 'x', 'y'], ['connector-add-web', 'dry-run'],
+    ['connector-add-web', 'all'], ['connector-add-web', 'x', '--all'], ['rc-repair', 'dry-run'], ['rc-repair', 'abc', '--verify', '--stop-cli'],
+    ['after-switch', '--apply', '--session', 'dry-run'], ['local-entry', 'remove', 'dry_run'], ['local-entry', 'remove', '\u2014dry-run'], ['connectors', '--to', 'ab']];
+  for (const [sub, ...a] of cases) assert.equal(checkFlags(sub, a)?.code, 2, `${sub} ${a.join(' ')}`);
+  for (const [sub, ...a] of [['local-entry', 'apply', '--dry-run'], ['local-entry', 'off'], ['plugins', 'mirror', '--dry-run'], ['plugins'], ['plugins', 'list'],
+    ['rc-restore', '--live', '--all', '--dry-run'], ['rc-restore', '--if-app-stopped'], ['cli-identity', 'align', '--dry-run'], ['connector-check', '--background'],
+    ['connector-check', '--since', '2026-01-01', '--dry-run'], ['rc-repair', 'abc', '--verify'], ['connector-waive', '--list'], ['connector-waive', 'Gmail', '--reason', 'dry-run'],
+    ['connectors', '--backfill']]) assert.equal(checkFlags(sub, a), null, `${sub} ${a.join(' ')}`);
+  const w = cworld();
+  for (const a of [['local-entry', 'off', '--dry-run'], ['local-entry', 'off', 'dry-run'], ['plugins', 'mirror', 'dry-run'], ['rc-restore', 'uninstall-logon-task', '--dry-run'], ['cli-identity', 'capture', '--dry-run']]) {
+    const r = w.run(['accounts', ...a]);
+    assert.equal(r.status, 2, `${a.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`Usage: accounts ${a[0]}`));
+    assert.equal(r.stdout, '', a.join(' '));
+  }
 });
 
 test('--help on an internal helper runs nothing', () => {

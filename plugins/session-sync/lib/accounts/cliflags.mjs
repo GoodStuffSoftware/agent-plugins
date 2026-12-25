@@ -46,10 +46,32 @@ const VALUE = {
  */
 const EQUALS = { ready: '--to', 'connector-waive': '--account --reason --remove', 'connector-approve': '--account --org-name --provider' };
 
-/** How many words that are neither a flag nor a flag's value a subcommand takes (none when not listed). A stray word would otherwise run the real thing. */
-const WORDS = {
-  answer: 1, 'rc-repair': 1, 'rc-restore': 1, 'connector-add-web': 1, 'connector-waive': 1, 'cli-profile': 2, 'cli-identity': 1, plugins: 2, 'local-entry': 3,
+/**
+ * What one mode of a subcommand reads: its flags and how many words that are neither a flag nor a flag's value it takes, the mode word included.
+ * A flag another mode reads is refused too: `local-entry off --dry-run` would otherwise run the real `off`. A subcommand not listed here has one
+ * mode: every flag of its T row and no words. `w` is the first word, `has` asks whether a flag was typed.
+ */
+const m = (flags, count, name = '') => ({ flags, count, name });
+const MODES = {
+  answer: () => m('', 1),
+  'rc-repair': (w, has) => (has('--verify') ? m('--verify --dry-run', 1, ' --verify') : m('--stop-cli --at-turn-end --dry-run --force', 1)),
+  'rc-restore': (w, has) => (w ? m('', 1, ` ${w}`) : has('--live') ? m('--live --all --dry-run', 0, ' --live') : m('--if-app-stopped', 0, ' --if-app-stopped')),
+  'connector-check': (w, has) => (has('--background') ? m('--background', 0, ' --background') : m('--since --dry-run', 0)),
+  connectors: (w, has) => (has('--restore-plan') ? m('--restore-plan --to', 0, ' --restore-plan') : m('--backfill', 0)),
+  'connector-add-web': (w, has) => (has('--all') ? m('--all --to', 0, ' --all') : m('--to', 1, ' <name>')),
+  'connector-waive': (w, has) => (has('--list') ? m('--list', 0, ' --list') : has('--remove') ? m('--remove --account', 0, ' --remove') : m('--account --reason', 1)),
+  'connector-approve': (w, has) => (has('--list') ? m('--list', 0, ' --list') : has('--remove') ? m('--remove --account --provider', 0, ' --remove') : m('--account --org-name --provider --standing --no-standing', 0)),
+  'cli-profile': (w) => m('', w === 'add' || w === 'remove' ? 2 : 1, w ? ` ${w}` : ''),
+  'cli-identity': (w) => m(w === 'capture' ? '--profile' : w === 'align' ? '--dry-run' : '', 1, w ? ` ${w}` : ''),
+  plugins: (w) => (w === 'mirror' ? m('--dry-run', 1, ' mirror') : w === 'restore' ? m('--account', 2, ' restore') : m('', 1, w ? ` ${w}` : '')),
+  'local-entry': (w) => m(w === 'apply' ? '--dry-run' : '', w === 'add' ? 3 : w === 'remove' ? 2 : 1, w ? ` ${w}` : ''),
 };
+
+/** A word that reads as a flag typed without its dashes (`dry-run`, `help`, `all`): it must never be taken as a name and run a real step. */
+function flagLike(word, known) {
+  const bare = word.replace(/^\p{Pd}+/u, '').replace(/[_ ]/g, '-').toLowerCase();
+  return bare.replaceAll('-', '') === 'dryrun' || bare === 'help' || known.has(`--${bare}`);
+}
 
 /** Helpers the plugin starts itself: their arguments are not checked, but `--help` must not run them. */
 const INTERNAL = ['launch-detached', 'golive-run', 'rc-turn-end-run'];
@@ -67,14 +89,24 @@ export function checkFlags(sub, args) {
   const known = new Set([...words(flags), '--json']);
   const value = words(VALUE[sub]);
   const equals = words(EQUALS[sub]);
-  let taken = 0;
+  const typed = [];
+  const pos = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith('-')) {
       const name = a.split('=')[0];
       if (!known.has(name)) return refuse(`unknown flag ${name}`);
       if (name !== a && !equals.has(name)) return refuse(value.has(name) ? `write ${name} <value>, not ${name}=<value>` : `${name} takes no =value`);
-    } else if (!value.has(args[i - 1]) && ++taken > (WORDS[sub] ?? 0)) return refuse(`unexpected argument ${a}`);
+      typed.push(name);
+    } else if (!value.has(args[i - 1])) pos.push(a);
+    else if (args[i - 1] !== '--reason' && flagLike(a, new Set())) return refuse(`unexpected argument ${a}`);
   }
+  const mode = MODES[sub]?.(pos[0], (f) => typed.includes(f)) ?? m(flags, 0);
+  const read = words(mode.flags);
+  const stray = typed.find((f) => f !== '--json' && !read.has(f));
+  if (stray) return refuse(`${stray} does not work with "${sub}${mode.name}"`);
+  if (pos.length > mode.count) return refuse(`unexpected argument ${pos[mode.count]}`);
+  const slip = pos.find((w) => flagLike(w, known));
+  if (slip !== undefined) return refuse(`unexpected argument ${slip} (flags start with --)`);
   return null;
 }

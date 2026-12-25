@@ -18,6 +18,7 @@ These three settings belong to `rcTrim` and do nothing unless `rcTrim.enabled` i
 * **session-sync:** `rcTrim.holdReconnect` (default true): a chat waiting to be trimmed is left out of the reconnect batches until it is trimmed, for 60 minutes at most. A chat whose trim failed is not held.
 * **session-sync:** `rcTrim.trimAtQuit` (default false): once the desktop app has fully quit, every chat due for a trim is trimmed, biggest first. It stops between chats if the app is started again.
 * **session-sync:** `rcTrim.idleStop` (default false): when no due chat is free, the CLI of one chat idle for 30 minutes or more and not in the middle of a turn is stopped and the chat is trimmed, at most one every 30 minutes. It has no Remote Control until its next message.
+* **session-sync:** an `accounts` command now refuses a flag or an extra word it would not use, such as `local-entry off --dry-run` or `plugins mirror dry-run`, and prints its usage. Before, it ignored the extra and ran for real.
 
 ## 0.14.0 - 2026-12-20
 
