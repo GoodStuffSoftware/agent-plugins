@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
-import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold } from '../lib/accounts/rctrim.mjs';
+import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -479,4 +479,21 @@ test('trimHold: a chat still to be trimmed is held; a trimmed, failed or unknown
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => hold(cliOf(n).toUpperCase())), [true, false, false, false, true, false]);
   assert.equal(trimHold(w.ctx, { ...on, enabled: false }), undefined);
   assert.equal(trimHold(w.ctx, { ...on, holdReconnect: false }), undefined);
+});
+
+test('trimAtQuit: every due chat in one go, also one whose record still says running; a live CLI blocks its chat; stops when the app is back; off by default', async () => {
+  const mk = () => { const w = world(); const f = [chat(w, 1, render(fixture(), '\n', true, true), { rec: { isRunning: true } }), chat(w, 2, render(fixture(), '\n', true, true)), chat(w, 3, render(fixture(), '\n', true, true))]; return { w, f }; };
+  const on = { enabled: true, rows: 600, trimAtQuit: true };
+  const o = (w, over = {}) => ({ ...seams({ liveCliIds: () => new Set([cliOf(3)]) }), settings: on, appRunning: () => false, projects: w.projects, minBytes: 1, ...over });
+  const a = mk(); let beats = 0;
+  const r = await trimAtQuit(a.w.ctx, o(a.w, { between: () => beats++ }));
+  assert.deepEqual(r.results.map((x) => [x.cli, x.status]).sort(), [[cliOf(1), 'trimmed'], [cliOf(2), 'trimmed']].sort());
+  assert.equal(beats, 2);
+  assert.equal(readFileSync(a.f[2], 'utf8'), render(fixture(), '\n', true, true), 'the live chat is untouched');
+  const b = mk(); let calls = 0;
+  const back = await trimAtQuit(b.w.ctx, o(b.w, { appRunning: () => ++calls > 1 }));
+  assert.equal(back.reason, 'app-back'); assert.equal(back.results.length, 1);
+  const c = mk();
+  assert.equal((await trimAtQuit(c.w.ctx, o(c.w, { settings: { ...on, trimAtQuit: false } }))).reason, 'disabled');
+  assert.ok(!existsSync(trimStateFile(c.w.ctx)));
 });

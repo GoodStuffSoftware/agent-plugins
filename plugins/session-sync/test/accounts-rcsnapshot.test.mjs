@@ -67,7 +67,7 @@ async function run({ setup, relink, liveCliIds, rcTrim, trimStepFn, steps = 30, 
       clock: () => (t += 100), sleep: async () => { if (++sleeps >= steps) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } } },
       rcRestore: RC, rcTrim, trimStepFn, rcOpts: { projects: w.projects, liveCliIds: liveCliIds ? () => { calls.list++; return liveCliIds(); } : undefined },
       liveEveryMs: 100, log: (l) => logs.push(l), listTree: async () => null,
-      liveRelinkFn: async (ctx, o) => { calls.relink++; return relink ? relink(ctx, o, calls.relink) : undefined; }, ...extra,
+      liveRelinkFn: async (ctx, o) => { calls.relink++; return relink ? relink(ctx, o, calls.relink) : undefined; }, ...(typeof extra === 'function' ? extra(w) : extra),
     });
     after?.(w);
   } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
@@ -212,4 +212,28 @@ test('T1b the waiter notes its chance on a big chat once its pass has looked at 
   assert.equal(mark(unknown.w)?.waiterAt ?? null, null);
   const locked = await go(async () => ({ ran: false, reason: 'locked', acct: ME, live: new Set([cli(1)]) }));
   assert.equal(mark(locked.w)?.waiterAt ?? null, null, 'a pass that did not run');
+});
+
+test('N12 trim at quit: once per stop, only with rcTrim.trimAtQuit, and only after the app has quit', async () => {
+  const go = async (trimAtQuit) => {
+    const calls = []; let n = 0;
+    await run({
+      setup: three, rcTrim: { enabled: true, rows: 85000, trimAtQuit }, trimStepFn: async () => ({ ran: false }), relink: async () => ({ acct: ME, live: new Set() }), liveCliIds: () => new Set(), steps: 60,
+      extra: (w) => ({
+        trimAtQuitFn: async (_ctx, o) => { calls.push({ at: n, back: o.appRunning() }); return { ran: true, results: [] }; },
+        sleep: async () => {
+          n++;
+          if (n === 5) writeFileSync(process.env.SESSION_SYNC_TEST_APP_STATE, JSON.stringify({ running: false, signedIn: ME }));
+          if (n >= 60) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } }
+        },
+      }),
+    });
+    return calls;
+  };
+  const off = await go(false);
+  assert.equal(off.length, 0);
+  const on = await go(true);
+  assert.equal(on.length, 1, `called ${on.length} times`);
+  assert.ok(on[0].at >= 5);
+  assert.equal(on[0].back, false);
 });
