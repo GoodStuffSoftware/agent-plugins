@@ -209,7 +209,9 @@ test('cli: config fixerHold.enabled and fixerHold.minutes save a nested block, a
 });
 
 test('rcTrim: off by default, 85000 rows; only the boolean true turns it on; rows 50000-99000; bad values fall back', () => {
-  assert.deepEqual(rcTrimSettings({}), { enabled: false, rows: 85000, holdReconnect: true, trimAtQuit: false });
+  assert.deepEqual(rcTrimSettings({}), { enabled: false, rows: 85000, holdReconnect: true, trimAtQuit: false, idleStop: false });
+  assert.equal(rcTrimSettings({ rcTrim: { idleStop: true } }).idleStop, true);
+  assert.equal(rcTrimSettings({ rcTrim: { idleStop: 'true' } }).idleStop, false);
   assert.equal(rcTrimSettings({ rcTrim: { trimAtQuit: true } }).trimAtQuit, true);
   assert.equal(rcTrimSettings({ rcTrim: { trimAtQuit: 'true' } }).trimAtQuit, false);
   assert.equal(rcTrimSettings({ rcTrim: { holdReconnect: false } }).holdReconnect, false);
@@ -220,7 +222,7 @@ test('rcTrim: off by default, 85000 rows; only the boolean true turns it on; row
   assert.equal(rcTrimSettings({ rcTrim: { rows: 50000 } }).rows, 50000);
   assert.equal(rcTrimSettings({ rcTrim: { rows: 99000 } }).rows, 99000);
   for (const bad of [49999, 99001, 1.5, 'x', null, -1]) assert.equal(rcTrimSettings({ rcTrim: { rows: bad } }).rows, 85000, String(bad));
-  assert.deepEqual(rcTrimSettings({ rcTrim: 'nonsense' }), { enabled: false, rows: 85000, holdReconnect: true, trimAtQuit: false });
+  assert.deepEqual(rcTrimSettings({ rcTrim: 'nonsense' }), { enabled: false, rows: 85000, holdReconnect: true, trimAtQuit: false, idleStop: false });
 });
 
 test('cli: config rcTrim.enabled and rcTrim.rows save a nested block and refuse bad values', () => {
@@ -238,4 +240,6 @@ test('cli: config rcTrim.enabled and rcTrim.rows save a nested block and refuse 
   assert.equal(w.run(['config', 'rcTrim.holdReconnect', 'maybe']).status, 2);
   assert.equal(w.run(['config', 'rcTrim.trimAtQuit', 'true']).status, 0);
   assert.equal(read().rcTrim.trimAtQuit, true);
+  assert.equal(w.run(['config', 'rcTrim.idleStop', 'true']).status, 0);
+  assert.equal(read().rcTrim.idleStop, true);
 });

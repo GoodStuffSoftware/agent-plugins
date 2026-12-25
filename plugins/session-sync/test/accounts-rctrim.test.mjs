@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, append
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
+import { stopIdleCli } from '../lib/accounts/rcrepair.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -496,4 +497,25 @@ test('trimAtQuit: every due chat in one go, also one whose record still says run
   const c = mk();
   assert.equal((await trimAtQuit(c.w.ctx, o(c.w, { settings: { ...on, trimAtQuit: false } }))).reason, 'disabled');
   assert.ok(!existsSync(trimStateFile(c.w.ctx)));
+});
+
+test('idle stop-and-trim: only with rcTrim.idleStop, only a chat idle 30 minutes; the CLI is stopped, then the chat is trimmed', async () => {
+  const on = { enabled: true, rows: 600, idleStop: true };
+  const go = async ({ settings = on, mtime = OLD, running = false, resume = true } = {}) => {
+    const w = world(); const orig = render(fixture(), '\n', true, true);
+    const f = chat(w, 1, orig, { mtime, rec: { isRunning: running } });
+    let live = true; const stops = []; const logs = [];
+    const stopIdle = (c) => stopIdleCli(w.ctx, { id: c.id, cli: c.cli, transcript: c.file,
+      listProcs: async () => (live ? [{ pid: 4242, ids: [cliOf(1)], resume: resume ? [cliOf(1)] : [] }] : []),
+      stopPids: (p) => { stops.push(...p); live = false; return p; } });
+    const r = await trimStep(w.ctx, { ...seams({ liveCliIds: () => new Set(live ? [cliOf(1)] : []) }), settings, stopIdle, appRunning: true, projects: w.projects, minBytes: 1, log: (l) => logs.push(l) });
+    return { r, stops, logs, same: readFileSync(f, 'utf8') === orig };
+  };
+  const a = await go();
+  assert.deepEqual(a.stops, [4242]);
+  assert.equal(a.r.result?.status, 'trimmed', JSON.stringify([a.r.reason, a.r.result, a.logs]));
+  for (const o of [{ settings: { ...on, idleStop: false } }, { mtime: NOW - 29 * 60_000 }, { running: true }, { resume: false }]) {
+    const b = await go(o);
+    assert.deepEqual([b.stops, b.same], [[], true], JSON.stringify(o));
+  }
 });

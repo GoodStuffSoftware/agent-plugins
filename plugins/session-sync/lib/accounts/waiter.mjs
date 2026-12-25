@@ -38,7 +38,7 @@ import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass, owedRecords, makeLastLink, eligible, wakeClaimFile, defaultProjects } from './rcrestore.mjs';
 import { readOwed, writeOwed, recordSnapshot, snapshotChanged, noteWaiterChance } from './rcowed.mjs';
 import { trimStep, trimAtQuit } from './rctrim.mjs';
-import { queueBouncedRepairs, filterBusyRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS } from './rcrepair.mjs';
+import { queueBouncedRepairs, filterBusyRepairs, dueTurnEndRequests, serveTurnEndRequest, TURN_END_WAITER_GAP_MS, stopIdleCli } from './rcrepair.mjs';
 import { RC_DEFAULTS } from '../config.mjs';
 import { applyLocalEntries } from './localentries.mjs';
 import { afterSwitchStep } from './afterswitch.mjs';
@@ -531,7 +531,8 @@ export async function runWaiter(ctx, o = {}) {
       if (!settings) return;
       const appRunning = !!readApp(false)?.running;
       const seams = { ...(o.rcOpts && 'liveCliIds' in o.rcOpts ? { liveCliIds: o.rcOpts.liveCliIds } : {}), ...(o.rcOpts?.projects ? { projects: o.rcOpts.projects } : {}), ...(o.trimOpts ?? {}) };
-      await (o.trimStepFn ?? trimStep)(ctx, { settings, appRunning, skipCli: touched, log: (l) => o.log?.(l), ...seams });
+      const stopIdle = settings.idleStop ? (c) => (o.stopIdleFn ?? stopIdleCli)(ctx, { id: c.id, cli: c.cli, transcript: c.file, ...(o.stopIdleOpts ?? {}) }) : undefined;
+      await (o.trimStepFn ?? trimStep)(ctx, { settings, stopIdle, appRunning, skipCli: touched, log: (l) => o.log?.(l), ...seams });
     } catch (e) { o.log?.(`waiter: trim step failed: ${e?.message ?? e}`); }
   };
   /** 0.14.1 (rcTrim.trimAtQuit, off by default): the app is fully closed, so every chat still to be trimmed is, until it comes back. Never throws. */

@@ -36,6 +36,7 @@ export const TRIM_RULES = 1;
 export const TRIM_MIN_BYTES = 8 * 1024 * 1024;
 export const TRIM_CHUNK = 4 * 1024 * 1024;
 export const TRIM_QUIET_MS = 120 * 1000;
+export const TRIM_IDLE_MS = 30 * 60 * 1000;   // rcTrim.idleStop: a live chat is stopped only after this long without a write
 export const TRIM_QUIT_QUIET_MS = 10 * 1000;   // trim at quit: the CLIs are gone, only a last write has to settle
 export const TRIM_EVERY_MS = 30 * 60 * 1000;
 export const TRIM_OVER_LIMIT = 100000;
@@ -446,7 +447,9 @@ export function trimFindOne(ctx, acct, idArg, o = {}) {
  * chat per TRIM_EVERY_MS (state.lastStepAt) unless o.force; only while the app runs (o.appRunning === false: nothing); off unless settings.enabled.
  * Every candidate is judged each step (0.14.1), also a throttled one: the stat is cheap, counting rows is a stream read done only for a file big enough to
  * hold settings.rows rows (a row is at least one byte) whose size or mtime changed since its cached count.
- * o: { settings ({enabled, rows}), appRunning, appClosed (a record's isRunning flag is then stale and ignored; the live process gate stays), acct, now, force, minBytes, projects, log(line), + trimOne's seams }
+ * stopIdle(c) (0.14.1, only with settings.idleStop): when no due chat is free, one idle live chat that a trim brings to TRIM_OVER_LIMIT or less has its CLI
+ * stopped by this and is trimmed. Resolves { ok, reason }.
+ * o: { settings ({enabled, rows}), stopIdle, appRunning, appClosed (a record's isRunning flag is then stale and ignored; the live process gate stays), acct, now, force, minBytes, projects, log(line), + trimOne's seams }
  * @returns {Promise<{ran:boolean, reason?:string, result?:object, line?:string, firstReport?:boolean}>}  line = the one log line for the waiter
  */
 export async function trimStep(ctx, o = {}) {
@@ -482,18 +485,28 @@ export async function trimStep(ctx, o = {}) {
     }
     if (dirty && o.dryRun !== true) saveTrimState(ctx, state);
     if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
-    const passedOver = [];
+    const passedOver = []; const idle = [];
     for (const c of due) {
       if (o.skipCli?.has(c.cli)) { passedOver.push({ cli: c.cli, rows: c.rows, reason: 'repair-pending' }); continue; }
       // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
       if (live === undefined) live = await readLive(ctx, o);
       if (live === null) { unknown = true; break; }
       const why = c.running === true ? 'running' : live.has(lc(c.cli)) ? 'live' : now - c.mtimeMs < quiet ? 'recent' : null;
-      if (why) { passedOver.push({ cli: c.cli, rows: c.rows, reason: why }); continue; }
+      if (why) { passedOver.push({ cli: c.cli, rows: c.rows, reason: why }); if (why === 'live' && now - c.mtimeMs >= TRIM_IDLE_MS) idle.push(c); continue; }
       pick ??= c;
       if (o.dryRun !== true) break;   // a dry run goes on, to report every chat a live run would pass over
     }
     if (unknown) return { ran: false, reason: 'unknown-processes' };   // never "no process": nothing is trimmed, no throttle
+    if (!pick && settings.idleStop === true && o.stopIdle && o.dryRun !== true) {
+      for (const c of idle) {
+        let plan; try { plan = await planTrim(c.file, c.size, o); } catch { continue; }
+        if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) continue;   // a stop that would gain nothing is not made
+        const s = await o.stopIdle(c);
+        if (!s?.ok) { o.log?.(`rc-trim: idle chat ${c.cli.slice(0, 8)} not stopped (${s?.reason ?? 'error'})`); continue; }
+        o.log?.(`rc-trim: stopped the idle CLI of ${c.cli.slice(0, 8)} to trim it`);
+        live = undefined; pick = c; break;
+      }
+    }
     if (!pick) return { ran: false, reason: 'none-due', ...(passedOver.length ? { passedOver } : {}) };
     if (o.dryRun === true) { const r = await trimOne(ctx, pick, o); return { ran: true, result: r, line: trimLine(r), passedOver }; }   // no state, no throttle
     const prevEntry = state.files[pick.cli];

@@ -237,3 +237,12 @@ test('N12 trim at quit: once per stop, only with rcTrim.trimAtQuit, and only aft
   assert.ok(on[0].at >= 5);
   assert.equal(on[0].back, false);
 });
+
+test('N13 the waiter hands the trim step a stopIdle only with rcTrim.idleStop', async () => {
+  for (const idleStop of [false, true]) {
+    const seen = [];
+    await run({ setup: three, rcTrim: { enabled: true, rows: 85000, idleStop }, trimStepFn: async (_c, o) => { seen.push(typeof o.stopIdle); return { ran: false }; }, relink: async () => ({ acct: ME, live: new Set([cli(1)]) }) });
+    assert.ok(seen.length, 'called');
+    assert.equal(seen[0], idleStop ? 'function' : 'undefined');
+  }
+});

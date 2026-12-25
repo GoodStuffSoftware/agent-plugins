@@ -228,6 +228,44 @@ export async function rcRepair(ctx, o = {}) {
 }
 
 /**
+ * 0.14.1 (rcTrim.idleStop): stop the CLI of an idle chat so it can be trimmed, with rc-repair's own gates and stop: the accounts lock, not mid-turn, every CLI of
+ * the chat named by --resume, the busy guard (background work, open tool call, "cannot tell" = busy) with a fresh listing, nothing appended since, and a second
+ * listing that must show it gone. Nothing is written and the chat is not put on the owed list: it comes back on the user's next message.
+ * o: { id (session id), cli, transcript, acct, now, listProcs, stopPids, busyGuard, listTree, platform }. Returns { ok, reason, stopped }. Never throws.
+ */
+export async function stopIdleCli(ctx, o = {}) {
+  let stopped = [];
+  const no = (reason) => ({ ok: false, reason, stopped });
+  try {
+    const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
+    const cli = String(o.cli ?? '').toLowerCase();
+    if (!acct || !UUID_RE.test(cli) || !o.transcript) return no('bad-request');
+    const list = o.listProcs ?? (() => liveCliProcs({ platform: o.platform ?? ctx.platform }));
+    const nowMs = () => o.now ?? ctx.now();
+    let procs = null;
+    const guard = o.busyGuard ?? makeBusyGuard(ctx, { listTree: o.listTree ?? (o.listProcs ? async () => treeFromProcs(procs) : undefined), now: nowMs, platform: o.platform ?? ctx.platform });
+    const running = () => { const g = resolveSession(ctx, acct, o.id); return !g || g.rec.isRunning === true; };
+    const lock = await withAccountsLock(ctx, async () => {
+      procs = await list();
+      if (procs == null) return no('unknown-processes');
+      const live = procs.filter((p) => p.ids.includes(cli));
+      if (!live.length) return no('no-cli');
+      if (live.some((p) => !p.resume.includes(cli))) return no('cli-not-stoppable');
+      if (running()) return no('mid-turn');
+      const noted = noteTranscript(o.transcript);
+      const b = await guard.check({ cliSessionId: cli, transcript: o.transcript }, { fresh: true });
+      if (b.busy) return no(`busy-background: ${b.reason}`);
+      if (running() || conversationSince(o.transcript, noted)) return no('mid-turn');
+      stopped = (o.stopPids ?? ((pids) => realStopPids(pids)))(live.map((p) => p.pid)) ?? [];
+      procs = await list();
+      if (procs == null) return no('unknown-processes');
+      return procs.some((p) => p.ids.includes(cli)) ? no('cli-still-live') : { ok: true, reason: null, stopped };
+    });
+    return lock.ok ? lock.value : no('locked');
+  } catch (e) { return no(String(e?.message ?? e).slice(0, 200)); }
+}
+
+/**
  * 0.13.0 (rc-fixes-plan 3.4, 5): the chat whose process a repair stopped is owed a wake: it goes on the owed list (rc-owed.json, why 'repair'), so the next batch brings it
  * back, and it leaves the list by itself once its CLI is live again with a link (dropOwed). Called with the chat's CLI session id after the repair released the lock, so it takes
  * the accounts lock itself (three tries with a short wait: another pass holds it only briefly). Only a chat that is eligible for the restore is added; a missing owed file is made.
