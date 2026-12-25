@@ -214,6 +214,35 @@ test('T1b the waiter notes its chance on a big chat once its pass has looked at 
   assert.equal(mark(locked.w)?.waiterAt ?? null, null, 'a pass that did not run');
 });
 
+test('R3 trim at quit: a pass refused because a process is live or unknown is asked again while the app stays closed, for 10 minutes at most', async () => {
+  const go = async ({ refusals, tickMs = null }) => {
+    const calls = []; let n = 0; let skew = 0;
+    const answers = ['claude-alive', 'claude-unknown', 'unknown-processes'];
+    await run({
+      setup: three, rcTrim: { enabled: true, rows: 85000, trimAtQuit: true }, trimStepFn: async () => ({ ran: false }), relink: async () => ({ acct: ME, live: new Set() }), liveCliIds: () => new Set(), steps: 60,
+      extra: (w) => {
+        let t = 0;
+        return {
+          clock: () => (t += 100) + skew,   // the waiter's loop clock, jumped ahead to reach the retry bound
+          trimAtQuitFn: async (_ctx, o) => { calls.push({ at: n, back: o.appRunning() }); return calls.length <= refusals ? { ran: false, reason: answers[(calls.length - 1) % 3], results: [] } : { ran: true, results: [] }; },
+          sleep: async () => {
+            n++;
+            if (tickMs && calls.length) skew += tickMs;
+            if (n === 5) writeFileSync(process.env.SESSION_SYNC_TEST_APP_STATE, JSON.stringify({ running: false, signedIn: ME }));
+            if (n >= 60) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } }
+          },
+        };
+      },
+    });
+    return calls;
+  };
+  const retried = await go({ refusals: 3 });
+  assert.equal(retried.length, 4, 'three refusals, then the pass runs and the stop is settled');
+  assert.ok(retried.every((c) => !c.back && c.at >= 5), 'never while the app runs');
+  const bounded = await go({ refusals: 1000, tickMs: 4 * 60_000 });
+  assert.equal(bounded.length, 3, 'asked at 0, 4 and 8 minutes, not after 10');
+});
+
 test('N12 trim at quit: once per stop, only with rcTrim.trimAtQuit, and only after the app has quit', async () => {
   const go = async (trimAtQuit) => {
     const calls = []; let n = 0;

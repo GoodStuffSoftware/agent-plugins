@@ -92,6 +92,7 @@ export async function sweepWithRetry(pass, o = {}) {
   return { passes, left };
 }
 const RC_MAX_TRIES = 3;
+export const QUIT_TRIM_RETRY_MS = 10 * 60 * 1000;   // trim at quit: how long after the app stopped a refused pass is asked again
 
 export const HEARTBEAT_STALE_MS = 5 * 60 * 1000;
 export const MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -535,14 +536,19 @@ export async function runWaiter(ctx, o = {}) {
       await (o.trimStepFn ?? trimStep)(ctx, { settings, stopIdle, appRunning, skipCli: touched, log: (l) => o.log?.(l), ...seams });
     } catch (e) { o.log?.(`waiter: trim step failed: ${e?.message ?? e}`); }
   };
-  /** 0.14.1 (rcTrim.trimAtQuit, off by default): the app is fully closed, so every chat still to be trimmed is, until it comes back. Never throws. */
+  /**
+   * 0.14.1 (rcTrim.trimAtQuit, off by default): the app is fully closed, so every chat still to be trimmed is, until it comes back. Never throws.
+   * False = a process was still live or could not be listed, so ask again on a later tick; true = nothing more to try for this stop.
+   */
   const quitTrim = async () => {
     try {
       const settings = trimCfg();
-      if (!settings?.trimAtQuit) return;
+      if (!settings?.trimAtQuit) return true;
       const seams = { ...(o.rcOpts && 'liveCliIds' in o.rcOpts ? { liveCliIds: o.rcOpts.liveCliIds } : {}), ...(o.rcOpts?.projects ? { projects: o.rcOpts.projects } : {}), ...(o.trimOpts ?? {}) };
-      await (o.trimAtQuitFn ?? trimAtQuit)(ctx, { settings, appRunning: () => !!readApp(false)?.running, between: () => beat(), log: (l) => o.log?.(l), ...seams });
-    } catch (e) { o.log?.(`waiter: trim at quit failed: ${e?.message ?? e}`); }
+      const log = (l) => { if (l !== w.quitLog) { w.quitLog = l; o.log?.(l); } };   // a retry that is refused again says so once
+      const r = await (o.trimAtQuitFn ?? trimAtQuit)(ctx, { settings, appRunning: () => !!readApp(false)?.running, between: () => beat(), log, ...seams });
+      return !['claude-alive', 'claude-unknown', 'unknown-processes'].includes(r?.reason);
+    } catch (e) { o.log?.(`waiter: trim at quit failed: ${e?.message ?? e}`); return true; }
   };
   /** The live relink, then (every ordinary pass, not the switch sweep) the owed-list snapshot and the trim step: a throw or a skip in one never stops the other. */
   const liveStep = async (all) => {
@@ -772,7 +778,7 @@ export async function runWaiter(ctx, o = {}) {
   };
   // the watcher's own state: events only set flags (S6: an event is a hint, the poll does the same work)
   const w = { dirty: false, dirtyAt: 0, event: false, coolUntil: 0, fullDone: false, settledProbeAt: -Infinity, uiMuteUntil: 0,
-    rcDone: false, quitTrimDone: false, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
+    rcDone: false, quitTrimDone: false, quitStopAt: null, quitLog: null, rcTries: 0, rcRefreshAt: 0, rcLaunch: null, uiEndedAt: 0, liveAt: clock(), spawnDone: false, spawnSeen: '',
     idAligned: null, idAt: -Infinity, idFails: 0, idRetryAt: 0, idFailAcct: undefined,
     sweep: null, sweeping: false, sweepAgain: false, sweepAt: null, sweepFailUntil: 0, idPass: null, idPassing: false, idPassFailUntil: 0, pend: null, pendBusy: false, pendAt: -Infinity, pendLoggedKey: '',
     turnEnd: null, turnEnding: false, turnEndNext: new Map() };
@@ -843,7 +849,7 @@ export async function runWaiter(ctx, o = {}) {
       const app = stopWatch.read({ now, ...(skipProbe ? { probeProcesses: false } : {}) });
       nullStreak = app.s2 === null && app.s1 === false ? nullStreak + 1 : 0;
       if (app.fullAllowed) { if (!negatives) firstNegAt = now; negatives++; } else { negatives = 0; }
-      if (app.running) { w.fullDone = false; w.rcDone = false; w.quitTrimDone = false; w.rcTries = 0; w.spawnDone = false; }
+      if (app.running) { w.fullDone = false; w.rcDone = false; w.quitTrimDone = false; w.quitStopAt = null; w.quitLog = null; w.rcTries = 0; w.spawnDone = false; }
       if (app.running && w.rcLaunch && rcCfg()) rcLaunchLook();
       else if (!app.running && w.rcDone && rcCfg() && clock() - w.rcRefreshAt >= rcRefreshMs) await rcRefresh();
       // the live relink, every liveEveryMs while the app runs (the first look after an app start is the wake hook's)
@@ -937,8 +943,12 @@ export async function runWaiter(ctx, o = {}) {
         }
         // Remote Control restore: after the account pass (the records are one inode per conversation by now), once per stop
         if (watching && w.fullDone && !w.rcDone && rcCfg() && w.rcTries < RC_MAX_TRIES) { await rcStep(); if (!w.rcDone) { negatives = 0; await sleep(pollMs); continue; } }
-        // the trim at quit: after the restore (the links are in place), once per stop; needs rcRestore like the trim step
-        if (watching && w.rcDone && !w.quitTrimDone && rcCfg()) { w.quitTrimDone = true; await quitTrim(); }
+        // the trim at quit: after the restore (the links are in place), done once per stop, asked again for QUIT_TRIM_RETRY_MS while a process is in the way; needs rcRestore like the trim step
+        if (watching && w.rcDone && !w.quitTrimDone && rcCfg()) {
+          w.quitStopAt ??= clock();
+          if (clock() - w.quitStopAt <= QUIT_TRIM_RETRY_MS) w.quitTrimDone = await quitTrim();
+          else { w.quitTrimDone = true; o.log?.('waiter: trim at quit given up for this stop, a process was still live or unknown'); }
+        }
         // the spawn fix with rcRestore off (with it on, the step above did it): once per stop
         if (watching && w.fullDone && !w.spawnDone && !rcCfg()) await spawnStop();
       }
