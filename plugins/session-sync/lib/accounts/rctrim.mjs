@@ -517,7 +517,7 @@ export async function trimStep(ctx, o = {}) {
         const free = freeBytes(c.file, o);
         if (free === null || free < 3 * c.size) continue;   // trimOne's disk gate, before anything is stopped
         const refused = () => { (state.idleSkip ??= {})[c.cli] = { size: c.size, mtimeMs: c.mtimeMs, at: now }; for (const [k, v] of Object.entries(state.idleSkip)) if (now - v.at >= TRIM_EVERY_MS) delete state.idleSkip[k]; saveTrimState(ctx, state); };
-        let plan; try { plan = await planTrim(c.file, c.size, o); } catch { continue; }
+        let plan; try { plan = await planTrim(c.file, c.size, o); } catch { refused(); continue; }   // R5: not re-read every pass
         if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) { refused(); continue; }   // a stop that would gain nothing is not made
         const s = await o.stopIdle(c);
         stopTried = !!(s?.ok || s?.attempted || s?.stopped?.length);

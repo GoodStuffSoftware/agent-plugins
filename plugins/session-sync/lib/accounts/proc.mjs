@@ -121,15 +121,15 @@ export function liveCliProcs(o = {}) {
 
 const ALIVE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  `Get-CimInstance -ClassName Win32_Process -Filter "Name='claude.exe' OR Name='node.exe'" | ForEach-Object { 'P' + [char]9 + [string]$_.Name + [char]9 + (([string]$_.CommandLine) -replace '[\\t\\r\\n]', ' ') }`,
+  `Get-CimInstance -ClassName Win32_Process -Filter "Name='claude.exe' OR Name='node.exe' OR Name='bun.exe' OR Name='bunx.exe'" | ForEach-Object { 'P' + [char]9 + [string]$_.Name + [char]9 + (([string]$_.CommandLine) -replace '[\\t\\r\\n]', ' ') }`,
   `'${END_MARK}'`,
 ].join('; ');
 /** A node process that is a Claude CLI (an npm install, or the agent SDK's). */
 const NODE_CLAUDE = /@anthropic-ai[\\/]claude-(?:code|agent-sdk)|claude-code[\\/]cli\.[cm]?js/i;
 
 /**
- * true: a Claude process of any kind is in the listing (every claude.exe, the desktop app's included, or a node.exe running Claude Code). false: none is.
- * null: cannot tell (the listing is not complete, or a node.exe has no readable command line). No command line is kept.
+ * true: a Claude process of any kind is in the listing (every claude.exe, the desktop app's included, or a node.exe or bun.exe running Claude Code). false: none is.
+ * null: cannot tell (the listing is not complete, or a node.exe or bun.exe has no readable command line). No command line is kept.
  */
 export function parseClaudeAlive(stdout) {
   const lines = String(stdout ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
