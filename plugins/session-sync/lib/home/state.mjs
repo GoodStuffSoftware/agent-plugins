@@ -10,7 +10,7 @@
  * Node built-ins and state.mjs only. Every reader swallows its errors (missing or unreadable means "not set").
  */
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, renameRetry, sleepSync, lockBusy } from '../accounts/state.mjs';
 import { pidAlive } from '../lock.mjs';
@@ -26,13 +26,16 @@ export function readHome(ctx) {
   return h && h.v === 1 && SID_RE.test(h.cliSessionId ?? '') ? h : null;
 }
 /**
- * 0.14.1: is this chat the session-sync home chat, by its CLI session id or its record id? The idle stop must never stop it, `home wait` running or not.
- * A home.json that is there but cannot be read answers yes for every chat: cannot tell which one it is.
+ * 0.14.1: the idle stop's gate on the home chat, which it must never stop, `home wait` running or not. Returns null when the chat may be stopped, else why not:
+ * 'home-chat' (its record id or one of the CLI session ids is the home chat's), or, when it cannot be told which chat that is, for every chat:
+ * 'home-missing' (no home.json), 'home-unreadable' (any other read error) or 'home-invalid'. Stricter than readHome, and one read, so the answer and the compare agree.
  */
-export function isHomeChat(ctx, { id = null, cli = null } = {}) {
-  const home = readHome(ctx);
-  if (!home) return existsSync(homeFile(ctx));
-  return (!!cli && String(cli).toLowerCase() === home.cliSessionId.toLowerCase()) || (!!id && id === home.localId);
+export function idleStopHomeBar(ctx, { id = null, clis = [] } = {}) {
+  let text; try { text = readFileSync(homeFile(ctx), 'utf8'); } catch (e) { return e?.code === 'ENOENT' ? 'home-missing' : 'home-unreadable'; }
+  let h; try { h = JSON.parse(text); } catch { return 'home-invalid'; }
+  if (!(h && h.v === 1 && SID_RE.test(h.cliSessionId ?? ''))) return 'home-invalid';
+  const mine = h.cliSessionId.toLowerCase();
+  return clis.some((c) => !!c && String(c).toLowerCase() === mine) || (!!id && id === h.localId) ? 'home-chat' : null;
 }
 /**
  * The role of a session, from config and home.json alone (one small read; no store, no process check): 'legacy' (home.routing false),

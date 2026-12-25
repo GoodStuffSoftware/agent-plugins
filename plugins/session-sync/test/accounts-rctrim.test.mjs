@@ -5,7 +5,7 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
@@ -506,6 +506,7 @@ test('idle stop-and-trim: only with rcTrim.idleStop, only a chat idle 30 minutes
   const go = async ({ settings = on, mtime = OLD, running = false, resume = true } = {}) => {
     const w = world(); const orig = render(fixture(), '\n', true, true);
     const f = chat(w, 1, orig, { mtime, rec: { isRunning: running } });
+    otherHome(w);
     let live = true; const stops = []; const logs = [];
     const stopIdle = (c) => stopIdleCli(w.ctx, { id: c.id, cli: c.cli, transcript: c.file,
       listProcs: async () => (live ? [{ pid: 4242, ids: [cliOf(1)], resume: resume ? [cliOf(1)] : [] }] : []),
@@ -522,10 +523,14 @@ test('idle stop-and-trim: only with rcTrim.idleStop, only a chat idle 30 minutes
   }
 });
 
+/** A home chat that is none of the test chats: the idle stop stops nothing while the home is unknown. */
+const otherHome = (w) => writeHome(w.ctx, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 9)}`, setAt: NOW });
+
 /** One idle live chat per number in `ns`, a real stopIdleCli over fake processes. `stop(pid, live)` may leave the process alive or make the listing unreadable. */
 function idleWorld(ns, { stop, over = {} } = {}) {
   const w = world(); const orig = render(fixture(), '\n', true, true);
   const files = ns.map((n) => chat(w, n, orig));
+  otherHome(w);
   const live = new Set(ns.map(cliOf)); const stops = []; const logs = []; const st = { unreadable: false };
   const listProcs = async () => (st.unreadable ? null : ns.filter((n) => live.has(cliOf(n))).map((n) => ({ pid: n, ids: [cliOf(n)], resume: [cliOf(n)] })));
   const stopPids = (pids) => { for (const p of pids) { stops.push(p); if (stop) stop(p, st, live); else live.delete(cliOf(p)); } return pids; };
@@ -553,6 +558,31 @@ test('idle stop never stops the session-sync home chat, by CLI id or record id, 
   writeFileSync(homeFile(c.w.ctx), '{ not json');
   await trimStep(c.w.ctx, c.o);
   assert.deepEqual(c.stops, [], 'a home file that cannot be read: nothing is stopped');
+});
+
+test('idle stop stops nothing while home.json is missing, unreadable or invalid, and records why', async () => {
+  const cases = {
+    'home-missing': (file) => rmSync(file),
+    'home-unreadable': (file) => { rmSync(file); mkdirSync(file); },
+    'home-invalid': (file) => writeFileSync(file, '{"v":1,"cliSessionId":"nope"}'),
+  };
+  for (const [why, spoil] of Object.entries(cases)) {
+    const a = idleWorld([1]);
+    spoil(homeFile(a.w.ctx));
+    const direct = await a.stopIdle({ id: `local_${uuid('c', 1)}`, cli: cliOf(1), file: a.files[0] });
+    assert.deepEqual([direct.ok, direct.reason, direct.attempted], [false, why, false]);
+    const r = await trimStep(a.w.ctx, a.o);
+    await trimStep(a.w.ctx, a.o);
+    assert.deepEqual([a.stops, r.result], [[], undefined], why);
+    assert.equal(readFileSync(a.files[0], 'utf8'), a.orig);
+    assert.equal(loadTrimState(a.w.ctx).idleBlocked?.reason, why);
+    assert.equal(a.logs.filter((l) => l.includes(why)).length, 1, 'logged once while the reason stays the same');
+    if (why === 'home-unreadable') rmSync(homeFile(a.w.ctx), { recursive: true });
+    otherHome(a.w);
+    await trimStep(a.w.ctx, a.o);
+    assert.deepEqual(a.stops, [1], 'with the home chat known again the idle chat is stopped');
+    assert.equal(loadTrimState(a.w.ctx).idleBlocked, undefined);
+  }
 });
 
 test('idle stop: one stop per pass, also when the check after it fails or still shows the CLI; the outcome is recorded and throttles', async () => {

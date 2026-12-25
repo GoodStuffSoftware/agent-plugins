@@ -28,7 +28,7 @@ import { readSignedIn } from './appstate.mjs';
 import { accountRecords, bySession, eligible, findTranscript, defaultProjects, stamp, pruneBackups } from './rcrestore.mjs';
 import { liveCliIds } from './proc.mjs';
 import { cleanIdentityTemps } from './transcript-identity.mjs';
-import { isHomeChat } from '../home/state.mjs';
+import { idleStopHomeBar } from '../home/state.mjs';
 import { claudeAlive } from './proc.mjs';
 
 export { RC_TRIM_DEFAULTS };
@@ -503,8 +503,15 @@ export async function trimStep(ctx, o = {}) {
     }
     if (unknown) return { ran: false, reason: 'unknown-processes' };   // never "no process": nothing is trimmed, no throttle
     if (!pick && settings.idleStop === true && o.stopIdle && o.dryRun !== true) {
-      for (const c of idle) {
-        if (isHomeChat(ctx, { id: c.id, cli: c.cli })) continue;   // not even read
+      // no usable home.json: cannot tell which chat is the home, so none is stopped this pass; the reason is kept, and logged when it changes
+      const cannotTell = idle.length ? idleStopHomeBar(ctx) : null;
+      if (idle.length && (state.idleBlocked?.reason ?? null) !== cannotTell) {
+        if (cannotTell) { state.idleBlocked = { reason: cannotTell, at: now }; o.log?.(`rc-trim: no idle chat is stopped (${cannotTell}): the home chat is not known, set it with "accounts home set"`); }
+        else delete state.idleBlocked;
+        saveTrimState(ctx, state);
+      }
+      for (const c of cannotTell ? [] : idle) {
+        if (idleStopHomeBar(ctx, { id: c.id, clis: [c.cli] })) continue;   // not even read
         const was = state.idleSkip?.[c.cli];   // refused a moment ago and unchanged: not read or checked again until the next window
         if (was && was.size === c.size && was.mtimeMs === c.mtimeMs && now - was.at < TRIM_EVERY_MS) continue;
         const free = freeBytes(c.file, o);
