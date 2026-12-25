@@ -78,6 +78,7 @@ import { webRoute, webForAccount, webLine, pickItem, addWeb, cliAccount } from '
 import { readProfiles, addProfile, removeProfile, checkProfiles, recordWebAdd, claimProfileRun } from './accounts/cliprofiles.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf, ownOrgOf } from './accounts/connsets.mjs';
 import { setFixerHold, holdReadyLine, holdClearLine, clearHoldAfterDone } from './accounts/fixerhold.mjs';
+import { checkFlags } from './accounts/cliflags.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -1435,6 +1436,8 @@ function connectorApproveCommand(ctx, args) {
 
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
+  const bad = checkFlags(sub, args);   // 0.14.1: --help and a mistyped flag run nothing
+  if (bad) { if (bad.code) console.error(bad.text); else console.log(bad.text); return bad.code; }
   const ctx = makeCtx();
   const hook = args.includes('--from-hook');
   const has = (f) => args.includes(f);

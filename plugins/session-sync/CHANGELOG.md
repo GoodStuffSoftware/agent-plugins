@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.1 - 2026-12-24
+
+### Fixed
+
+* **session-sync:** `accounts <command> --help` prints the usage line and does nothing else, and an unknown flag is refused (exit 2). Before, `accounts rc-trim --help` or a mistyped flag ran a real trim.
+
 ## 0.14.0 - 2026-12-20
 
 ### Fixed
