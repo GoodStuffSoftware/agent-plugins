@@ -9,6 +9,7 @@
 * **session-sync:** `accounts <command> --help` prints the usage line and does nothing else, and an unknown flag is refused (exit 2). Before, `accounts rc-trim --help` or a mistyped flag ran a real trim.
 * **session-sync:** after an account switch, a running chat whose Remote Control link still belongs to the other account stays on the reconnect list. It was dropped as already back. A link whose account cannot be told counts as before.
 * **session-sync:** `accounts` commands also refuse a stray word (exit 2). Before, `accounts rc-trim help` ran a real trim.
+* **session-sync:** `accounts` commands refuse `--flag=value` where the flag takes no value, or reads it only as a separate word (exit 2). Before, `accounts rollback --dry-run=true` ran a real rollback.
 
 ### Added
 

@@ -56,3 +56,33 @@ test('every flag the skills, hooks and README pass to an accounts command is acc
   }
   assert.deepEqual(refused, []);
 });
+
+test('--flag=value on a switch is refused: it must not run the real command', () => {
+  const w = cworld();
+  for (const [sub, flag] of [['rollback', '--dry-run=true'], ['rectify', '--dry-run=1'], ['unlink', '--when-app-exits=true']]) {
+    const r = w.run(['accounts', sub, flag]);
+    assert.equal(r.status, 2, `${sub} ${flag}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`${flag.split('=')[0]} takes no =value`));
+    assert.match(r.stderr, new RegExp(`Usage: accounts ${sub}`));
+    assert.equal(r.stdout, '');
+  }
+  const cases = [['rollback', '--exact=1'], ['rc-repair', 'abc', '--dry-run=1'], ['rc-repair', 'abc', '--stop-cli=1'], ['rc-sweep', '--dry-run=true'],
+    ['rc-sweep', '--before=2026-01-01'], ['rc-restore', '--live', '--dry-run=1'], ['rc-spawn-fix', '--dry-run=1'], ['rc-trim', '--dry-run=1'],
+    ['connector-check', '--dry-run=1'], ['cli-identity', 'align', '--dry-run=1'], ['local-entry', 'apply', '--dry-run=1'], ['plugins', 'mirror', '--dry-run=1'],
+    ['link', '--now=1'], ['go-live', '--yes=1'], ['ready', '--live=0'], ['connector-approve', '--standing=false'], ['rc-identity', '--apply=no']];
+  for (const [sub, ...a] of cases) assert.equal(checkFlags(sub, a)?.code, 2, `${sub} ${a.join(' ')}`);
+  for (const [sub, a] of [['ready', '--to=ab'], ['connector-waive', '--remove=x'], ['connector-approve', '--provider=a=b@c.d']]) assert.equal(checkFlags(sub, [a]), null, `${sub} ${a}`);
+});
+
+test('a stray word is refused on every subcommand, and the words a subcommand takes still pass', () => {
+  for (const [sub, ...a] of [['unlink', 'help'], ['rollback', 'dry-run'], ['link', 'now'], ['rectify', 'dry'], ['rc-sweep', 'help'], ['go-live', 'yes'],
+    ['connector-add-web', 'Google', 'Drive'], ['rc-repair', 'abc', 'dry-run']]) assert.equal(checkFlags(sub, a)?.code, 2, `${sub} ${a.join(' ')}`);
+  for (const [sub, ...a] of [['answer', 'yes'], ['rc-repair', 'abc', '--dry-run'], ['rc-restore', 'install-logon-task'], ['connector-add-web', '--all', '--to', 'ab'],
+    ['connector-waive', 'Gmail', '--reason', 'x y'], ['connector-waive', '--remove', 'Gmail', '--account', 'ab'], ['cli-profile', 'add', 'C:/x'],
+    ['cli-identity', 'capture', '--profile', 'C:/x'], ['plugins', 'restore', 'p', '--account', 'ab'], ['local-entry', 'add', 'n', 'https://x'],
+    ['after-switch', '--apply', '--session', 'ab'], ['wait', '--reason', 'link'], ['connectors', '--restore-plan', '--to', 'ab']]) assert.equal(checkFlags(sub, a), null, `${sub} ${a.join(' ')}`);
+});
+
+test('--help on an internal helper runs nothing', () => {
+  for (const sub of ['launch-detached', 'golive-run', 'rc-turn-end-run']) assert.equal(checkFlags(sub, ['--help'])?.code, 0, sub);
+});

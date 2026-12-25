@@ -33,19 +33,48 @@ const T = {
   wait: ['--reason', '[--reason <why>]'],
 };
 
-/** Subcommands that take no positional word: only these flags, each exact, and the word after a value flag. A stray word or `--id=x` would otherwise run the real thing. */
-const STRICT = { 'rc-trim': ['--id'] };
+/** Flags whose next word is their value. Every other flag is a switch. */
+const VALUE = {
+  ready: '--to', 'rc-sweep': '--before', 'rc-trim': '--id', 'rc-identity': '--to --days', 'connector-check': '--since', connectors: '--to',
+  'connector-add-web': '--to', 'connector-waive': '--account --reason --remove', 'connector-approve': '--account --org-name --provider',
+  'connector-stale': '--days', 'cli-identity': '--profile', 'after-switch': '--session', 'bus-failures': '--since', plugins: '--account', wait: '--reason',
+};
 
-/** null = run it; else { code: 0 (help) | 2 (unknown flag or stray word), text }. A subcommand that is not listed is left to the dispatcher. */
+/**
+ * The only flags that may also be written `--flag=value`: the dispatcher reads that form for these. It matches every other flag as an exact word, so
+ * `--dry-run=true` would not be seen and the real command would run.
+ */
+const EQUALS = { ready: '--to', 'connector-waive': '--account --reason --remove', 'connector-approve': '--account --org-name --provider' };
+
+/** How many words that are neither a flag nor a flag's value a subcommand takes (none when not listed). A stray word would otherwise run the real thing. */
+const WORDS = {
+  answer: 1, 'rc-repair': 1, 'rc-restore': 1, 'connector-add-web': 1, 'connector-waive': 1, 'cli-profile': 2, 'cli-identity': 1, plugins: 2, 'local-entry': 3,
+};
+
+/** Helpers the plugin starts itself: their arguments are not checked, but `--help` must not run them. */
+const INTERNAL = ['launch-detached', 'golive-run', 'rc-turn-end-run'];
+
+const words = (s) => new Set((s ?? '').split(' ').filter(Boolean));
+
+/** null = run it; else { code: 0 (help) | 2 (unknown flag, `=value` on a switch or stray word), text }. A subcommand that is not listed is left to the dispatcher. */
 export function checkFlags(sub, args) {
-  if (!Object.hasOwn(T, sub)) return null;
+  const help = args.includes('--help') || args.includes('-h');
+  if (!Object.hasOwn(T, sub)) return help && INTERNAL.includes(sub) ? { code: 0, text: `Usage: accounts ${sub} (internal helper; nothing was run)` } : null;
   const [flags, synopsis] = T[sub];
   const usage = `Usage: accounts ${sub} ${synopsis} [--json]`;
-  if (args.includes('--help') || args.includes('-h')) return { code: 0, text: usage };
-  const known = new Set([...flags.split(' ').filter(Boolean), '--json']);
-  const bad = args.find((a) => a.startsWith('-') && !known.has(a.split('=')[0]));
-  if (bad !== undefined) return { code: 2, text: `accounts ${sub}: unknown flag ${bad.split('=')[0]}\n${usage}` };
-  if (!Object.hasOwn(STRICT, sub)) return null;
-  const stray = args.find((a, i) => !known.has(a) && !STRICT[sub].includes(args[i - 1]));
-  return stray === undefined ? null : { code: 2, text: `accounts ${sub}: unexpected argument ${stray}\n${usage}` };
+  if (help) return { code: 0, text: usage };
+  const refuse = (why) => ({ code: 2, text: `accounts ${sub}: ${why}\n${usage}` });
+  const known = new Set([...words(flags), '--json']);
+  const value = words(VALUE[sub]);
+  const equals = words(EQUALS[sub]);
+  let taken = 0;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('-')) {
+      const name = a.split('=')[0];
+      if (!known.has(name)) return refuse(`unknown flag ${name}`);
+      if (name !== a && !equals.has(name)) return refuse(value.has(name) ? `write ${name} <value>, not ${name}=<value>` : `${name} takes no =value`);
+    } else if (!value.has(args[i - 1]) && ++taken > (WORDS[sub] ?? 0)) return refuse(`unexpected argument ${a}`);
+  }
+  return null;
 }
