@@ -33,7 +33,10 @@ const T = {
   wait: ['--reason', '[--reason <why>]'],
 };
 
-/** null = run it; else { code: 0 (help) | 2 (unknown flag), text }. A subcommand that is not listed is left to the dispatcher. */
+/** Subcommands that take no positional word: only these flags, each exact, and the word after a value flag. A stray word or `--id=x` would otherwise run the real thing. */
+const STRICT = { 'rc-trim': ['--id'] };
+
+/** null = run it; else { code: 0 (help) | 2 (unknown flag or stray word), text }. A subcommand that is not listed is left to the dispatcher. */
 export function checkFlags(sub, args) {
   if (!Object.hasOwn(T, sub)) return null;
   const [flags, synopsis] = T[sub];
@@ -41,5 +44,8 @@ export function checkFlags(sub, args) {
   if (args.includes('--help') || args.includes('-h')) return { code: 0, text: usage };
   const known = new Set([...flags.split(' ').filter(Boolean), '--json']);
   const bad = args.find((a) => a.startsWith('-') && !known.has(a.split('=')[0]));
-  return bad === undefined ? null : { code: 2, text: `accounts ${sub}: unknown flag ${bad.split('=')[0]}\n${usage}` };
+  if (bad !== undefined) return { code: 2, text: `accounts ${sub}: unknown flag ${bad.split('=')[0]}\n${usage}` };
+  if (!Object.hasOwn(STRICT, sub)) return null;
+  const stray = args.find((a, i) => !known.has(a) && !STRICT[sub].includes(args[i - 1]));
+  return stray === undefined ? null : { code: 2, text: `accounts ${sub}: unexpected argument ${stray}\n${usage}` };
 }

@@ -23,6 +23,17 @@ test('rc-trim: --help prints usage, a typo is refused, neither takes a step', ()
   assert.doesNotMatch(h.stdout + t.stdout, /skipped|would trim/);
 });
 
+test('rc-trim: a stray word is refused with usage and runs nothing', () => {
+  const w = cworld();
+  const r = w.run(['accounts', 'rc-trim', 'help']);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /unexpected argument help/);
+  assert.match(r.stderr, /Usage: accounts rc-trim/);
+  assert.doesNotMatch(r.stdout, /skipped|would trim|trimmed/);
+  for (const a of [['help'], ['--dry-run', 'x'], ['--id', 'ab', 'cd'], ['--id=ab'], ['--dry-run=false']]) assert.equal(checkFlags('rc-trim', a)?.code, 2, a.join(' '));
+  assert.equal(checkFlags('rc-trim', ['--json', '--id', 'ab', '--dry-run']), null);
+});
+
 test('checkFlags: known flags pass, unknown ones and -h are caught, unlisted subcommands are left alone', () => {
   assert.equal(checkFlags('rc-trim', ['--dry-run', '--id', 'abcd1234', '--json']), null);
   assert.equal(checkFlags('connector-waive', ['--account=ab', '--reason', 'x y']), null);
