@@ -809,7 +809,7 @@ export function owedRecords(ctx, acct) {
 }
 
 /** (cliId) => the id of the last link row of that chat's transcript, or '' (none, no transcript, or a file over the hook's size cap). Only asked for chats that have a live CLI. */
-export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024 } = {}) {
+export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024, foreign = null } = {}) {
   const byCli = new Map();
   for (const r of recs) if (r.here && r.cli) byCli.set(r.cli, r.rec);
   return (cli) => {
@@ -818,7 +818,8 @@ export function makeLastLink(projects, recs, { maxBytes = 8 * 1024 * 1024 } = {}
     if (!tp) return '';
     let id = '';
     scanBridgeEntries(tp, (e) => { id = typeof e.bridgeSessionId === 'string' ? e.bridgeSessionId : ''; return true; }, { maxBytes });
-    return id;
+    // 0.14.1: a link owned by another account than the signed-in one is no link (the chat stays owed). Unknown owner: counts as a link, as before.
+    return id && foreign?.classify(id, tp) === 'foreign' ? '' : id;
   };
 }
 
@@ -918,12 +919,14 @@ export async function decideWake(ctx, o = {}) {
     const lv = typeof fn === 'function' ? await fn() : fn;
     const live = lv == null ? null : new Set([...lv].map(lc));
     if (!live) { log(`rc-owed: the process list could not be read, no reconnect this time, account ${prefix}`); return { act: false, reason: 'unknown-processes' }; }
-    const lastLink = makeLastLink(o.projects ?? defaultProjects(), recs);
+    const foreign = makeForeign(ctx, acct);
+    const lastLink = makeLastLink(o.projects ?? defaultProjects(), recs, { foreign });
     const eo = { start: startedAt, acct, now, recs, live, lastLink, eligible, days: s.days, claimExists: kind !== 'start' || baseline };
     const rolled = rollOwed(state, eo);
     if (!rolled.state) return { act: false, reason: 'unknown-processes' };
     const pick = baseline ? { state: rolled.state, ids: [], skipped: null, gaveUp: [], dropped: [] }
       : pickBatch(rolled.state, { now, recs, live, lastLink, freeMem: freeBytes, wakeMax: s.wakeMax ?? RC_DEFAULTS.wakeMax, promptId: found.rec.sessionId, log });
+    foreign.flush();   // 0.14.1: the owner of each link looked at is kept in rc-links.json
     if (pick.skipped) { try { writeOwed(owedFile(ctx), pick.state); } catch { /* retried */ } return { act: false, reason: 'low-memory' }; }
     const st = pick.state;
     let name = null; let content = '';

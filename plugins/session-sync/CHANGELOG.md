@@ -5,6 +5,7 @@
 ### Fixed
 
 * **session-sync:** `accounts <command> --help` prints the usage line and does nothing else, and an unknown flag is refused (exit 2). Before, `accounts rc-trim --help` or a mistyped flag ran a real trim.
+* **session-sync:** after an account switch, a running chat whose Remote Control link still belongs to the other account stays on the reconnect list. It was dropped as already back. A link whose account cannot be told counts as before.
 
 ## 0.14.0 - 2026-12-20
 

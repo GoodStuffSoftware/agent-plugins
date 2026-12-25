@@ -34,7 +34,7 @@ import { PLUGIN_VERSION, codeHash, compareVersions } from './version.mjs';
 import { verifyProcess, WAITER_MARKER } from './procid.mjs';
 import { nullUi, progressInfo } from './progress.mjs';
 import { spawnFixCore, spawnFixStep, spawnLine } from './rcspawn.mjs';
-import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS } from './rclinks.mjs';
+import { recentSwitch, readSweepDone, writeSweepDone, sweepRanFor, SWEEP_RECENT_MS, SWEEP_SECOND_MS, makeForeign } from './rclinks.mjs';
 import { rcQuitStep, rcDoneText, RC_START_TEXT, readLaunchOutcome, defaultAppLog, MARKER_REFRESH_MS, liveRelinkPass, owedRecords, makeLastLink, eligible, wakeClaimFile, defaultProjects } from './rcrestore.mjs';
 import { readOwed, writeOwed, recordSnapshot, snapshotChanged, noteWaiterChance } from './rcowed.mjs';
 import { trimStep } from './rctrim.mjs';
@@ -487,8 +487,10 @@ export async function runWaiter(ctx, o = {}) {
         if (!old && claimExists) return 'init-left-to-prompt';
         const now = o.rcOpts?.now ?? ctx.now();
         const recs = owedRecords(ctx, acct);
-        const lastLink = makeLastLink(o.rcOpts?.projects ?? defaultProjects(), recs);
+        const foreign = makeForeign(ctx, acct);
+        const lastLink = makeLastLink(o.rcOpts?.projects ?? defaultProjects(), recs, { foreign });
         const r = recordSnapshot(old, { start, acct, now, recs, live, lastLink, eligible, days, claimExists });
+        foreign.flush();   // 0.14.1: the owner of each link looked at is kept in rc-links.json
         if (!r.state) return 'nothing';
         if (!snapshotChanged(old, r.state)) return 'same';
         writeOwed(file, r.state);
