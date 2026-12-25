@@ -29,6 +29,7 @@ import { accountRecords, bySession, eligible, findTranscript, defaultProjects, s
 import { liveCliIds } from './proc.mjs';
 import { cleanIdentityTemps } from './transcript-identity.mjs';
 import { isHomeChat } from '../home/state.mjs';
+import { claudeAlive } from './proc.mjs';
 
 export { RC_TRIM_DEFAULTS };
 
@@ -297,7 +298,7 @@ const rm = (p) => { try { unlinkSync(p); } catch { /* gone */ } };
  * Trim one chat's transcript (reads 1 to 3, then the guarded swap). Never throws.
  * c: { file (the transcript), cli (cliSessionId), id (record id), running (record.isRunning) }
  * o: { dryRun (read and verify, never swap), now, quietMs, liveCliIds (function|Set|null), statfs, onRead, chunk, renameFn, sleepFn, backoffMs, log(line),
- *      beforeSwap(file) (test seam: runs inside the lock right before the backup), afterRead(file) (test seam: runs between read 2 and read 3), settings }
+ *      writeGate() (async; a reason here, asked right before the swap, means no write), beforeSwap(file) (test seam: runs inside the lock right before the backup), afterRead(file) (test seam: runs between read 2 and read 3), settings }
  * @returns {Promise<{status:'trimmed'|'over-limit'|'nothing-to-trim'|'would-trim'|'check-failed'|'busy'|'skipped'|'error', reason?:string, id, cli, rowsBefore?, rowsAfter?, dropped?, backup?, bytesBefore?, bytesAfter?}>}
  */
 export async function trimOne(ctx, c, o = {}) {
@@ -370,6 +371,8 @@ export async function trimOne(ctx, c, o = {}) {
         if (!same(statSync(c.file))) return res('busy', { reason: 'file-changed' });
         const bump = Math.min(now(), st0.mtimeMs + TRIM_MTIME_BUMP_MS);
         try { utimesSync(tmp, bump / 1000, bump / 1000); } catch { /* the swap itself matters */ }
+        const no = await o.writeGate?.();   // the last thing before the write
+        if (no) { rm(backup); return res('skipped', { reason: no }); }
         try { swapFile(tmp, c.file, st0, o); } catch (e) { return res('busy', { reason: e?.code === 'file-changed' ? 'file-changed' : (e?.code ?? 'swap-failed') }); }
         const fin = statSync(c.file);
         const status = rowsAfter > TRIM_OVER_LIMIT ? 'over-limit' : 'trimmed';
@@ -524,7 +527,7 @@ export async function trimStep(ctx, o = {}) {
     const result = await trimOne(ctx, pick, o);
     const s2 = loadTrimState(ctx);
     // a gate that refused after all (the chat became live or was written meanwhile) was no attempt: the throttle goes back
-    const gated = result.status === 'skipped' && ['running', 'recent', 'live', 'unknown-processes', 'no-transcript'].includes(result.reason);
+    const gated = result.status === 'skipped' && ['running', 'recent', 'live', 'unknown-processes', 'no-transcript', 'claude-alive', 'claude-unknown'].includes(result.reason);
     // after a stop the throttle stays, gated or not: the next pass must not stop another chat
     if (gated && !stopTried) { if (Number.isFinite(prevStep)) s2.lastStepAt = prevStep; else delete s2.lastStepAt; } else s2.lastStepAt = now;
     // T2: an error (or a swap that stays busy) is remembered with its time and number; a success or a changed file forgets it (remember() replaces the entry)
@@ -548,18 +551,28 @@ export async function trimStep(ctx, o = {}) {
 
 /**
  * 0.14.1 (rcTrim.trimAtQuit): the desktop app is fully closed: trim every due chat, one after the other, biggest first. Each is tried once.
- * o: { settings, appRunning() (true = the app is back: stop), between() (after each chat, the waiter's heartbeat), + trimStep's options and seams }
+ * Only while no Claude process of any kind is alive (the app, or any `claude` CLI: a terminal `claude --continue` names no chat on its command line): asked once
+ * before anything, and again right before each write. A list that cannot be read: nothing is done. No chat's CLI is ever stopped here.
+ * o: { settings, appRunning() (true = the app is back: stop), between() (after each chat, the waiter's heartbeat), claudeAlive() (true | false | null), + trimStep's options and seams }
  * @returns {Promise<{ran:boolean, reason?:string, results:object[]}>}
  */
 export async function trimAtQuit(ctx, o = {}) {
   const results = [];
-  const { settings, appRunning, between, ...rest } = o;
+  const { settings, appRunning, between, claudeAlive: probe, stopIdle: _never, ...rest } = o;
   if (settings?.enabled !== true || settings.trimAtQuit !== true) return { ran: false, reason: 'disabled', results };
+  const writeGate = async () => {
+    let alive = null;
+    try { alive = await (probe ?? (() => claudeAlive({ platform: o.platform ?? ctx.platform, timeoutMs: o.cimTimeoutMs })))(); } catch { /* cannot tell */ }
+    return alive === false ? null : alive === true ? 'claude-alive' : 'claude-unknown';
+  };
+  const first = await writeGate();
+  if (first) { o.log?.(`rc-trim: trim at quit does nothing (${first})`); return { ran: false, reason: first, results }; }
   const tried = new Set();
   for (;;) {
     if (appRunning?.()) return { ran: true, reason: 'app-back', results };
-    const r = await trimStep(ctx, { quietMs: TRIM_QUIT_QUIET_MS, ...rest, settings, force: true, appClosed: true, skipCli: tried });
+    const r = await trimStep(ctx, { quietMs: TRIM_QUIT_QUIET_MS, ...rest, settings, force: true, appClosed: true, skipCli: tried, writeGate });
     if (!r.ran || !r.result?.cli || tried.has(r.result.cli)) return { ran: true, reason: r.reason, results };
+    if (['claude-alive', 'claude-unknown'].includes(r.result.reason)) return { ran: true, reason: r.result.reason, results };
     tried.add(r.result.cli); results.push(r.result);
     between?.();
   }

@@ -117,6 +117,46 @@ export function liveCliProcs(o = {}) {
   });
 }
 
+/* ------------------------------------------------------------------ any Claude process at all (0.14.1, rcTrim.trimAtQuit) */
+
+const ALIVE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  `Get-CimInstance -ClassName Win32_Process -Filter "Name='claude.exe' OR Name='node.exe'" | ForEach-Object { 'P' + [char]9 + [string]$_.Name + [char]9 + (([string]$_.CommandLine) -replace '[\\t\\r\\n]', ' ') }`,
+  `'${END_MARK}'`,
+].join('; ');
+/** A node process that is a Claude CLI (an npm install, or the agent SDK's). */
+const NODE_CLAUDE = /@anthropic-ai[\\/]claude-(?:code|agent-sdk)|claude-code[\\/]cli\.[cm]?js/i;
+
+/**
+ * true: a Claude process of any kind is in the listing (every claude.exe, the desktop app's included, or a node.exe running Claude Code). false: none is.
+ * null: cannot tell (the listing is not complete, or a node.exe has no readable command line). No command line is kept.
+ */
+export function parseClaudeAlive(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
+  if (lines.pop()?.trim() !== END_MARK) return null;
+  let unknown = false;
+  for (const l of lines) {
+    const m = /^P\t([^\t]+)\t([\s\S]*)$/.exec(l);
+    if (!m) return null;
+    if (m[1].toLowerCase() === 'claude.exe' || NODE_CLAUDE.test(m[2])) return true;
+    if (!m[2].trim()) unknown = true;
+  }
+  return unknown ? null : false;
+}
+
+/** @returns {Promise<boolean|null>}  Windows only; null elsewhere or when unknown. */
+export function claudeAlive(o = {}) {
+  if ((o.platform ?? process.platform) !== 'win32') return Promise.resolve(null);
+  const run = o.execFileFn ?? execFile;
+  return new Promise((resolve) => {
+    try {
+      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ALIVE_SCRIPT],
+        { windowsHide: true, timeout: o.timeoutMs ?? 15000, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+        (err, stdout) => resolve(err ? null : parseClaudeAlive(stdout)));
+    } catch { resolve(null); }
+  });
+}
+
 /** Stop the given pids (hidden, one taskkill each, that process only). Returns the pids taskkill reported as stopped. Test seam: o.spawnSyncFn. */
 export function stopPids(pids, o = {}) {
   const run = o.spawnSyncFn ?? spawnSync;

@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
 import { stopIdleCli } from '../lib/accounts/rcrepair.mjs';
+import { parseClaudeAlive } from '../lib/accounts/proc.mjs';
 import { writeHome, homeFile } from '../lib/home/state.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
@@ -486,7 +487,7 @@ test('trimHold: a chat still to be trimmed is held; a trimmed, failed or unknown
 test('trimAtQuit: every due chat in one go, also one whose record still says running; a live CLI blocks its chat; stops when the app is back; off by default', async () => {
   const mk = () => { const w = world(); const f = [chat(w, 1, render(fixture(), '\n', true, true), { rec: { isRunning: true } }), chat(w, 2, render(fixture(), '\n', true, true)), chat(w, 3, render(fixture(), '\n', true, true))]; return { w, f }; };
   const on = { enabled: true, rows: 600, trimAtQuit: true };
-  const o = (w, over = {}) => ({ ...seams({ liveCliIds: () => new Set([cliOf(3)]) }), settings: on, appRunning: () => false, projects: w.projects, minBytes: 1, ...over });
+  const o = (w, over = {}) => ({ ...seams({ liveCliIds: () => new Set([cliOf(3)]) }), claudeAlive: async () => false, settings: on, appRunning: () => false, projects: w.projects, minBytes: 1, ...over });
   const a = mk(); let beats = 0;
   const r = await trimAtQuit(a.w.ctx, o(a.w, { between: () => beats++ }));
   assert.deepEqual(r.results.map((x) => [x.cli, x.status]).sort(), [[cliOf(1), 'trimmed'], [cliOf(2), 'trimmed']].sort());
@@ -582,4 +583,31 @@ test('idle stop: a trim refused after a successful stop keeps the throttle, so t
   assert.equal(loadTrimState(a.w.ctx).lastStepAt, NOW);
   assert.equal((await trimStep(a.w.ctx, a.o)).reason, 'throttled');
   assert.equal(a.stops.length, 1);
+});
+
+test('trimAtQuit: only when no Claude process of any kind is alive, checked at the start and again right before each write; an unreadable list does nothing', async () => {
+  const on = { enabled: true, rows: 600, trimAtQuit: true };
+  const orig = render(fixture(), '\n', true, true);
+  // a terminal `claude --continue` names no chat on its command line: the per-chat list is empty while it runs
+  for (const [name, answers, reason] of [['alive at the start', [true], 'claude-alive'], ['unreadable', [null], 'claude-unknown'], ['starts before the write', [false, true], 'claude-alive'],
+    ['unreadable before the write', [false, null], 'claude-unknown'], ['the probe throws', ['throw'], 'claude-unknown']]) {
+    const w = world(); const files = [1, 2].map((n) => chat(w, n, orig)); let i = 0;
+    const claudeAlive = async () => { const a = answers[Math.min(i++, answers.length - 1)]; if (a === 'throw') throw new Error('x'); return a; };
+    const r = await trimAtQuit(w.ctx, { ...seams(), claudeAlive, settings: on, appRunning: () => false, projects: w.projects, minBytes: 1 });
+    assert.equal(r.reason, reason, `${name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(files.map((f) => readFileSync(f, 'utf8') === orig), [true, true], name);
+    assert.deepEqual(files.map((f) => strays(f).length), [0, 0], name);
+  }
+});
+
+test('parseClaudeAlive: claude.exe or a node running claude-code is alive; an incomplete or unreadable list is unknown', () => {
+  const out = (...l) => [...l, 'ok-end', ''].join('\r\n');
+  assert.equal(parseClaudeAlive(out()), false);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t"C:\\node.exe" C:\\Users\\x\\.claude\\plugins\\cache\\session-sync\\lib\\cli.mjs accounts wait')), false);
+  assert.equal(parseClaudeAlive(out('P\tclaude.exe\tclaude --continue')), true);
+  assert.equal(parseClaudeAlive(out('P\tclaude.exe\t')), true);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t"node" "C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" -r')), true);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t')), null);
+  assert.equal(parseClaudeAlive('P\tclaude.exe\tclaude'), null, 'no end mark');
+  assert.equal(parseClaudeAlive(out('garbage')), null);
 });
