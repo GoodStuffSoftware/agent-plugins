@@ -189,6 +189,20 @@ test('drop: live CLI without a link is not back; unknown process list drops noth
   assert.ok(u.state.owed[sid(1)]);
 });
 
+test('trim hold: a held chat is not sent for 60 minutes from the first hold, then it is; a released one is sent at once; a repair starts over', () => {
+  const recs = [mk(1), mk(2)];
+  const hold = (c) => c === cid(1);
+  const pick = (s, o = {}) => pickBatch(s, base({ recs, live: new Set(), freeMem: 20 * GB, wakeMax: 4, hold, ...o }));
+  const first = pick(owedOf([1, 2]));
+  assert.deepEqual(first.ids, [sid(2)]);
+  assert.equal(first.state.owed[sid(1)].holdSince, NOW);
+  assert.equal(first.state.owed[sid(1)].tries, 0, 'a held chat spends no try');
+  assert.ok(!pick(first.state, { now: NOW + 59 * MIN }).ids.includes(sid(1)));
+  assert.ok(pick(first.state, { now: NOW + 60 * MIN }).ids.includes(sid(1)));
+  assert.ok(pick(first.state, { now: NOW + 11 * MIN, hold: () => false }).ids.includes(sid(1)), 'trimmed: released at once');
+  assert.equal(addOwed(first.state, sid(1), { now: NOW }).owed[sid(1)].holdSince, undefined);
+});
+
 test('kept, never sent, when the chat exists only under another account', () => {
   const s = owedOf([1]);
   const recs = [mk(1, {}, { here: false })];

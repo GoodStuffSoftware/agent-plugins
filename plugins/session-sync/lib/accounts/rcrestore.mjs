@@ -925,7 +925,7 @@ export async function decideWake(ctx, o = {}) {
     const rolled = rollOwed(state, eo);
     if (!rolled.state) return { act: false, reason: 'unknown-processes' };
     const pick = baseline ? { state: rolled.state, ids: [], skipped: null, gaveUp: [], dropped: [] }
-      : pickBatch(rolled.state, { now, recs, live, lastLink, freeMem: freeBytes, wakeMax: s.wakeMax ?? RC_DEFAULTS.wakeMax, promptId: found.rec.sessionId, log });
+      : pickBatch(rolled.state, { now, recs, live, lastLink, freeMem: freeBytes, wakeMax: s.wakeMax ?? RC_DEFAULTS.wakeMax, promptId: found.rec.sessionId, hold: o.trimHold, log });
     foreign.flush();   // 0.14.1: the owner of each link looked at is kept in rc-links.json
     if (pick.skipped) { try { writeOwed(owedFile(ctx), pick.state); } catch { /* retried */ } return { act: false, reason: 'low-memory' }; }
     const st = pick.state;

@@ -22,6 +22,7 @@ export const PER_CHAT = 250 * MB;       // about what one chat process costs
 export const GAP_MS = 10 * 60 * 1000;   // between two sends of the same chat, and between two batches
 export const MAX_TRIES = 3;
 export const UNION_MS = 15 * 60 * 1000; // a stop may already have been under way at the previous snapshot
+export const TRIM_HOLD_MS = 60 * 60 * 1000;   // a chat queued for trimming waits at most this long for its reconnect
 export const BIG_PATIENCE_MS = 30 * 60 * 1000;   // a chat the hook cannot prepare: after this long the give-back counts even if no waiter pass has looked at it
 const DAY = 86400000;
 
@@ -195,7 +196,8 @@ export function hasDue(state, now) {
 }
 
 /**
- * Pick the next batch. o = { now, recs, live, lastLink, freeMem, wakeMax, promptId, log }.
+ * Pick the next batch. o = { now, recs, live, lastLink, freeMem, wakeMax, promptId, hold, log }.
+ * hold(cli) true = queued for trimming (0.14.1): not sent until it no longer is, or TRIM_HOLD_MS after it was first held (holdSince, kept across app runs).
  * Returns { state, ids, skipped: null|'memory'|'unknown', gaveUp: [id], dropped: [...] }.
  * Unknown process list: no batch, nothing changed. Nothing due: no instruction, runs/nextAt untouched.
  */
@@ -226,6 +228,7 @@ export function pickBatch(state, o) {
     const c = cliOf(r);
     if (c && o.live.has(c)) continue;
     if (e.lastSent !== null && now - e.lastSent <= GAP_MS) continue;
+    if (c && o.hold?.(c)) { e.holdSince ??= now; if (now - e.holdSince < TRIM_HOLD_MS) continue; }
     due.push({ id, r });
   }
   due.sort((a, b) => {
@@ -290,7 +293,7 @@ export function noteWaiterChance(state, ids, { now }) {
 export function addOwed(state, id, o) {
   const s = state ? structuredClone(state) : newState({ start: o.start, acct: o.acct, now: o.now });
   const e = s.owed[id];
-  if (e) { e.gaveUp = false; e.tries = 0; delete e.big; }
+  if (e) { e.gaveUp = false; e.tries = 0; delete e.big; delete e.holdSince; }
   else s.owed[id] = { since: o.now, lastSent: null, tries: 0, why: o.why ?? 'repair', gaveUp: false };
   return s;
 }

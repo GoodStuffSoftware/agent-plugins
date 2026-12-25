@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
-import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
+import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold } from '../lib/accounts/rctrim.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -462,4 +462,21 @@ test('0.14.1 every candidate is judged in one step (also throttled), and a dry r
   chat(w, 57, text);
   assert.equal((await trimStep(w.ctx, o)).reason, 'throttled');
   assert.equal(loadTrimState(w.ctx).files[cliOf(57)].rowsBefore, 60_000, 'judged while throttled');
+});
+
+test('trimHold: a chat still to be trimmed is held; a trimmed, failed or unknown one is not; off with the trim or with holdReconnect', () => {
+  const w = world();
+  const on = { enabled: true, rows: 85000, holdReconnect: true };
+  mkdirSync(join(trimStateFile(w.ctx), '..'), { recursive: true });
+  writeFileSync(trimStateFile(w.ctx), JSON.stringify({ v: 1, rules: 1, files: {
+    [cliOf(1)]: { status: 'counted', rowsBefore: 90000, rowsAfter: null },
+    [cliOf(2)]: { status: 'trimmed', rowsBefore: 90000, rowsAfter: 40000 },
+    [cliOf(3)]: { status: 'counted', rowsBefore: 90000, rowsAfter: null, fail: { at: NOW, n: 1, size: 1 } },
+    [cliOf(4)]: { status: 'counted', rowsBefore: 100, rowsAfter: null },
+    [cliOf(5)]: { status: 'trimmed', rowsBefore: 90000, rowsAfter: 40000, seen: { size: 1, mtimeMs: 1, rows: 90000 } },
+  } }));
+  const hold = trimHold(w.ctx, on);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => hold(cliOf(n).toUpperCase())), [true, false, false, false, true, false]);
+  assert.equal(trimHold(w.ctx, { ...on, enabled: false }), undefined);
+  assert.equal(trimHold(w.ctx, { ...on, holdReconnect: false }), undefined);
 });

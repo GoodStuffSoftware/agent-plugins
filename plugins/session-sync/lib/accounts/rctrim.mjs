@@ -233,6 +233,21 @@ export function trimDue(entry, rows, settings = RC_TRIM_DEFAULTS) {
   }
 }
 
+/**
+ * 0.14.1: the reconnect's question "is this chat queued for trimming?" as a function (cli) => boolean, from the state the trim step keeps (no
+ * transcript is read). undefined = no hold: the trim or rcTrim.holdReconnect is off. A chat that stays after an error is not queued.
+ */
+export function trimHold(ctx, settings = RC_TRIM_DEFAULTS) {
+  if (settings.enabled !== true || settings.holdReconnect === false) return undefined;
+  const { files } = loadTrimState(ctx);
+  return (cli) => {
+    const e = files[lc(cli)];
+    if (!e || e.fail) return false;
+    const rows = e.seen?.rows ?? e.rowsAfter ?? e.rowsBefore;
+    return Number.isFinite(rows) && trimDue(e, rows, settings);
+  };
+}
+
 /* ------------------------------------------------------------------ gates and swap */
 
 function freeBytes(file, o = {}) {

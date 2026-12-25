@@ -730,3 +730,11 @@ test('P3 a follow-up claim name that exists already (the process died before the
   assert.equal(readOwed(f).runs, 4, 'n1, n2 and n3 exist: n4 is the next free one');
   assert.equal(claims(w).filter((n) => /-n\d+$/.test(n)).length, 4);
 });
+
+test('K11 a chat queued for trimming (trimHold) is left out of the instruction', async () => {
+  const w = world();
+  for (let n = 1; n <= 4; n++) put(w, n);
+  const d = await decide(w, 1, { trimHold: (c) => c === sid(3) });
+  assert.equal(d.act, true);
+  assert.deepEqual(idsOf(d.text).sort(), [lid(2), lid(4)]);
+});
