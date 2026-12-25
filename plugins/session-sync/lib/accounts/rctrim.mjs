@@ -449,7 +449,8 @@ export function trimFindOne(ctx, acct, idArg, o = {}) {
  * Every candidate is judged each step (0.14.1), also a throttled one: the stat is cheap, counting rows is a stream read done only for a file big enough to
  * hold settings.rows rows (a row is at least one byte) whose size or mtime changed since its cached count.
  * stopIdle(c) (0.14.1, only with settings.idleStop): when no due chat is free, one idle live chat that a trim brings to TRIM_OVER_LIMIT or less has its CLI
- * stopped by this and is trimmed. Resolves { ok, reason }.
+ * stopped by this and is trimmed. Resolves { ok, reason, attempted }. At most one stop is attempted per step: once it was, the step ends with that chat whatever came of
+ * it, the throttle starts, and the outcome is kept in state.lastStop.
  * o: { settings ({enabled, rows}), stopIdle, appRunning, appClosed (a record's isRunning flag is then stale and ignored; the live process gate stays), acct, now, force, minBytes, projects, log(line), + trimOne's seams }
  * @returns {Promise<{ran:boolean, reason?:string, result?:object, line?:string, firstReport?:boolean}>}  line = the one log line for the waiter
  */
@@ -486,7 +487,7 @@ export async function trimStep(ctx, o = {}) {
     }
     if (dirty && o.dryRun !== true) saveTrimState(ctx, state);
     if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
-    const passedOver = []; const idle = [];
+    const passedOver = []; const idle = []; let stopTried = false;
     for (const c of due) {
       if (o.skipCli?.has(c.cli)) { passedOver.push({ cli: c.cli, rows: c.rows, reason: 'repair-pending' }); continue; }
       // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
@@ -504,7 +505,13 @@ export async function trimStep(ctx, o = {}) {
         let plan; try { plan = await planTrim(c.file, c.size, o); } catch { continue; }
         if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) continue;   // a stop that would gain nothing is not made
         const s = await o.stopIdle(c);
-        if (!s?.ok) { o.log?.(`rc-trim: idle chat ${c.cli.slice(0, 8)} not stopped (${s?.reason ?? 'error'})`); continue; }
+        stopTried = !!(s?.ok || s?.attempted || s?.stopped?.length);
+        if (!stopTried) { o.log?.(`rc-trim: idle chat ${c.cli.slice(0, 8)} not stopped (${s?.reason ?? 'error'})`); continue; }
+        state.lastStepAt = now; state.lastStop = { cli: c.cli, at: now, ok: s.ok === true, ...(s.ok ? {} : { reason: s.reason ?? 'error' }) }; saveTrimState(ctx, state);
+        if (!s.ok) {
+          o.log?.(`rc-trim: stopped the idle CLI of ${c.cli.slice(0, 8)} but could not confirm it is gone (${s.reason ?? 'error'}); nothing else is stopped or trimmed this pass`);
+          return { ran: false, reason: 'stop-unconfirmed', ...(passedOver.length ? { passedOver } : {}) };
+        }
         o.log?.(`rc-trim: stopped the idle CLI of ${c.cli.slice(0, 8)} to trim it`);
         live = undefined; pick = c; break;
       }
@@ -518,7 +525,8 @@ export async function trimStep(ctx, o = {}) {
     const s2 = loadTrimState(ctx);
     // a gate that refused after all (the chat became live or was written meanwhile) was no attempt: the throttle goes back
     const gated = result.status === 'skipped' && ['running', 'recent', 'live', 'unknown-processes', 'no-transcript'].includes(result.reason);
-    if (gated) { if (Number.isFinite(prevStep)) s2.lastStepAt = prevStep; else delete s2.lastStepAt; } else s2.lastStepAt = now;
+    // after a stop the throttle stays, gated or not: the next pass must not stop another chat
+    if (gated && !stopTried) { if (Number.isFinite(prevStep)) s2.lastStepAt = prevStep; else delete s2.lastStepAt; } else s2.lastStepAt = now;
     // T2: an error (or a swap that stays busy) is remembered with its time and number; a success or a changed file forgets it (remember() replaces the entry)
     const failed = result.status === 'error' || (result.status === 'busy' && !['file-changed', 'locked'].includes(result.reason));
     if (failed) {

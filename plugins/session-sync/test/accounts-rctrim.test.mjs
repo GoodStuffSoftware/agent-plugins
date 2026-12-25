@@ -553,3 +553,33 @@ test('idle stop never stops the session-sync home chat, by CLI id or record id, 
   await trimStep(c.w.ctx, c.o);
   assert.deepEqual(c.stops, [], 'a home file that cannot be read: nothing is stopped');
 });
+
+test('idle stop: one stop per pass, also when the check after it fails or still shows the CLI; the outcome is recorded and throttles', async () => {
+  const cases = {
+    'unreadable listing after the stop': (p, st, live) => { live.delete(cliOf(p)); st.unreadable = true; },
+    'the CLI is still there': () => {},
+  };
+  for (const [name, stop] of Object.entries(cases)) {
+    const a = idleWorld([1, 2], { stop });
+    const r = await trimStep(a.w.ctx, a.o);
+    assert.equal(a.stops.length, 1, name);
+    assert.equal(r.reason, 'stop-unconfirmed', `${name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(a.files.map((f) => readFileSync(f, 'utf8') === a.orig), [true, true], name);
+    const s = loadTrimState(a.w.ctx);
+    assert.equal(s.lastStepAt, NOW, name);
+    assert.deepEqual([s.lastStop.cli, s.lastStop.ok], [cliOf(a.stops[0]), false], name);
+    assert.ok(a.logs.some((l) => /stopped .*could not confirm/.test(l)), a.logs.join('|'));
+    assert.equal((await trimStep(a.w.ctx, a.o)).reason, 'throttled', name);
+    assert.equal(a.stops.length, 1, name);
+  }
+});
+
+test('idle stop: a trim refused after a successful stop keeps the throttle, so the next pass stops nothing', async () => {
+  // the listing the trim itself reads still names the stopped chat: the trim is gated
+  const a = idleWorld([1, 2], { over: { liveCliIds: () => new Set([cliOf(1), cliOf(2)]) } });
+  const r = await trimStep(a.w.ctx, a.o);
+  assert.deepEqual([a.stops.length, r.result?.reason], [1, 'live'], JSON.stringify(r));
+  assert.equal(loadTrimState(a.w.ctx).lastStepAt, NOW);
+  assert.equal((await trimStep(a.w.ctx, a.o)).reason, 'throttled');
+  assert.equal(a.stops.length, 1);
+});

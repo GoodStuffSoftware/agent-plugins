@@ -232,11 +232,12 @@ export async function rcRepair(ctx, o = {}) {
  * 0.14.1 (rcTrim.idleStop): stop the CLI of an idle chat so it can be trimmed, with rc-repair's own gates and stop: the accounts lock, not mid-turn, every CLI of
  * the chat named by --resume, never the session-sync home chat, the busy guard (background work, open tool call, "cannot tell" = busy) with a fresh listing, nothing appended since, and a second
  * listing that must show it gone. Nothing is written and the chat is not put on the owed list: it comes back on the user's next message.
- * o: { id (session id), cli, transcript, acct, now, listProcs, stopPids, busyGuard, listTree, platform }. Returns { ok, reason, stopped }. Never throws.
+ * o: { id (session id), cli, transcript, acct, now, listProcs, stopPids, busyGuard, listTree, platform }. Returns { ok, reason, stopped, attempted }: attempted is
+ * true once the stop was called, whatever came of it (the caller then stops nothing else). Never throws.
  */
 export async function stopIdleCli(ctx, o = {}) {
-  let stopped = [];
-  const no = (reason) => ({ ok: false, reason, stopped });
+  let stopped = []; let attempted = false;
+  const no = (reason) => ({ ok: false, reason, stopped, attempted });
   try {
     const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
     const cli = String(o.cli ?? '').toLowerCase();
@@ -259,10 +260,11 @@ export async function stopIdleCli(ctx, o = {}) {
       const b = await guard.check({ cliSessionId: cli, transcript: o.transcript }, { fresh: true });
       if (b.busy) return no(`busy-background: ${b.reason}`);
       if (running() || conversationSince(o.transcript, noted)) return no('mid-turn');
+      attempted = true;
       stopped = (o.stopPids ?? ((pids) => realStopPids(pids)))(live.map((p) => p.pid)) ?? [];
       procs = await list();
       if (procs == null) return no('unknown-processes');
-      return procs.some((p) => p.ids.includes(cli)) ? no('cli-still-live') : { ok: true, reason: null, stopped };
+      return procs.some((p) => p.ids.includes(cli)) ? no('cli-still-live') : { ok: true, reason: null, stopped, attempted };
     });
     return lock.ok ? lock.value : no('locked');
   } catch (e) { return no(String(e?.message ?? e).slice(0, 200)); }
