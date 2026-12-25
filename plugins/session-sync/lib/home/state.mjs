@@ -10,7 +10,7 @@
  * Node built-ins and state.mjs only. Every reader swallows its errors (missing or unreadable means "not set").
  */
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, statSync, openSync, closeSync, utimesSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { accPath, readJson, writeJsonAtomic, renameRetry, sleepSync, lockBusy } from '../accounts/state.mjs';
 import { pidAlive } from '../lock.mjs';
@@ -24,6 +24,15 @@ export const reportsDir = (ctx) => accPath(ctx, 'session-reports');
 export function readHome(ctx) {
   const h = readJson(homeFile(ctx), null);
   return h && h.v === 1 && SID_RE.test(h.cliSessionId ?? '') ? h : null;
+}
+/**
+ * 0.14.1: is this chat the session-sync home chat, by its CLI session id or its record id? The idle stop must never stop it, `home wait` running or not.
+ * A home.json that is there but cannot be read answers yes for every chat: cannot tell which one it is.
+ */
+export function isHomeChat(ctx, { id = null, cli = null } = {}) {
+  const home = readHome(ctx);
+  if (!home) return existsSync(homeFile(ctx));
+  return (!!cli && String(cli).toLowerCase() === home.cliSessionId.toLowerCase()) || (!!id && id === home.localId);
 }
 /**
  * The role of a session, from config and home.json alone (one small read; no store, no process check): 'legacy' (home.routing false),

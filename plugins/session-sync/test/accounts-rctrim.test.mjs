@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
 import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
 import { stopIdleCli } from '../lib/accounts/rcrepair.mjs';
+import { writeHome, homeFile } from '../lib/home/state.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -518,4 +519,37 @@ test('idle stop-and-trim: only with rcTrim.idleStop, only a chat idle 30 minutes
     const b = await go(o);
     assert.deepEqual([b.stops, b.same], [[], true], JSON.stringify(o));
   }
+});
+
+/** One idle live chat per number in `ns`, a real stopIdleCli over fake processes. `stop(pid, live)` may leave the process alive or make the listing unreadable. */
+function idleWorld(ns, { stop, over = {} } = {}) {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const files = ns.map((n) => chat(w, n, orig));
+  const live = new Set(ns.map(cliOf)); const stops = []; const logs = []; const st = { unreadable: false };
+  const listProcs = async () => (st.unreadable ? null : ns.filter((n) => live.has(cliOf(n))).map((n) => ({ pid: n, ids: [cliOf(n)], resume: [cliOf(n)] })));
+  const stopPids = (pids) => { for (const p of pids) { stops.push(p); if (stop) stop(p, st, live); else live.delete(cliOf(p)); } return pids; };
+  const stopIdle = (c) => stopIdleCli(w.ctx, { id: c.id, cli: c.cli, transcript: c.file, listProcs, stopPids });
+  const o = { ...seams({ liveCliIds: () => new Set(live) }), settings: { enabled: true, rows: 600, idleStop: true }, stopIdle, appRunning: true, projects: w.projects, minBytes: 1, log: (l) => logs.push(l), ...over };
+  return { w, files, orig, stops, logs, o, stopIdle, live };
+}
+
+test('idle stop never stops the session-sync home chat, by CLI id or record id, with no `home wait` running', async () => {
+  for (const home of [{ cliSessionId: cliOf(1), localId: null }, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 1)}` }]) {
+    const a = idleWorld([1]);
+    writeHome(a.w.ctx, { ...home, setAt: NOW });
+    const r = await trimStep(a.w.ctx, a.o);
+    assert.deepEqual([a.stops, r.result], [[], undefined], JSON.stringify(home));
+    assert.equal(readFileSync(a.files[0], 'utf8'), a.orig);
+    const direct = await a.stopIdle({ id: `local_${uuid('c', 1)}`, cli: cliOf(1), file: a.files[0] });
+    assert.deepEqual([direct.ok, direct.reason, a.stops], [false, 'home-chat', []], JSON.stringify(home));
+  }
+  const b = idleWorld([1]);
+  writeHome(b.w.ctx, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 9)}`, setAt: NOW });
+  await trimStep(b.w.ctx, b.o);
+  assert.deepEqual(b.stops, [1], 'another chat is still stopped');
+  const c = idleWorld([1]);
+  mkdirSync(c.w.ctx.acc, { recursive: true });
+  writeFileSync(homeFile(c.w.ctx), '{ not json');
+  await trimStep(c.w.ctx, c.o);
+  assert.deepEqual(c.stops, [], 'a home file that cannot be read: nothing is stopped');
 });

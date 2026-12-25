@@ -28,6 +28,7 @@ import { readSignedIn } from './appstate.mjs';
 import { accountRecords, bySession, eligible, findTranscript, defaultProjects, stamp, pruneBackups } from './rcrestore.mjs';
 import { liveCliIds } from './proc.mjs';
 import { cleanIdentityTemps } from './transcript-identity.mjs';
+import { isHomeChat } from '../home/state.mjs';
 
 export { RC_TRIM_DEFAULTS };
 
@@ -499,6 +500,7 @@ export async function trimStep(ctx, o = {}) {
     if (unknown) return { ran: false, reason: 'unknown-processes' };   // never "no process": nothing is trimmed, no throttle
     if (!pick && settings.idleStop === true && o.stopIdle && o.dryRun !== true) {
       for (const c of idle) {
+        if (isHomeChat(ctx, { id: c.id, cli: c.cli })) continue;   // not even read
         let plan; try { plan = await planTrim(c.file, c.size, o); } catch { continue; }
         if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) continue;   // a stop that would gain nothing is not made
         const s = await o.stopIdle(c);

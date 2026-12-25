@@ -29,6 +29,7 @@ import { launchViaHelper } from './launcher.mjs';
 import { identityTarget, rewriteTranscript, settleTitle, readIdentityDone, identityRanFor } from './transcript-identity.mjs';
 import { makeBusyGuard, treeFromProcs } from './rcbusy.mjs';
 import { pendingCount, dropPending, readPending } from './identity-pending.mjs';
+import { isHomeChat } from '../home/state.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -229,7 +230,7 @@ export async function rcRepair(ctx, o = {}) {
 
 /**
  * 0.14.1 (rcTrim.idleStop): stop the CLI of an idle chat so it can be trimmed, with rc-repair's own gates and stop: the accounts lock, not mid-turn, every CLI of
- * the chat named by --resume, the busy guard (background work, open tool call, "cannot tell" = busy) with a fresh listing, nothing appended since, and a second
+ * the chat named by --resume, never the session-sync home chat, the busy guard (background work, open tool call, "cannot tell" = busy) with a fresh listing, nothing appended since, and a second
  * listing that must show it gone. Nothing is written and the chat is not put on the owed list: it comes back on the user's next message.
  * o: { id (session id), cli, transcript, acct, now, listProcs, stopPids, busyGuard, listTree, platform }. Returns { ok, reason, stopped }. Never throws.
  */
@@ -250,6 +251,8 @@ export async function stopIdleCli(ctx, o = {}) {
       if (procs == null) return no('unknown-processes');
       const live = procs.filter((p) => p.ids.includes(cli));
       if (!live.length) return no('no-cli');
+      // the home chat, also when the process to stop names it beside this chat's id
+      if (isHomeChat(ctx, { id: o.id, cli }) || live.some((p) => p.ids.some((x) => isHomeChat(ctx, { cli: x })))) return no('home-chat');
       if (live.some((p) => !p.resume.includes(cli))) return no('cli-not-stoppable');
       if (running()) return no('mid-turn');
       const noted = noteTranscript(o.transcript);
