@@ -296,11 +296,9 @@ export async function trimOne(ctx, c, o = {}) {
     const free = freeBytes(c.file, o);
     if (free === null) return res('skipped', { reason: 'disk-unknown' });
     if (free < 3 * st0.size) return res('skipped', { reason: 'low-disk' });
-    if (!dry) {
-      const live = await readLive(ctx, o);
-      if (live === null) return res('skipped', { reason: 'unknown-processes' });
-      if (live.has(lc(c.cli))) return res('skipped', { reason: 'live' });
-    }
+    const live = await readLive(ctx, o);   // 0.14.1: the dry run too, so it never reports a chat a live run would skip
+    if (live === null) return res('skipped', { reason: 'unknown-processes' });
+    if (live.has(lc(c.cli))) return res('skipped', { reason: 'live' });
 
     const plan = await planTrim(c.file, st0.size, o);
     const at = now();
@@ -430,8 +428,9 @@ export function trimFindOne(ctx, acct, idArg, o = {}) {
 /**
  * The waiter's step (stage 2 hooks it in; this module never schedules itself): pick ONE due chat, trim it, return what happened. At most one
  * chat per TRIM_EVERY_MS (state.lastStepAt) unless o.force; only while the app runs (o.appRunning === false: nothing); off unless settings.enabled.
- * Counting rows is a stream read; counts are cached in the state by size + mtime, and at most o.maxCounts (4) uncounted files are read per step.
- * o: { settings ({enabled, rows}), appRunning, acct, now, force, maxCounts, minBytes, projects, log(line), + trimOne's seams }
+ * Every candidate is judged each step (0.14.1), also a throttled one: the stat is cheap, counting rows is a stream read done only for a file big enough to
+ * hold settings.rows rows (a row is at least one byte) whose size or mtime changed since its cached count.
+ * o: { settings ({enabled, rows}), appRunning, acct, now, force, minBytes, projects, log(line), + trimOne's seams }
  * @returns {Promise<{ran:boolean, reason?:string, result?:object, line?:string, firstReport?:boolean}>}  line = the one log line for the waiter
  */
 export async function trimStep(ctx, o = {}) {
@@ -443,38 +442,43 @@ export async function trimStep(ctx, o = {}) {
     const acct = (o.acct ?? readSignedIn(ctx.userData)) || null;
     if (!acct) return { ran: false, reason: 'no-account' };
     const state = loadTrimState(ctx);
-    if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
-    let pick = null; let counted = 0; let dirty = false;
+    let pick = null; let dirty = false; const due = [];
     let live; let unknown = false;   // P6: the process list, read once, only when a chat is due
     const quiet = o.quietMs ?? TRIM_QUIET_MS;
-    const cands = trimCandidates(ctx, acct, o);
+    const cands = trimCandidates(ctx, acct, { ...o, skipCli: undefined });   // a skipped chat is still judged, only not picked
     cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
     cleanIdentityTemps(cands.map((c) => c.file), { now, pidAlive: o.pidAlive, log: o.log });   // R1: the same for a killed identity rewrite (only an old one whose chat is whole)
     for (const c of cands) {
+      if (c.size < settings.rows) continue;
       let e = state.files[c.cli];
       let rows = rowsFor(e, c);
       if (rows === null) {
-        if (counted >= (o.maxCounts ?? 4)) continue;
-        counted++;
-        rows = await countRows(c.file, c.size, o);
+        try { rows = await countRows(c.file, c.size, o); } catch { continue; }   // one unreadable file must not stop the others
         // a chat with a verdict keeps it (the retry rules read it); the count of the changed file is cached beside it
-        e = !e || e.status === 'counted' ? { size: c.size, mtimeMs: c.mtimeMs, rowsBefore: rows, rowsAfter: null, at: now, status: 'counted' } : { ...e, seen: { size: c.size, mtimeMs: c.mtimeMs, rows } };
+        e = !e || e.status === 'counted' ? { ...(e?.fail ? { fail: e.fail } : {}), size: c.size, mtimeMs: c.mtimeMs, rowsBefore: rows, rowsAfter: null, at: now, status: 'counted' } : { ...e, seen: { size: c.size, mtimeMs: c.mtimeMs, rows } };
         state.files[c.cli] = e; dirty = true;
       }
       if (!trimDue(e, rows, settings)) continue;
       if (e?.fail && e.fail.size !== c.size) { delete e.fail; dirty = true; }   // T2: the file changed size since the error: forgotten
       if (trimErrorHold(e, c, now)) continue;   // T2: an error that stays must not hold up the chats after it
-      // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
-      if (o.dryRun !== true) {
-        if (live === undefined) live = await readLive(ctx, o);
-        if (live === null) { unknown = true; break; }
-        if (c.running === true || live.has(lc(c.cli)) || now - c.mtimeMs < quiet) continue;
-      }
-      pick = { ...c, rows }; break;
+      due.push({ ...c, rows });
     }
-    if (dirty) saveTrimState(ctx, state);
+    if (dirty && o.dryRun !== true) saveTrimState(ctx, state);
+    if (o.force !== true && Number.isFinite(state.lastStepAt) && now - state.lastStepAt < TRIM_EVERY_MS) return { ran: false, reason: 'throttled' };
+    const passedOver = [];
+    for (const c of due) {
+      if (o.skipCli?.has(c.cli)) { passedOver.push({ cli: c.cli, rows: c.rows, reason: 'repair-pending' }); continue; }
+      // P6: a due chat that is running, live or just written is passed over (the next biggest gets its turn); the throttle starts only for a real attempt
+      if (live === undefined) live = await readLive(ctx, o);
+      if (live === null) { unknown = true; break; }
+      const why = c.running === true ? 'running' : live.has(lc(c.cli)) ? 'live' : now - c.mtimeMs < quiet ? 'recent' : null;
+      if (why) { passedOver.push({ cli: c.cli, rows: c.rows, reason: why }); continue; }
+      pick ??= c;
+      if (o.dryRun !== true) break;   // a dry run goes on, to report every chat a live run would pass over
+    }
     if (unknown) return { ran: false, reason: 'unknown-processes' };   // never "no process": nothing is trimmed, no throttle
-    if (!pick) return { ran: false, reason: 'none-due' };
+    if (!pick) return { ran: false, reason: 'none-due', ...(passedOver.length ? { passedOver } : {}) };
+    if (o.dryRun === true) { const r = await trimOne(ctx, pick, o); return { ran: true, result: r, line: trimLine(r), passedOver }; }   // no state, no throttle
     const prevEntry = state.files[pick.cli];
     const prevStep = state.lastStepAt;
     state.lastStepAt = now; saveTrimState(ctx, state);
@@ -496,7 +500,7 @@ export async function trimStep(ctx, o = {}) {
     saveTrimState(ctx, s2);
     const line = trimLine(result);
     if (line && (result.status !== 'over-limit' || firstReport)) o.log?.(line);
-    return { ran: true, result, line, firstReport };
+    return { ran: true, result, line, firstReport, ...(passedOver.length ? { passedOver } : {}) };
   } catch (e) {
     return { ran: false, reason: 'error', error: e?.message ?? String(e) };
   }

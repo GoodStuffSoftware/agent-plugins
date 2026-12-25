@@ -43,7 +43,7 @@ import { liveCliProcs } from './accounts/proc.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
-import { trimStep, trimOne, trimCandidates, trimFindOne, trimLine, countRows } from './accounts/rctrim.mjs';
+import { trimStep, trimOne, trimFindOne, trimLine } from './accounts/rctrim.mjs';
 import { rcProgress, rcProgressLine } from './accounts/rcprogress.mjs';
 import { readSignedIn as trimSignedIn } from './accounts/appstate.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
@@ -859,18 +859,14 @@ async function rcTrimCommand(ctx, args) {
     if (!one) result = { status: 'skipped', reason: 'not-found' };
     else if (one.ambiguous) result = { status: 'skipped', reason: `ambiguous (${one.ambiguous} chats)` };
     else result = await trimOne(ctx, one, { dryRun: dry, log });
-  } else if (dry) {
-    const cfg = loadConfig().rcTrim;
-    let pick = null;
-    for (const c of trimCandidates(ctx, acct)) { if (await countRows(c.file, c.size) >= cfg.rows) { pick = c; break; } }
-    result = pick ? await trimOne(ctx, pick, { dryRun: true, log }) : { status: 'skipped', reason: 'none-due' };
   } else {
-    const r = await trimStep(ctx, { settings: { ...loadConfig().rcTrim, enabled: true }, force: true, log });
+    const r = await trimStep(ctx, { settings: { ...loadConfig().rcTrim, enabled: true }, force: true, dryRun: dry, log });
     result = r.ran ? r.result : { status: 'skipped', reason: r.reason };
+    if (r.passedOver?.length) result = { ...result, passedOver: r.passedOver };
   }
   const good = ['trimmed', 'over-limit', 'nothing-to-trim', 'would-trim'].includes(result.status);
   const line = result.cli ? trimLine(result) : `rc-trim: ${result.status} (${result.reason})`;
-  emit({ ok: good, command: 'rc-trim', dryRun: dry, ...result }, [dry ? `Dry run: ${line}` : line, ...(result.backup ? ['A full backup is under the accounts folder, rc-restore/backup/<stamp>/.'] : [])]);
+  emit({ ok: good, command: 'rc-trim', dryRun: dry, ...result }, [dry ? `Dry run: ${line}` : line, ...(result.passedOver ?? []).map((p) => `passed over ${p.cli.slice(0, 8)}, rows ${p.rows} (${p.reason})`), ...(result.backup ? ['A full backup is under the accounts folder, rc-restore/backup/<stamp>/.'] : [])]);
   return good ? 0 : 1;
 }
 

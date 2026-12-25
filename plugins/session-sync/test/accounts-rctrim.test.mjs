@@ -195,7 +195,8 @@ test('a swap that stays busy fails with the original untouched (no in-place writ
 test('--dry-run: reads and checks, writes nothing (no swap, no backup, no temp file)', async () => {
   const w = world(); const rows = fixture(); const orig = render(rows, '\n', true, true);
   const file = chat(w, 11, orig);
-  const r = await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true, liveCliIds: () => null }));
+  assert.equal((await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true, liveCliIds: () => null }))).reason, 'unknown-processes');   // 0.14.1: the live gate applies to a dry run
+  const r = await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true }));
   assert.equal(r.status, 'would-trim'); assert.equal(r.rowsAfter, rows.filter(([, d]) => !d).length);
   assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
   assert.ok(!existsSync(join(w.acc, 'rc-restore'))); assert.ok(!existsSync(trimStateFile(w.ctx)));
@@ -439,4 +440,26 @@ test('T2 a chat whose trim keeps failing is passed over for 1 h, then 4 h, then 
   const r7 = await step(67 + 4 * 60 + 1 + 23 * 60 + 31 + 61);
   assert.equal(r7.result?.status, 'trimmed');
   assert.equal(loadTrimState(w.ctx).files[cliOf(30)].fail, undefined);
+});
+
+test('0.14.1 every candidate is judged in one step (also throttled), and a dry run applies the live gate and names why', async () => {
+  const w = world();
+  const text = rowsText(60_000);
+  for (let i = 50; i < 57; i++) chat(w, i, text);
+  const live = new Set(Array.from({ length: 6 }, (_, i) => cliOf(50 + i)));
+  const o = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, liveCliIds: () => live });
+  const dry = await trimStep(w.ctx, { ...o, dryRun: true, force: true });
+  assert.equal(dry.result.cli, cliOf(56));
+  assert.equal(dry.passedOver.length, 6);
+  assert.ok(dry.passedOver.every((p) => p.reason === 'live' && p.rows === 60_000));
+  assert.deepEqual(loadTrimState(w.ctx).files, {}, 'a dry run keeps no state');
+  const file = join(w.projects, keyOf(50), `${cliOf(50)}.jsonl`);
+  assert.equal((await trimOne(w.ctx, one(w, 50, file), { ...o, dryRun: true })).reason, 'live');
+  w.ctx.setNow(NOW);
+  const r = await trimStep(w.ctx, o);
+  assert.equal(r.result.cli, cliOf(56));
+  assert.equal(Object.keys(loadTrimState(w.ctx).files).length, 7, 'all seven counted in one step');
+  chat(w, 57, text);
+  assert.equal((await trimStep(w.ctx, o)).reason, 'throttled');
+  assert.equal(loadTrimState(w.ctx).files[cliOf(57)].rowsBefore, 60_000, 'judged while throttled');
 });
