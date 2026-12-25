@@ -471,8 +471,8 @@ export async function trimStep(ctx, o = {}) {
     const quiet = o.quietMs ?? TRIM_QUIET_MS;
     let cands = trimCandidates(ctx, acct, { ...o, skipCli: undefined });   // a skipped chat is still judged, only not picked
     if (o.appClosed) cands = cands.map((c) => ({ ...c, running: false }));
-    cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
-    cleanIdentityTemps(cands.map((c) => c.file), { now, pidAlive: o.pidAlive, log: o.log });   // R1: the same for a killed identity rewrite (only an old one whose chat is whole)
+    if (o.dryRun !== true) cleanTrimTemps(cands.map((c) => c.file), o);   // A6: the left-over temp file of a dead process
+    if (o.dryRun !== true) cleanIdentityTemps(cands.map((c) => c.file), { now, pidAlive: o.pidAlive, log: o.log });   // R1: the same for a killed identity rewrite (only an old one whose chat is whole)
     for (const c of cands) {
       if (c.size < settings.rows) continue;
       let e = state.files[c.cli];
@@ -505,11 +505,16 @@ export async function trimStep(ctx, o = {}) {
     if (!pick && settings.idleStop === true && o.stopIdle && o.dryRun !== true) {
       for (const c of idle) {
         if (isHomeChat(ctx, { id: c.id, cli: c.cli })) continue;   // not even read
+        const was = state.idleSkip?.[c.cli];   // refused a moment ago and unchanged: not read or checked again until the next window
+        if (was && was.size === c.size && was.mtimeMs === c.mtimeMs && now - was.at < TRIM_EVERY_MS) continue;
+        const free = freeBytes(c.file, o);
+        if (free === null || free < 3 * c.size) continue;   // trimOne's disk gate, before anything is stopped
+        const refused = () => { (state.idleSkip ??= {})[c.cli] = { size: c.size, mtimeMs: c.mtimeMs, at: now }; for (const [k, v] of Object.entries(state.idleSkip)) if (now - v.at >= TRIM_EVERY_MS) delete state.idleSkip[k]; saveTrimState(ctx, state); };
         let plan; try { plan = await planTrim(c.file, c.size, o); } catch { continue; }
-        if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) continue;   // a stop that would gain nothing is not made
+        if (!plan.expected || plan.rows - plan.expected > TRIM_OVER_LIMIT) { refused(); continue; }   // a stop that would gain nothing is not made
         const s = await o.stopIdle(c);
         stopTried = !!(s?.ok || s?.attempted || s?.stopped?.length);
-        if (!stopTried) { o.log?.(`rc-trim: idle chat ${c.cli.slice(0, 8)} not stopped (${s?.reason ?? 'error'})`); continue; }
+        if (!stopTried) { if (!['locked', 'unknown-processes'].includes(s?.reason)) refused(); o.log?.(`rc-trim: idle chat ${c.cli.slice(0, 8)} not stopped (${s?.reason ?? 'error'})`); continue; }
         state.lastStepAt = now; state.lastStop = { cli: c.cli, at: now, ok: s.ok === true, ...(s.ok ? {} : { reason: s.reason ?? 'error' }) }; saveTrimState(ctx, state);
         if (!s.ok) {
           o.log?.(`rc-trim: stopped the idle CLI of ${c.cli.slice(0, 8)} but could not confirm it is gone (${s.reason ?? 'error'}); nothing else is stopped or trimmed this pass`);

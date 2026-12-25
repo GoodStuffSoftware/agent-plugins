@@ -600,6 +600,22 @@ test('trimAtQuit: only when no Claude process of any kind is alive, checked at t
   }
 });
 
+test('idle stop: too little disk stops nothing, a refused chat is not asked again for 30 minutes, and a dry run removes no temp file', async () => {
+  const a = idleWorld([1], { over: { statfs: () => ({ bavail: 1, bsize: 4096 }) } });
+  await trimStep(a.w.ctx, a.o);
+  assert.deepEqual(a.stops, []);
+  const b = idleWorld([1]); let asked = 0;
+  const o = { ...b.o, stopIdle: async () => { asked++; return { ok: false, reason: 'busy-background' }; } };
+  await trimStep(b.w.ctx, o); await trimStep(b.w.ctx, o);
+  assert.equal(asked, 1);
+  b.w.ctx.setNow(NOW + 31 * 60_000);
+  await trimStep(b.w.ctx, o);
+  assert.equal(asked, 2);
+  const tmp = `${b.files[0]}.trim-999999.tmp`; writeFileSync(tmp, 'x');
+  await trimStep(b.w.ctx, { ...o, dryRun: true, pidAlive: () => false });
+  assert.ok(existsSync(tmp));
+});
+
 test('parseClaudeAlive: claude.exe or a node running claude-code is alive; an incomplete or unreadable list is unknown', () => {
   const out = (...l) => [...l, 'ok-end', ''].join('\r\n');
   assert.equal(parseClaudeAlive(out()), false);

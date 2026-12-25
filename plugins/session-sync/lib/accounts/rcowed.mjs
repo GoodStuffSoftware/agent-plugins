@@ -229,6 +229,7 @@ export function pickBatch(state, o) {
     if (c && o.live.has(c)) continue;
     if (e.lastSent !== null && now - e.lastSent <= GAP_MS) continue;
     if (c && o.hold?.(c)) { e.holdSince ??= now; if (now - e.holdSince < TRIM_HOLD_MS) continue; }
+    else delete e.holdSince;   // released: a chat that becomes due again is held again
     due.push({ id, r });
   }
   due.sort((a, b) => {
