@@ -586,6 +586,21 @@ test('desktop: Windows relaunch uses explorer shell:AppsFolder with the AUMID re
   assert.equal(resolveAumid({ spawnSyncFn: () => { throw new Error('x'); } }), null);
 });
 
+test('desktop: the AUMID takes the manifest application with Id Claude, else the first', { skip: process.platform !== 'win32' }, () => {
+  const pick = (...ids) => resolveAumid({ spawnSyncFn: (cmd, argv, o) => {
+    const apps = ids.map((id) => `[pscustomobject]@{ Id = '${id}' }`).join(', ');
+    const stubs = [
+      "function Get-AppxPackage { [pscustomobject]@{ InstallLocation = 'X:\\WindowsApps\\Claude'; PackageFamilyName = 'Family_abc123' } }",
+      `function Get-AppxPackageManifest { [pscustomobject]@{ Package = [pscustomobject]@{ Applications = [pscustomobject]@{ Application = @(${apps}) } } } }`,
+      'function Get-StartApps { }',
+    ].join('; ');
+    return spawnSync(cmd, [...argv.slice(0, -1), `${stubs}; ${argv.at(-1)}`], o);
+  } });
+  assert.equal(pick('SshAskpass', 'Claude', 'ClaudeDirect'), 'Family_abc123!Claude');
+  assert.equal(pick('Other', 'Second'), 'Family_abc123!Other');
+  assert.equal(pick('Only'), 'Family_abc123!Only');
+});
+
 test('desktop: macOS relaunch is `open -a Claude`; other platforms are reported unsupported', () => {
   const w = world();
   const spawned = [];

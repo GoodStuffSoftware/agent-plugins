@@ -97,7 +97,7 @@ export const sessionSyncCopies = (ctx, o = {}) => [...desktopCopies(ctx), ...cli
 const AUMID_SCRIPT = [
   "$ErrorActionPreference = 'SilentlyContinue'",
   "$pkg = Get-AppxPackage -Name Claude | Where-Object { $_.InstallLocation -like '*WindowsApps*' } | Select-Object -First 1",
-  'if ($pkg) { $m = Get-AppxPackageManifest -Package $pkg; $id = @($m.Package.Applications.Application)[0].Id; if ($id) { $pkg.PackageFamilyName + "!" + $id; exit 0 } }',
+  'if ($pkg) { $m = Get-AppxPackageManifest -Package $pkg; $apps = @($m.Package.Applications.Application); $app = @($apps | Where-Object { $_.Id -eq "Claude" }) + $apps | Select-Object -First 1; $id = $app.Id; if ($id) { $pkg.PackageFamilyName + "!" + $id; exit 0 } }',
   "$s = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -and $_.AppID -like '*!*' } | Select-Object -First 1",
   'if ($s) { $s.AppID }',
 ].join('; ');
