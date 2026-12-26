@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.14.1 - 2026-12-24
+## 0.14.2 - 2026-12-26
 
 ### Fixed
 
@@ -10,7 +10,6 @@
 * **session-sync:** after an account switch, a running chat whose Remote Control link still belongs to the other account stays on the reconnect list. It was dropped as already back. A link whose account cannot be told counts as before.
 * **session-sync:** `accounts` commands also refuse a stray word (exit 2). Before, `accounts rc-trim help` ran a real trim.
 * **session-sync:** `accounts` commands refuse `--flag=value` where the flag takes no value, or reads it only as a separate word (exit 2). Before, `accounts rollback --dry-run=true` ran a real rollback.
-* **Works with desktop app 20.** Remote Control restore reads the app's new log wording and keeps the app's own quit markers, and relaunch starts the Claude app itself.
 
 ### Added
 
@@ -20,6 +19,16 @@ These three settings belong to `rcTrim` and do nothing unless `rcTrim.enabled` i
 * **session-sync:** `rcTrim.trimAtQuit` (default false): once the desktop app has fully quit, every chat due for a trim is trimmed, biggest first. It stops between chats if the app is started again.
 * **session-sync:** `rcTrim.idleStop` (default false): when no due chat is free, the CLI of one chat idle for 30 minutes or more and not in the middle of a turn is stopped and the chat is trimmed, at most one every 30 minutes. It has no Remote Control until its next message.
 * **session-sync:** an `accounts` command now refuses a flag or an extra word it would not use, such as `local-entry off --dry-run` or `plugins mirror dry-run`, and prints its usage. Before, it ignored the extra and ran for real.
+
+## 0.14.1 - 2026-12-26
+
+### Fixed
+
+* **Secret files stay on this machine.** Sign-in, connector and bus token files, their backups and renamed copies, per-session keys and files that connectors download are no longer uploaded or downloaded; copies already on the remote are left as they are.
+
+* **A malformed `extraExcludes` pattern no longer stops every backup.** It is skipped with a warning, so the files it was meant to cover are not excluded, and the backup counts as failing until the pattern is fixed.
+
+* **Works with desktop app 20.** Remote Control restore reads the app's new log wording, notices the app's own update relaunch again, keeps the app's own quit markers and picks the app by its id.
 
 ## 0.14.0 - 2026-12-20
 

@@ -254,7 +254,8 @@ export const DEFAULTS = Object.freeze({
   // own check (still in the background, so no start ever waits for the remote). A
   // manual auto-pull, pull or push never looks at this. Invalid values use 5.
   remoteCheckMinutes: 5,
-  // Extra rclone --exclude patterns, on top of the built-in credential excludes.
+  // Extra rclone --exclude patterns, on top of the built-in secret-file excludes (lib/excludes.mjs). Applied to every
+  // synced tree, push and pull, e.g. ["my-key.txt*"].
   extraExcludes: [],
   // Several claude.ai accounts signed into the desktop app on this machine:
   //   'ask'  — ask once (via the SessionStart hook) whether to share conversations,
