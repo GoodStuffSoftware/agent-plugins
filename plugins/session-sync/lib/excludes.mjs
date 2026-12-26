@@ -20,7 +20,12 @@ export const SECRET_EXCLUDES = Object.freeze([
   '.deckhand-bus-token*',
   '.deckhand-machine-oauth.json*',
   'agent-companion/secrets/**',
-  'agent-companion/leak-fingerprint.key*',
+  'leak-fingerprint.key*',
+  // Claude Code's per-process keys (machine-local). The `<pid>.json` files beside them keep syncing.
+  '/sessions/*.key*',              // the ~/.claude root
+  '.claude/sessions/*.key*',       // a session store's .claude home
+  // Files that connectors download (mail attachments, Drive files): projects/<project>/connector-downloads/
+  'connector-downloads/**',
 ]);
 
 /**
