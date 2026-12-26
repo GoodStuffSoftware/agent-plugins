@@ -4,7 +4,7 @@
 
 ### Fixed
 
-* **Secret files stay on this machine.** Backups and renamed copies of sign-in, connector and bus token files are no longer uploaded or downloaded.
+* **Secret files stay on this machine.** Sign-in, connector and bus token files, their backups and copies, per-session keys and files that connectors download are no longer uploaded or downloaded.
 
 * **session-sync:** the trim judges every candidate chat in each pass (was 4 counted per pass), and `accounts rc-trim --dry-run` applies the same live-process check as a real run and lists the chats it passes over.
 

@@ -14,7 +14,7 @@ import { SECRET_EXCLUDES, cleanExcludes, globToRegExp } from '../lib/excludes.mj
 import { scanTree, planIncremental } from '../lib/manifest.mjs';
 import { buildMap, push, pull, SCAN_EXCLUDES } from '../lib/sync.mjs';
 import { desktopDataRoots, resolveAll, SESSION_DIRS } from '../lib/paths.mjs';
-import { findRclone } from '../lib/rclone.mjs';
+import { findRclone, runRclone } from '../lib/rclone.mjs';
 
 const rclone = findRclone();
 
@@ -31,13 +31,27 @@ const SECRETS = [
   'agent-companion/secrets/some-key.dpapi', 'agent-companion/secrets/sub/other.dpapi',
   'agent-companion/leak-fingerprint.key', 'agent-companion/leak-fingerprint.key.bak',
   'a1/b2/local_x/.claude/agent-companion/secrets/k.dpapi',
+  // every pattern also as a suffixed copy, in a backups/ folder and in a session store's .claude/ folder
+  'backups/.credentials.json.old', 'a1/b2/local_x/.claude/.credentials.json.bak',
+  'backups/mcp.json.bak', 'a1/b2/local_x/.claude/mcp.json',
+  'backups/.deckhand-bus-token.old', 'a1/b2/local_x/.claude/.deckhand-bus-token',
+  'backups/.deckhand-machine-oauth.json', 'a1/b2/local_x/.claude/.deckhand-machine-oauth.json.bak',
+  'backups/agent-companion/secrets/k.dpapi.bak',
+  'leak-fingerprint.key.txt', 'backups/leak-fingerprint.key.1', 'a1/b2/local_x/.claude/agent-companion/leak-fingerprint.key',
+  'sessions/1234.ab12.key', 'sessions/1234.ab12.key.bak',
+  'a1/b2/local_x/.claude/sessions/77.cd.key', 'backups/.claude/sessions/77.cd.key.old',
+  'projects/p/connector-downloads/a.pdf', 'projects/p/connector-downloads/mail/2/deep.docx.bak',
+  'backups/connector-downloads/a.pdf', 'a1/b2/local_x/.claude/projects/p/connector-downloads/x/y.bin',
 ];
 
 const KEPT = [
   'CLAUDE.md', 'settings.json', 'projects/p/0f0f.jsonl', 'projects/p/memory/MEMORY.md', 'tasks/t/1.json',
   'a1/b2/local_x.json', '.mcp.json', 'claude.json', 'credentials.json', 'my-mcp.json', 'notes/about.claude.json.md',
   'retired-wake-1/credentials/readme.md', 'skills/x/credentials/SKILL.md', 'agent-companion/secrets.md',
-  'agent-companion/other/keep.md', 'agent-companion/leak-fingerprint.md', 'leak-fingerprint.key.txt',
+  'agent-companion/other/keep.md', 'agent-companion/leak-fingerprint.md',
+  'sessions/1234.json', 'a1/b2/local_x/.claude/sessions/77.json', 'a1/b2/local_x/local_y.json',
+  'tasks/scheduled_tasks.json', 'projects/p/sessions/notes.key', 'keys/my.key', 'sessions/sub/x.key',
+  'projects/p/connector-downloads.md', 'projects/p/connector-downloads-notes/keep.md',
   'projects/p/mcp.json-notes/keep.md',   // a folder whose name starts like a secret file is not a secret file
 ];
 
@@ -139,6 +153,30 @@ test('planIncremental applies an entry\'s extraExcludes to the first scan too', 
     const { nextForRemote } = planIncremental([{ local: root, extraExcludes: ['mine.txt'], label: 'l' }], join(root, 'none.json'), 'r', SCAN_EXCLUDES);
     assert.deepEqual(Object.keys(nextForRemote.l), ['keep.md']);
   } finally { rm(root); }
+});
+
+test('excluding deletes nothing: push and pull leave excluded files on both sides and only copy', { skip: rclone ? false : 'rclone is not installed' }, async () => {
+  const local = tree(['CLAUDE.md', 'sessions/1.ab.key', 'projects/p/connector-downloads/local-only.pdf', 'mcp.json']);
+  const remote = tree(['settings.json', 'sessions/2.cd.key', 'projects/p/connector-downloads/remote-only.pdf', '.credentials.json']);
+  const work = mkdtempSync(join(tmpdir(), 'ss-secret-work-'));
+  const map = [{ local, remote, excludes: [...SECRET_EXCLUDES], label: '~/.claude' }];
+  const calls = [];
+  const runner = (args, o) => { calls.push(args); return runRclone(args, o); };
+  const opts = { map, manifestFile: join(work, 'm.json'), quiet: true, runner, deferredFile: join(work, 'd.json'), healthFile: join(work, 'h.json'), seedFile: join(work, 's.txt') };
+  const files = (root) => Object.keys(scanTree(root)).filter((f) => f !== '.last-push').sort();   // .last-push: the push marker
+  try {
+    await push(remote, opts);                                          // full
+    writeFileSync(join(local, 'CLAUDE.md'), 'changed fixture');
+    await push(remote, opts);                                          // incremental
+    await pull(remote, { map, quiet: true, runner });
+    assert.deepEqual(files(local), ['CLAUDE.md', 'mcp.json', 'projects/p/connector-downloads/local-only.pdf', 'sessions/1.ab.key', 'settings.json']);
+    assert.deepEqual(files(remote), ['.credentials.json', 'CLAUDE.md', 'projects/p/connector-downloads/remote-only.pdf', 'sessions/2.cd.key', 'settings.json']);
+    assert.ok(calls.length >= 3);
+    for (const args of calls) {
+      assert.ok(['lsf', 'copy', 'copyto'].includes(args[0]), `verb ${args[0]}`);
+      assert.ok(!args.some((a) => /^--(delete|max-delete)/.test(a)), 'no delete flag');
+    }
+  } finally { rm(local); rm(remote); rm(work); }
 });
 
 test('cleanExcludes never splits a string into characters; a malformed pattern throws', () => {
