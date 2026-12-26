@@ -4,6 +4,8 @@
 
 ### Fixed
 
+* **Secret files stay on this machine.** Backups and renamed copies of sign-in, connector and bus token files are no longer uploaded or downloaded.
+
 * **session-sync:** the trim judges every candidate chat in each pass (was 4 counted per pass), and `accounts rc-trim --dry-run` applies the same live-process check as a real run and lists the chats it passes over.
 
 * **session-sync:** `accounts <command> --help` prints the usage line and does nothing else, and an unknown flag is refused (exit 2). Before, `accounts rc-trim --help` or a mistyped flag ran a real trim.
