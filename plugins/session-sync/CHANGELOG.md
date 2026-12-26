@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.1 - 2026-12-26
+
+### Fixed
+
+* **Secret files stay on this machine.** Sign-in, connector and bus token files, their backups and renamed copies, per-session keys and files that connectors download are no longer uploaded or downloaded; copies already on the remote are left as they are.
+
+* **Works with desktop app 20.** Remote Control restore reads the app's new log wording, notices the app's own update relaunch again, keeps the app's own quit markers and picks the app by its id.
+
 ## 0.14.0 - 2026-12-20
 
 ### Fixed

@@ -649,7 +649,8 @@ export function checkRelinkOwed(ctx, o = {}) {
   } catch { return null; }
 }
 
-const UPDATE_RELAUNCH = /stealth-relaunch: Version changed/i;
+// Older apps log "stealth-relaunch: Version changed", app 20 logs "[stealth-relaunch] Version changed".
+const UPDATE_RELAUNCH = /(?:stealth-relaunch:|\[stealth-relaunch\]) Version changed/i;
 
 /**
  * 0.9.3: was the stop before this app run the app's own update relaunch? The main log says so ("stealth-relaunch: Version changed since the
