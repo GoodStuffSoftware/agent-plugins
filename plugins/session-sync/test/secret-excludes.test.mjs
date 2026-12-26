@@ -119,7 +119,8 @@ test('buildMap reads extraExcludes from the config file', () => {
   } finally { rm(file); }
 });
 
-test('push (full and incremental) and pull apply the excludes to a session-store entry', async () => {
+// Needs rclone: the copy is faked, but push writes its sync marker with the real one.
+test('push (full and incremental) and pull apply the excludes to a session-store entry', { skip: rclone ? false : 'rclone is not installed' }, async () => {
   const root = tree([...SECRETS, ...KEPT, 'mine.txt']);
   const work = mkdtempSync(join(tmpdir(), 'ss-secret-work-'));
   const manifestFile = join(work, 'manifest.json');
