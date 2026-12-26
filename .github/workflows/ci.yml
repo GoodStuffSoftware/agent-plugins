@@ -27,7 +27,7 @@ jobs:
         id: rclone
         shell: bash
         env:
-          RCLONE_VERSION: v1.76.1
+          RC_RELEASE: v1.76.1  # not RCLONE_*: rclone reads those as its own flags
         run: |
           case "$RUNNER_OS" in
             Linux) os=linux; exe=rclone ;;
@@ -38,10 +38,10 @@ jobs:
             ARM64) arch=arm64 ;;
             *) arch=amd64 ;;
           esac
-          name="rclone-$RCLONE_VERSION-$os-$arch"
+          name="rclone-$RC_RELEASE-$os-$arch"
           cd "$RUNNER_TEMP"
-          curl -fsSLO "https://downloads.rclone.org/$RCLONE_VERSION/$name.zip"
-          curl -fsSL "https://downloads.rclone.org/$RCLONE_VERSION/SHA256SUMS" | tr -d '\r' | grep " $name.zip$" > sum.txt
+          curl -fsSLO "https://downloads.rclone.org/$RC_RELEASE/$name.zip"
+          curl -fsSL "https://downloads.rclone.org/$RC_RELEASE/SHA256SUMS" | tr -d '\r' | grep " $name.zip$" > sum.txt
           if command -v sha256sum >/dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
           if [ "$RUNNER_OS" = Windows ]; then 7z x -y "$name.zip" >/dev/null; else unzip -q "$name.zip"; fi
           path="$RUNNER_TEMP/$name/$exe"
