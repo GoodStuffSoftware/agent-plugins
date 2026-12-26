@@ -4,7 +4,7 @@ description: Add the connectors an account is missing after (or before) an accou
 
 # Restore missing connectors on the target account
 
-Connectors (Gmail, Drive, the Deckhand bus and so on) live on the claude.ai account and organization, not on the machine. After a switch to an account that lacks one, scheduled tasks and sessions run without it. session-sync computes the work list; this skill is the procedure that adds the connectors in a browser signed in as that account. The plugin itself calls no claude.ai API and drives no browser.
+Connectors (Gmail, Drive, the agent bus and so on) live on the claude.ai account and organization, not on the machine. After a switch to an account that lacks one, scheduled tasks and sessions run without it. session-sync computes the work list; this skill is the procedure that adds the connectors in a browser signed in as that account. The plugin itself calls no claude.ai API and drives no browser.
 
 In the home chat (0.6.0) this skill runs in the session-sync chat, called by the `home` skill; other sessions do not get the restore notice.
 
@@ -110,7 +110,7 @@ Each listed session needs one click in the app sidebar to pick up the new set (n
 
 ## Local entries (0.5.22: nothing for you to do)
 
-Some servers hold their own sign-in (for example `bus` and `grocery-run`). On a machine where they are configured (`accounts local-entry list`), session-sync adds them to Claude Code's user config by itself and keeps them from loading twice: while the signed-in account's connector set has the same URL, the local entry is held off (a `deniedMcpServers` mark in `~/.claude/settings.json`); when the account lacks it, the entry loads. The restore plan above still lists the account connector, because the account is where it belongs: once the account has it, the local entry is held off. Never add, remove or edit these entries by hand or with `claude mcp` from this skill, and never touch `permissions`. A local entry that needs its one-time sign-in is a WARN line in `accounts ready` and `accounts status`: tell the user to type `/mcp` in a new Code-tab session.
+Some servers hold their own sign-in (for example `bus` and `grocery-list`). On a machine where they are configured (`accounts local-entry list`), session-sync adds them to Claude Code's user config by itself and keeps them from loading twice: while the signed-in account's connector set has the same URL, the local entry is held off (a `deniedMcpServers` mark in `~/.claude/settings.json`); when the account lacks it, the entry loads. The restore plan above still lists the account connector, because the account is where it belongs: once the account has it, the local entry is held off. Never add, remove or edit these entries by hand or with `claude mcp` from this skill, and never touch `permissions`. A local entry that needs its one-time sign-in is a WARN line in `accounts ready` and `accounts status`: tell the user to type `/mcp` in a new Code-tab session.
 
 ## Manual fallback (copy this to the user)
 

@@ -393,7 +393,7 @@
   },
   {
     "name": "list_calendars",
-    "description": "Returns the calendars this user owns or has subscribed to. These are the calendars that show up in the calendar list if the user opens Google Calendar. This tool returns a subset of all accessible calendars; other calendars shared with the user can be accessed directly by their `calendar_id` (email identifier) without subscribing to them first. Use this tool to resolve calendar identifying data (for example, 'my family calendar') into its corresponding `calendar_id` (email identifier).",
+    "description": "Returns the calendars this user owns or has subscribed to. These are the calendars that show up in the calendar list if the user opens Google Calendar. This tool returns a subset of all accessible calendars; other calendars shared with the user can be accessed directly by their `calendar_id` (email identifier) without subscribing to them first. Use this tool to resolve calendar identifying data (for example, 'my team calendar') into its corresponding `calendar_id` (email identifier).",
     "inputSchema": {
       "description": "Request message for ListCalendars.",
       "properties": {

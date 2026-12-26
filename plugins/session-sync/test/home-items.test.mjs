@@ -71,15 +71,15 @@ const putSets = (w) => {
 /** Flags for one task. By default the account switched to has a settled set captured after the switch (so the flag is confirmed); `settled: false` leaves it without. */
 const putTaskFlags = (w, { settled = true } = {}) => {
   const sw = iso(w.now - 20 * MIN);
-  writeFileSync(join(w.acc, 'connector-flags.json'), JSON.stringify({ v: 1, switchAt: sw, from: A, to: B, tasks: { 'task-one': { displayName: 'Task one', findings: [{ kind: 'missing', name: 'Grocery Run', uuid: uuid('e', 7) }], at: sw } } }));
+  writeFileSync(join(w.acc, 'connector-flags.json'), JSON.stringify({ v: 1, switchAt: sw, from: A, to: B, tasks: { 'task-one': { displayName: 'Task one', findings: [{ kind: 'missing', name: 'Grocery List', uuid: uuid('e', 7) }], at: sw } } }));
   if (settled && !existsSync(join(w.acc, 'connector-sets.json'))) {
     writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [B]: entry([{ name: 'Drive', url: 'https://drive.example.test/mcp', uuid: uuid('f', 2) }], { org: OB, eventAt: iso(w.now - 10 * MIN) }) } }));
   }
   return Date.parse(sw);
 };
-const putLocalEntry = (w) => writeFileSync(join(w.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { 'grocery-run': { url: 'https://grocery.example.test/mcp', origin: 'added' } } }));
+const putLocalEntry = (w) => writeFileSync(join(w.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { 'grocery-list': { url: 'https://grocery.example.test/mcp', origin: 'added' } } }));
 const putGoLive = (w, over = {}) => writeFileSync(join(w.acc, 'go-live-result.json'), JSON.stringify({ v: 1, id: 'gl-1', status: 'ok', phase: 'done', resumable: false, counts: { expected: 5, folders: 2, remoteDuplicates: 0 }, messages: [], attention: [], log: '/x/go-live.log', ...over }));
-const LOCAL_CFG = { ...CFG, connectorParity: { enabled: true, localEntries: [{ name: 'grocery-run', url: 'https://grocery.example.test/mcp' }] } };
+const LOCAL_CFG = { ...CFG, connectorParity: { enabled: true, localEntries: [{ name: 'grocery-list', url: 'https://grocery.example.test/mcp' }] } };
 
 /* ---- fingerprint ---- */
 
@@ -181,12 +181,12 @@ test('task-connectors 0.9.1: with no settled set the item is unconfirmed; it cle
   assert.deepEqual(got.map((i) => i.key), [`taskconn:${sw}:task-one:unconfirmed`]);
   assert.match(got[0].summary, /unconfirmed/);
   // the account's set settles after the switch and lists the connector (same name, another uuid): the item is gone, nothing was ever "told"
-  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [B]: entry([{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: uuid('f', 9) }], { org: OB, eventAt: iso(w.now - 5 * MIN) }) } }));
+  writeFileSync(join(w.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [B]: entry([{ name: 'Grocery List', url: 'https://grocery.example.test/mcp', uuid: uuid('f', 9) }], { org: OB, eventAt: iso(w.now - 5 * MIN) }) } }));
   assert.deepEqual(w.peek(), []);
   // a waiver of the connector for that account does the same
   rmSync(join(w.acc, 'connector-sets.json'));
   assert.equal(w.peek().length, 1);
-  writeFileSync(join(w.acc, 'connector-waivers.json'), JSON.stringify({ v: 1, waivers: [{ account: B, key: 'name:grocery run', name: 'Grocery Run', since: iso(w.now), reason: 'covered by another connector' }] }));
+  writeFileSync(join(w.acc, 'connector-waivers.json'), JSON.stringify({ v: 1, waivers: [{ account: B, key: 'name:grocery list', name: 'Grocery List', since: iso(w.now), reason: 'covered by another connector' }] }));
   assert.deepEqual(w.peek(), []);
 });
 
@@ -195,8 +195,8 @@ test('local-entry: peek lists the recorded entry the take tells about; told hide
   putLocalEntry(w);
   assert.deepEqual(w.kinds(CFG), [], 'no localEntries configured: this machine does not manage any');
   const got = w.peek(LOCAL_CFG);
-  assert.deepEqual(got.map((i) => [i.kind, i.key, i.needsUser]), [['local-entry', 'localentry:grocery-run', true]]);
-  assert.match(takeLocalEntryNotice(w.ctx), /grocery-run/);
+  assert.deepEqual(got.map((i) => [i.kind, i.key, i.needsUser]), [['local-entry', 'localentry:grocery-list', true]]);
+  assert.match(takeLocalEntryNotice(w.ctx), /grocery-list/);
   assert.deepEqual(w.peek(LOCAL_CFG), []);
 });
 

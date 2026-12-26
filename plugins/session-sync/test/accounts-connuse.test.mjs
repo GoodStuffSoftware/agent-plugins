@@ -99,8 +99,8 @@ test('a uuid id matches the connector that held it, old or new; an unrelated one
 
 test('plugin-style server names (mcp__plugin_<plugin>_<server>__tool) match the connector row', () => {
   const d = tmp(); const f = join(d, 's.jsonl');
-  writeFileSync(f, line(['mcp__plugin_deckhand_agent-bus__agent_list']) + '\n');
+  writeFileSync(f, line(['mcp__plugin_example-bus_agent-bus__agent_list']) + '\n');
   const ids = usedToolIds(f);
-  assert.ok(ids.has('plugin_deckhand_agent-bus'));
-  assert.deepEqual(usedNames(ids, [{ name: 'deckhand', ids: [] }, { name: 'agent-bus', ids: [] }, { name: 'Gmail', ids: [] }]), ['deckhand', 'agent-bus']);
+  assert.ok(ids.has('plugin_example-bus_agent-bus'));
+  assert.deepEqual(usedNames(ids, [{ name: 'example-bus', ids: [] }, { name: 'agent-bus', ids: [] }, { name: 'Gmail', ids: [] }]), ['example-bus', 'agent-bus']);
 });

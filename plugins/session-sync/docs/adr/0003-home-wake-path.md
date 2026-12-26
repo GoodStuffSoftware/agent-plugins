@@ -20,7 +20,7 @@ The home chat is woken by the completion notice of its own background Bash job. 
 ## Rejected options
 
 - **`home run` starting a detached waiter.** Only the exit of the home chat's own background job wakes it, so a detached waiter would wake nobody.
-- **A scheduled task or daemon.** Local automation goes through `svc.mjs new` in chronos only, and a task cannot start a chat turn either.
+- **A scheduled task or daemon.** Local automation goes through the machine's own local service manager only, and a task cannot start a chat turn either.
 - **A fixed one-hour cadence.** It was the measured cost driver.
 
 The waiter follows long-poll loops that re-arm in process. No outside code is adopted.

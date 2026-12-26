@@ -1,5 +1,5 @@
 /**
- * localentries.mjs (0.5.22 leg B): plugin-managed user-scope MCP entries (bus, grocery-run) and the deny-by-serverName toggle.
+ * localentries.mjs (0.5.22 leg B): plugin-managed user-scope MCP entries (bus, grocery-list) and the deny-by-serverName toggle.
  * A fake `claude` command (a node script over a JSON file) stands in for the real one; settings.json is a fixture file; the live
  * ~/.claude.json and ~/.claude/settings.json are never touched. `claude mcp get` must never be called (the fake logs and fails it).
  */
@@ -16,8 +16,8 @@ import { makeRoot, uuid } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
 
 const A = uuid('a', 1); const B = uuid('b', 1);
-const BUS = { name: 'bus', url: 'https://deckhand.example.test/mcp' };
-const GR = { name: 'grocery-run', url: 'https://grocery.example.test/mcp' };
+const BUS = { name: 'bus', url: 'https://example-bus.example.test/mcp' };
+const GR = { name: 'grocery-list', url: 'https://grocery.example.test/mcp' };
 const dirs = [];
 afterEach(() => { for (const d of dirs.splice(0)) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } delete process.env.FAKE_CLAUDE_STATE; });
 test.after(() => cleanupWorlds());
@@ -68,13 +68,13 @@ function world({ servers = {}, settings, sets = { [A]: [], [B]: [] } } = {}) {
   };
   return w;
 }
-const accountHas = (...cs) => cs.map((c, i) => ({ name: c.name === 'bus' ? 'Deckhand' : 'Grocery Run', url: c.url, uuid: uuid('e', i + 1) }));
+const accountHas = (...cs) => cs.map((c, i) => ({ name: c.name === 'bus' ? 'Example Bus' : 'Grocery List', url: c.url, uuid: uuid('e', i + 1) }));
 
 test('parseMcpList reads name, url and sign-in state; account connectors (names with a space) are skipped', async () => {
-  const m = parseMcpList('Checking...\nbus: https://x.test/mcp (HTTP) - \u2713 Connected\ngrocery-run: https://g.test/mcp (HTTP) - ! Needs authentication\nclaude.ai Gmail: https://m.test/mcp - \u2713 Connected\nlocal: node x.js - \u2713 Connected\n');
-  assert.deepEqual([...m.keys()], ['bus', 'grocery-run', 'local']);
+  const m = parseMcpList('Checking...\nbus: https://x.test/mcp (HTTP) - \u2713 Connected\ngrocery-list: https://g.test/mcp (HTTP) - ! Needs authentication\nclaude.ai Gmail: https://m.test/mcp - \u2713 Connected\nlocal: node x.js - \u2713 Connected\n');
+  assert.deepEqual([...m.keys()], ['bus', 'grocery-list', 'local']);
   assert.equal(m.get('bus').status, 'connected');
-  assert.equal(m.get('grocery-run').status, 'needs-auth');
+  assert.equal(m.get('grocery-list').status, 'needs-auth');
   assert.equal(m.get('local').url, null);
 });
 
@@ -87,7 +87,7 @@ test('claudeCommand: an empty SESSION_SYNC_CLAUDE means no command; a .mjs path 
 });
 
 test('validation: names and URLs the entries may not have', async () => {
-  assert.equal(localEntryProblem('bus', 'https://deckhand.example.test/mcp'), null);
+  assert.equal(localEntryProblem('bus', 'https://example-bus.example.test/mcp'), null);
   assert.match(localEntryProblem('Bus', 'https://a.test/mcp'), /lowercase/);
   assert.match(localEntryProblem('agent-bus', 'https://a.test/mcp'), /reserved/);
   assert.match(localEntryProblem('plugin-x', 'https://a.test/mcp'), /reserved/);
@@ -101,9 +101,9 @@ test('apply adds a missing entry at user scope (http transport), records it as a
   const w = world();
   const r = await w.apply([BUS, GR]);
   assert.equal(r.ok, true, r.error);
-  assert.deepEqual(r.entries.map((e) => [e.name, e.action, e.state]), [['bus', 'added', 'loaded'], ['grocery-run', 'added', 'loaded']]);
-  assert.deepEqual(Object.keys(w.fake()), ['bus', 'grocery-run']);
-  assert.ok(w.calls().includes('mcp add --transport http --scope user bus https://deckhand.example.test/mcp'));
+  assert.deepEqual(r.entries.map((e) => [e.name, e.action, e.state]), [['bus', 'added', 'loaded'], ['grocery-list', 'added', 'loaded']]);
+  assert.deepEqual(Object.keys(w.fake()), ['bus', 'grocery-list']);
+  assert.ok(w.calls().includes('mcp add --transport http --scope user bus https://example-bus.example.test/mcp'));
   assert.ok(!w.calls().some((c) => /^mcp get/.test(c)));
   const rec = readRecord(w.ctx);
   assert.equal(rec.entries.bus.origin, 'added');
@@ -136,7 +136,7 @@ test('deny on when the signed-in account has the connector, off when it lacks it
   const w = world({ settings: orig, sets: { [A]: [], [B]: accountHas(BUS) } });
   const on = await w.apply([BUS, GR]);
   assert.equal(on.entries.find((e) => e.name === 'bus').state, 'held');
-  assert.equal(on.entries.find((e) => e.name === 'grocery-run').state, 'loaded');
+  assert.equal(on.entries.find((e) => e.name === 'grocery-list').state, 'loaded');
   const s1 = w.settings();
   assert.deepEqual(s1.deniedMcpServers, [{ serverName: 'someone-elses' }, { serverName: 'bus' }]);
   assert.deepEqual({ ...s1, deniedMcpServers: undefined }, { ...orig, deniedMcpServers: undefined }, 'every other key is untouched (permissions included)');
@@ -180,17 +180,17 @@ test('a deny rule that was not written by session-sync is left alone and reporte
 
 test('off undoes only what the plugin recorded: its deny marks, the entries it added; adopted entries and foreign rules stay', async () => {
   const w = world({ servers: { bus: { url: BUS.url, auth: true } }, settings: { deniedMcpServers: [{ serverName: 'mine' }], model: 'opus' }, sets: { [B]: accountHas(BUS, GR) } });
-  await w.apply([BUS, GR]);   // bus adopted and held, grocery-run added and held
-  assert.deepEqual(w.settings().deniedMcpServers, [{ serverName: 'mine' }, { serverName: 'bus' }, { serverName: 'grocery-run' }]);
+  await w.apply([BUS, GR]);   // bus adopted and held, grocery-list added and held
+  assert.deepEqual(w.settings().deniedMcpServers, [{ serverName: 'mine' }, { serverName: 'bus' }, { serverName: 'grocery-list' }]);
   const u = await w.undo();
-  assert.deepEqual(u.removedEntries, ['grocery-run']);
+  assert.deepEqual(u.removedEntries, ['grocery-list']);
   assert.deepEqual(u.keptAdopted, ['bus']);
-  assert.deepEqual(u.releasedDenies.sort(), ['bus', 'grocery-run']);
+  assert.deepEqual(u.releasedDenies.sort(), ['bus', 'grocery-list']);
   assert.deepEqual(w.settings().deniedMcpServers, [{ serverName: 'mine' }]);
   assert.equal(w.settings().model, 'opus');
   assert.deepEqual(Object.keys(w.fake()), ['bus'], 'the adopted entry is still there');
   assert.deepEqual(readRecord(w.ctx).entries, {});
-  assert.deepEqual(w.calls().filter((c) => c.startsWith('mcp remove')), ['mcp remove --scope user grocery-run']);
+  assert.deepEqual(w.calls().filter((c) => c.startsWith('mcp remove')), ['mcp remove --scope user grocery-list']);
   // nothing recorded: a second off does nothing
   assert.deepEqual((await w.undo()).removedEntries, []);
   assert.equal(w.calls().filter((c) => c.startsWith('mcp remove')).length, 1);
@@ -201,15 +201,15 @@ test('the one-time notice: once per entry per machine, says added or now manages
   await w.apply([BUS, GR]);
   const t = takeLocalEntryNotice(w.ctx);
   assert.match(t, /now manages the local connector "bus"/);
-  assert.match(t, /added the local connector "grocery-run"/);
-  assert.match(t, /mcp__grocery-run__\*/);
+  assert.match(t, /added the local connector "grocery-list"/);
+  assert.match(t, /mcp__grocery-list__\*/);
   assert.match(t, /never edits permissions/);
   assert.equal(takeLocalEntryNotice(w.ctx), null);
   assert.equal(takeLocalEntryNotice(makeRoot('lnotice').ctx), null, 'no record: nothing to say');
 });
 
 test('status is a dry run: it reports WARN lines (needs sign-in, conflict, missing) and writes nothing', async () => {
-  const w = world({ servers: { bus: { url: BUS.url, auth: false }, 'grocery-run': { url: 'https://other.example.test/mcp', auth: true } } });
+  const w = world({ servers: { bus: { url: BUS.url, auth: false }, 'grocery-list': { url: 'https://other.example.test/mcp', auth: true } } });
   const st = await localEntriesStatus(w.ctx, { cfg: { localEntries: [BUS, GR] }, claude: w.script, settingsFile: w.settingsFile, signedIn: B, live: true });
   assert.match(st.lines.join('\n'), /local connector bus: loaded, needs sign-in/);
   assert.deepEqual(st.warnings.map((x) => x.code).sort(), ['local-entry-conflict', 'local-entry-needs-signin']);
@@ -244,7 +244,7 @@ test('CLI: add, list, validation, remove; the configuration is the only thing ad
   assert.equal(run('add', GR.name, GR.url).status, 0);
   const list = run('list');
   assert.equal(list.status, 0);
-  assert.deepEqual(JSON.parse(list.stdout).entries.map((e) => e.name), ['bus', 'grocery-run']);
+  assert.deepEqual(JSON.parse(list.stdout).entries.map((e) => e.name), ['bus', 'grocery-list']);
   assert.equal(world2.calls().length, 0, 'add and list never run claude');
   const rm = run('remove', GR.name);
   assert.equal(rm.status, 0, rm.stderr + rm.stdout);
@@ -273,7 +273,7 @@ test('findClaude prefers claude.exe over claude.cmd; a .cmd shim in a temp dir i
   assert.equal(c.shim, shim);
   const r = await runClaude(['mcp', 'list'], { claude: shim });
   assert.equal(r.ok, true, r.error ?? r.stderr);
-  assert.match(r.stdout, /bus: https:\/\/deckhand/);
+  assert.match(r.stdout, /bus: https:\/\/example-bus/);
   const bad = await runClaude(['mcp', 'add', 'x', 'https://a.test/x"calc'], { claude: shim });
   assert.equal(bad.ok, false);
   assert.match(bad.error, /not safe for cmd\.exe/);
@@ -348,9 +348,9 @@ test('settings.json: a change between read and rename is redone once on the new 
   assert.deepEqual(w.settings(), { model: 'opus', env: { X: '1' }, deniedMcpServers: [{ serverName: 'bus' }] }, 'the other writer\'s change survived');
   assert.equal(readFileSync(`${w.settingsFile}.bak`, 'utf8'), w.original, 'the .bak is the pre-plugin original');
   let n = 0;
-  const r2 = syncDenied(w.settingsFile, { hold: ['grocery-run'], ours: [] }, { beforeRename: () => { writeFileSync(w.settingsFile, JSON.stringify({ n: ++n, deniedMcpServers: [{ serverName: 'bus' }] })); } });
+  const r2 = syncDenied(w.settingsFile, { hold: ['grocery-list'], ours: [] }, { beforeRename: () => { writeFileSync(w.settingsFile, JSON.stringify({ n: ++n, deniedMcpServers: [{ serverName: 'bus' }] })); } });
   assert.match(r2.error, /changed while it was being edited twice/);
-  assert.ok(!w.settings().deniedMcpServers.some((e) => e.serverName === 'grocery-run'), 'nothing of ours was written');
+  assert.ok(!w.settings().deniedMcpServers.some((e) => e.serverName === 'grocery-list'), 'nothing of ours was written');
   syncDenied(w.settingsFile, { release: ['bus'], ours: ['bus'] }, {});
   assert.equal(readFileSync(`${w.settingsFile}.bak`, 'utf8'), w.original, 'a later write does not replace the .bak');
 });
