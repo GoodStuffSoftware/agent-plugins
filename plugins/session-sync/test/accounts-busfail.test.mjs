@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, readdirSync, rmSync, statSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { busFailures, formatBusFailures } from '../lib/accounts/busfail.mjs';
+import { CONNECTOR_PARITY_DEFAULTS } from '../lib/config.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { makeRoot, addFolder, putRecord, uuid, recordJson } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
@@ -18,7 +19,7 @@ const A = uuid('a', 1);
 const OA = uuid('1', 1);
 const SECRET = 'SECRET-TOKEN-9f8e7d';
 const BODY = 'PRIVATE-MESSAGE-BODY-31337';
-const BUS = 'https://example-bus.example.test/mcp';
+const BUS = CONNECTOR_PARITY_DEFAULTS.busUrls[0];   // the built-in default: the CLI test below runs with no config
 const BUS_UUID = uuid('e', 1);
 const OTHER_UUID = uuid('e', 2);
 const SINCE = Date.parse('2026-11-01T00:00:00Z');
