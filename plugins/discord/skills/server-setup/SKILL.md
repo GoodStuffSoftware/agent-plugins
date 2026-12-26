@@ -10,7 +10,7 @@ One server, three audiences: a public front door, public project channels, and a
 |---|---|---|
 | START HERE | `#welcome` | public |
 | START HERE | `#announcements` | public, read-only |
-| PRODUCTS | `#best-sudoku` | public |
+| PRODUCTS | `#example-app` | public |
 | PRODUCTS | `#star-rupture-planner` | public |
 | PRODUCTS | `#simple-tile` | public |
 | PRODUCTS | `#support` | public |
@@ -72,7 +72,7 @@ Omit `type` for a normal text channel (`GUILD_TEXT` is the default):
 ```
 channels_create_guild_channel  {guild_id, name: "welcome", parent_id: "<START HERE id>"}
 channels_create_guild_channel  {guild_id, name: "announcements", parent_id: "<START HERE id>"}
-channels_create_guild_channel  {guild_id, name: "best-sudoku", parent_id: "<PRODUCTS id>"}
+channels_create_guild_channel  {guild_id, name: "example-app", parent_id: "<PRODUCTS id>"}
 channels_create_guild_channel  {guild_id, name: "star-rupture-planner", parent_id: "<PRODUCTS id>"}
 channels_create_guild_channel  {guild_id, name: "simple-tile", parent_id: "<PRODUCTS id>"}
 channels_create_guild_channel  {guild_id, name: "support", parent_id: "<PRODUCTS id>"}

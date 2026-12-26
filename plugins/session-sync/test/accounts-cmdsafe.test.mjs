@@ -1,5 +1,5 @@
 /**
- * 0.8.1 spawnPlan: a connector name with a space and a url with a query string reach `claude` intact (the "Grocery Run" refusal), no cmd.exe injection
+ * 0.8.1 spawnPlan: a connector name with a space and a url with a query string reach `claude` intact (the "Grocery List" refusal), no cmd.exe injection
  * (& | ^ in an argument run nothing extra; a quote, % or control character is refused naming the argument, never the url), and a .cmd shim with the
  * native target beside it is spawned with no shell. A fake claude records its argv; nothing real is run.
  */
@@ -28,11 +28,11 @@ function fake() {
   return { d, out, script, shim, got: () => (existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : null) };
 }
 
-const NAME = 'Grocery Run';
+const NAME = 'Grocery List';
 
 test('a name with a space and a url with ? = & % # pass through a .cmd shim to claude intact', winOnly, async () => {
   const f = fake();
-  const args = ['mcp', 'add', '--web', NAME, 'https://grocery-run.example.test/mcp?a=1&b=two#frag'];
+  const args = ['mcp', 'add', '--web', NAME, 'https://grocery-list.example.test/mcp?a=1&b=two#frag'];
   const r = await runClaude(args, { claude: f.shim });
   assert.equal(r.ok, true, r.error ?? r.stderr);
   assert.deepEqual(f.got(), args);
@@ -40,9 +40,9 @@ test('a name with a space and a url with ? = & % # pass through a .cmd shim to c
 
 test('addWeb: the same name and a url with a query string reach the fake claude intact', winOnly, async () => {
   const f = fake();
-  const r = await addWeb({ name: NAME, url: 'https://grocery-run.example.test/mcp?a=1&b=2' }, { claude: f.shim });
+  const r = await addWeb({ name: NAME, url: 'https://grocery-list.example.test/mcp?a=1&b=2' }, { claude: f.shim });
   assert.doesNotMatch(String(r.error ?? ''), /refused/);
-  assert.deepEqual(f.got(), ['mcp', 'add', '--web', NAME, 'https://grocery-run.example.test/mcp?a=1&b=2']);
+  assert.deepEqual(f.got(), ['mcp', 'add', '--web', NAME, 'https://grocery-list.example.test/mcp?a=1&b=2']);
 });
 
 test('injection characters & | ^ in a name or url run nothing extra and arrive intact', winOnly, async () => {
@@ -95,7 +95,7 @@ test('a real shim resolved to a target runs with no shell: even a quote in a nam
   // lay out npm's package beside the shim: node.exe is the test's own, cli.js is the fake
   const pkg = join(f.d, 'node_modules', '@anthropic-ai', 'claude-code'); mkdirSync(pkg, { recursive: true });
   writeFileSync(join(pkg, 'cli.mjs'), readFileSync(f.script, 'utf8'));
-  const args = ['mcp', 'add', 'Grocery "Run" 100%', 'https://a.test/x?y=1&z=2'];
+  const args = ['mcp', 'add', 'Grocery "List" 100%', 'https://a.test/x?y=1&z=2'];
   const r = await runClaude(args, { claude: f.shim, cwd: f.d });
   assert.equal(r.ok, true, r.error ?? r.stderr);
   assert.deepEqual(f.got(), args);

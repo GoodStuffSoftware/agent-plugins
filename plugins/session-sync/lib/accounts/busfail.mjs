@@ -1,5 +1,5 @@
 /**
- * busfail.mjs - `accounts bus-failures [--since <iso>] [--json]` (0.5.21 leg B): which sessions made Deckhand bus calls that failed since an
+ * busfail.mjs - `accounts bus-failures [--since <iso>] [--json]` (0.5.21 leg B): which sessions made agent bus calls that failed since an
  * account switch (the connector id changed, so a session still on the old id had its bus calls rejected).
  *
  * The bus connector's uuids are the uuids, in every captured connector set and in the connector snapshot of every session record, of a connector whose

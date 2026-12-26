@@ -81,17 +81,17 @@ const both = () => ({
       { id: 'plugin_CCC', name: 'workspace-bridge', mp: 'agent-plugins', version: '0.1.0' },
     ],
     [ACCT_B]: [
-      { id: 'plugin_DDD', name: 'deckhand', mp: 'deckhand', version: '2.2.7' },
+      { id: 'plugin_DDD', name: 'example-bus', mp: 'example-bus', version: '2.2.7' },
       { id: 'plugin_EEE', name: 'cowork-plugin-management', mp: 'knowledge-work-plugins', kind: 'anthropic_catalog', version: '0.2.2' },
     ],
   },
   cli: [
     { name: 'session-sync', mp: 'goodstuff', version: '0.5.25' },
     { name: 'agent-companion', mp: 'agent-templates', version: '0.31.95' },
-    { name: 'deckhand', mp: 'deckhand', version: '2.3.0' },
-    { name: 'deckhand', mp: 'deckhand', scope: 'project', version: '2.2.11' },
+    { name: 'example-bus', mp: 'example-bus', version: '2.3.0' },
+    { name: 'example-bus', mp: 'example-bus', scope: 'project', version: '2.2.11' },
   ],
-  marketplaces: { goodstuff: ['discord', 'session-sync', 'workspace-bridge'], 'agent-templates': ['agent-companion'], deckhand: ['deckhand'] },
+  marketplaces: { goodstuff: ['discord', 'session-sync', 'workspace-bridge'], 'agent-templates': ['agent-companion'], 'example-bus': ['example-bus'] },
 });
 
 const treeOf = (root) => {
@@ -109,8 +109,8 @@ test('plan: each copy is current, behind, ahead, without a CLI install, or a cat
   assert.equal(plan.accounts.find((a) => a.acct === ACCT_A).plugins[0].match, 'name');
   assert.equal(state(plan, 'agent-companion', ACCT_A), 'current');
   assert.equal(state(plan, 'workspace-bridge', ACCT_A), 'no-cli');
-  assert.equal(state(plan, 'deckhand', ACCT_B), 'behind');
-  assert.equal(plan.accounts.find((a) => a.acct === ACCT_B).plugins.find((p) => p.plugin === 'deckhand').cliVersion, '2.3.0');   // the user-scope install, not the project one
+  assert.equal(state(plan, 'example-bus', ACCT_B), 'behind');
+  assert.equal(plan.accounts.find((a) => a.acct === ACCT_B).plugins.find((p) => p.plugin === 'example-bus').cliVersion, '2.3.0');   // the user-scope install, not the project one
   assert.equal(state(plan, 'cowork-plugin-management', ACCT_B), 'no-cli');
   // a newer app copy is never touched, an equal one neither
   const w2 = world({ ...both(), rpm: { [ACCT_A]: [{ id: 'plugin_AAA', name: 'session-sync', mp: 'agent-plugins', version: '0.5.30' }, { id: 'plugin_BBB', name: 'agent-companion', mp: 'agent-templates', version: '0.31.95' }] } });
@@ -165,10 +165,10 @@ test('mirror: every account is covered, and only the last replaced copy per plug
   const w = world(both());
   const s = pluginMirrorSettings({});
   const res = runMirror(w.ctx, { home: w.home, settings: s });
-  assert.deepEqual(res.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['deckhand:mirrored', 'session-sync:mirrored']);
+  assert.deepEqual(res.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['example-bus:mirrored', 'session-sync:mirrored']);
   assert.equal(JSON.parse(readFileSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), '.claude-plugin', 'plugin.json'), 'utf8')).version, '2.3.0');
   runMirror(w.ctx, { home: w.home, settings: s });   // nothing behind now: the backup stays the one replaced copy
-  assert.deepEqual(readdirSync(join(w.ctx.acc, 'plugin-backups', ACCT_B)).sort(), ['deckhand', 'deckhand.json']);
+  assert.deepEqual(readdirSync(join(w.ctx.acc, 'plugin-backups', ACCT_B)).sort(), ['example-bus', 'example-bus.json']);
 });
 
 test('never a downgrade, never an equal copy: a newer app copy keeps its files', () => {
@@ -368,16 +368,16 @@ test('the waiter watch: re-mirrors a copy an hourly re-sync brought back older, 
   let t = 1_000_000;
   const watch = createMirrorWatch(w.ctx, { home: w.home, clock: () => t, settings: () => pluginMirrorSettings({}), log: (l) => lines.push(l), deps: { selfRoot: w.rpmDir(ACCT_A, 'plugin_AAA') } });
   const r1 = watch.tick();
-  assert.deepEqual(r1.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['deckhand:mirrored', 'session-sync:skipped-self']);
-  assert.ok(lines.some((l) => /deckhand in f237a702: mirrored/.test(l)));
-  // the re-sync puts the old deckhand back; inside the minute nothing happens
-  mkPlugin(w.rpmDir(ACCT_B, 'plugin_DDD'), 'deckhand', '2.2.7', { 'lib/resynced.mjs': 'x' });
+  assert.deepEqual(r1.rows.map((r) => `${r.plugin}:${r.action}`).sort(), ['example-bus:mirrored', 'session-sync:skipped-self']);
+  assert.ok(lines.some((l) => /example-bus in f237a702: mirrored/.test(l)));
+  // the re-sync puts the old example-bus back; inside the minute nothing happens
+  mkPlugin(w.rpmDir(ACCT_B, 'plugin_DDD'), 'example-bus', '2.2.7', { 'lib/resynced.mjs': 'x' });
   rmSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), 'lib', 'new.mjs'), { force: true });
   t += 20_000;
   assert.equal(watch.tick(), null);
   t += 61_000;
   const r2 = watch.tick();
-  assert.equal(r2.rows.find((r) => r.plugin === 'deckhand').action, 'mirrored');
+  assert.equal(r2.rows.find((r) => r.plugin === 'example-bus').action, 'mirrored');
   assert.equal(JSON.parse(readFileSync(join(w.rpmDir(ACCT_B, 'plugin_DDD'), '.claude-plugin', 'plugin.json'), 'utf8')).version, '2.3.0');
 });
 
@@ -404,7 +404,7 @@ test('gaps: no copy and a CLI install exists, a CLI marketplace offers it (comma
   assert.equal(g('agent-companion', ACCT_B).closes, 'cli-install');
   assert.equal(g('workspace-bridge', ACCT_B).closes, 'cli-marketplace');
   assert.equal(g('workspace-bridge', ACCT_B).command, 'claude plugin install workspace-bridge@goodstuff');
-  assert.equal(g('deckhand', ACCT_A).closes, 'cli-install');
+  assert.equal(g('example-bus', ACCT_A).closes, 'cli-install');
   const cw = g('cowork-plugin-management', ACCT_A);
   assert.equal(cw.closes, 'claude-ai');
   assert.equal(cw.needsApproval, true);
@@ -494,7 +494,7 @@ test('the command: list --json, mirror --dry-run, mirror, restore, usage', async
   assert.equal(real.code, 0);
   assert.equal(real.json.mirrored, 2);
   assert.equal(real.json.waiter.action, 'no-waiter');
-  const back = await pluginsCommand(w.ctx, ['restore', 'deckhand', '--account', 'f237'], deps);
+  const back = await pluginsCommand(w.ctx, ['restore', 'example-bus', '--account', 'f237'], deps);
   assert.equal(back.json.restored, 1);
   assert.equal((await pluginsCommand(w.ctx, ['restore'], deps)).code, 3);
   assert.equal((await pluginsCommand(w.ctx, ['bogus'], deps)).code, 3);
