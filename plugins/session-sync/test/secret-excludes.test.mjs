@@ -7,7 +7,7 @@ import './sandbox-env.mjs';   // must stay the first import (guard: sandbox.test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SECRET_EXCLUDES, cleanExcludes, globToRegExp } from '../lib/excludes.mjs';
@@ -40,6 +40,7 @@ const SECRETS = [
   'leak-fingerprint.key.txt', 'backups/leak-fingerprint.key.1', 'a1/b2/local_x/.claude/agent-companion/leak-fingerprint.key',
   'sessions/1234.ab12.key', 'sessions/1234.ab12.key.bak',
   'a1/b2/local_x/.claude/sessions/77.cd.key', 'backups/.claude/sessions/77.cd.key.old',
+  'projects/p/sessions/notes.key', 'backups/sessions/1.abc.key', 'agent-companion/state/sdk/x/sessions/1.abc.key',
   'projects/p/connector-downloads/a.pdf', 'projects/p/connector-downloads/mail/2/deep.docx.bak',
   'backups/connector-downloads/a.pdf', 'a1/b2/local_x/.claude/projects/p/connector-downloads/x/y.bin',
 ];
@@ -50,7 +51,7 @@ const KEPT = [
   'retired-wake-1/credentials/readme.md', 'skills/x/credentials/SKILL.md', 'agent-companion/secrets.md',
   'agent-companion/other/keep.md', 'agent-companion/leak-fingerprint.md',
   'sessions/1234.json', 'a1/b2/local_x/.claude/sessions/77.json', 'a1/b2/local_x/local_y.json',
-  'tasks/scheduled_tasks.json', 'projects/p/sessions/notes.key', 'keys/my.key', 'sessions/sub/x.key',
+  'tasks/scheduled_tasks.json', 'keys/my.key', 'sessions/sub/x.key',
   'projects/p/connector-downloads.md', 'projects/p/connector-downloads-notes/keep.md',
   'projects/p/mcp.json-notes/keep.md',   // a folder whose name starts like a secret file is not a secret file
 ];
@@ -178,6 +179,31 @@ test('excluding deletes nothing: push and pull leave excluded files on both side
       assert.ok(!args.some((a) => /^--(delete|max-delete)/.test(a)), 'no delete flag');
     }
   } finally { rm(local); rm(remote); rm(work); }
+});
+
+test('a malformed extraExcludes pattern is skipped, logged and recorded as a failed backup; push does not throw', async () => {
+  const dir = join(process.env.USERPROFILE, '.claude', 'session-sync');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'config.json');
+  writeFileSync(file, JSON.stringify({ extraExcludes: ['a[', 'good.txt'] }));
+  const work = mkdtempSync(join(tmpdir(), 'ss-secret-work-'));
+  const healthFile = join(work, 'h.json');
+  const remote = join(work, 'remote');
+  const logs = [];
+  const alerts = [];
+  const opts = { manifestFile: join(work, 'm.json'), onLog: (l) => logs.push(l), runner: async () => ({ code: 0, stdout: '', stderr: '' }), deferredFile: join(work, 'd.json'), healthFile, seedFile: join(work, 's.txt'), quiet: true };
+  try {
+    const built = buildMap(remote);
+    assert.deepEqual(built.badExcludes, ['a[']);
+    assert.ok(built.map[0].excludes.includes('good.txt'));
+    assert.ok(!built.map[0].excludes.includes('a['));
+    await push(remote, opts);
+    assert.ok(logs.some((l) => l.includes('"a[" is malformed')), 'warning logged');
+    assert.equal(JSON.parse(readFileSync(healthFile, 'utf8')).lastOk, null, 'not recorded as a good backup');
+    // later, past the alert window: the existing alert fires (this pass has nothing new to send)
+    await push(remote, { ...opts, quiet: false, notifyMode: 'needs-you', now: () => Date.now() + 48 * 3600000, notifyFn: (title) => alerts.push(title) });
+    assert.deepEqual(alerts, ['Claude backup is FAILING']);
+  } finally { rm(file); rm(work); }
 });
 
 test('cleanExcludes never splits a string into characters; a malformed pattern throws', () => {

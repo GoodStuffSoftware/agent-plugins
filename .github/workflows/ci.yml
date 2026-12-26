@@ -21,8 +21,38 @@ jobs:
         with:
           node-version: 20
 
+      # The rclone-backed tests (secret filters, push/pull wiring) skip without it.
+      # Local folders only: no rclone remote is configured here.
+      - name: Install rclone
+        id: rclone
+        shell: bash
+        env:
+          RCLONE_VERSION: v1.76.1
+        run: |
+          case "$RUNNER_OS" in
+            Linux) os=linux; exe=rclone ;;
+            macOS) os=osx; exe=rclone ;;
+            Windows) os=windows; exe=rclone.exe ;;
+          esac
+          case "$RUNNER_ARCH" in
+            ARM64) arch=arm64 ;;
+            *) arch=amd64 ;;
+          esac
+          name="rclone-$RCLONE_VERSION-$os-$arch"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://downloads.rclone.org/$RCLONE_VERSION/$name.zip"
+          curl -fsSL "https://downloads.rclone.org/$RCLONE_VERSION/SHA256SUMS" | tr -d '\r' | grep " $name.zip$" > sum.txt
+          if command -v sha256sum >/dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y "$name.zip" >/dev/null; else unzip -q "$name.zip"; fi
+          path="$RUNNER_TEMP/$name/$exe"
+          if [ "$RUNNER_OS" = Windows ]; then path="$(cygpath -w "$path")"; fi
+          "$path" version
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
       - name: Unit tests
         working-directory: plugins/session-sync
+        env:
+          RCLONE_PATH: ${{ steps.rclone.outputs.path }}
         run: npm test
 
       # Path resolution must not throw on a machine with no Claude install and

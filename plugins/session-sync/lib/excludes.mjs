@@ -22,8 +22,7 @@ export const SECRET_EXCLUDES = Object.freeze([
   'agent-companion/secrets/**',
   'leak-fingerprint.key*',
   // Claude Code's per-process keys (machine-local). The `<pid>.json` files beside them keep syncing.
-  '/sessions/*.key*',              // the ~/.claude root
-  '.claude/sessions/*.key*',       // a session store's .claude home
+  'sessions/*.key*',
   // Files that connectors download (mail attachments, Drive files): projects/<project>/connector-downloads/
   'connector-downloads/**',
 ]);
@@ -40,6 +39,23 @@ export function cleanExcludes(value) {
     .map((p) => p.trim())
     .map((p) => (p.endsWith('/') ? `${p}**` : p));
 }
+
+/**
+ * cleanExcludes(), split into the patterns that compile (`patterns`) and the
+ * malformed ones (`bad`). A bad one is left out of both matchers, so the caller
+ * MUST report it: the files it was meant to keep private are not excluded.
+ */
+export function splitExcludes(value) {
+  const patterns = [];
+  const bad = [];
+  for (const p of cleanExcludes(value)) {
+    try { globToRegExp(p); patterns.push(p); } catch { bad.push(p); }
+  }
+  return { patterns, bad };
+}
+
+/** The log line for one malformed `extraExcludes` pattern. */
+export const badExcludeWarning = (p) => `warning: extraExcludes pattern ${JSON.stringify(p)} is malformed and was SKIPPED; the files it should keep private are not excluded. Fix it in the config file.`;
 
 /**
  * One rclone filter glob as a RegExp over a '/'-separated root-relative path.

@@ -314,7 +314,7 @@ export function markerAge(rec, acct, now) {
   return now - m.at;
 }
 
-/** A marker the app wrote itself (app 20: `byApp`, with the bridge id; it does not expire) for this account: never ours to rewrite. */
+/** A marker the app wrote itself (app 20: `byApp`, with the bridge id) for this account: the plugin never rewrites it. */
 export function appMarked(rec, acct) {
   const m = rec?.remoteControlLiveAtUpdateQuit;
   return !!m && typeof m === 'object' && !!m.byApp && m.accountId === acct;

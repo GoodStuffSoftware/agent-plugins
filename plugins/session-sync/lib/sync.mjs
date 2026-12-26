@@ -16,7 +16,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdi
 import { relative, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resolveAll, SESSION_DIRS } from './paths.mjs';
-import { SECRET_EXCLUDES, cleanExcludes, globToRegExp } from './excludes.mjs';
+import { SECRET_EXCLUDES, splitExcludes, badExcludeWarning, globToRegExp } from './excludes.mjs';
 import { loadConfig } from './config.mjs';
 import { planIncremental, commitManifest, loadManifest } from './manifest.mjs';
 import { classifyReplacement, lostCount } from './transcript.mjs';
@@ -197,7 +197,7 @@ export function accountsPushFilter({ ctx = makeCtx(), state = null, remoteList =
 export function buildMap(remote, { extraExcludes = loadConfig().extraExcludes } = {}) {
   const r = resolveAll();
   // The owner's own patterns: `excludes` goes to rclone, `extraExcludes` to the incremental scan.
-  const extra = cleanExcludes(extraExcludes);
+  const { patterns: extra, bad: badExcludes } = splitExcludes(extraExcludes);
   const map = [
     { local: r.claudeHome, remote: `${remote}/dot-claude`, excludes: [...r.excludes, ...extra], extraExcludes: extra, label: '~/.claude' },
   ];
@@ -211,7 +211,7 @@ export function buildMap(remote, { extraExcludes = loadConfig().extraExcludes } 
       map.push(entry);
     }
   }
-  return { map, resolved: r };
+  return { map, resolved: r, badExcludes };
 }
 
 /**
@@ -360,7 +360,15 @@ export function readDeferredFiles(file = DEFERRED_FILES) {
  */
 export async function push(remote, { quiet = false, onLog = () => {}, force = false, map: mapOverride = null, manifestFile = MANIFEST_FILE, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, deferredFile = DEFERRED_FILES, snapshotOpts = {}, runner = runRclone, healthFile = BACKUP_HEALTH_FILE, seedFile = LAST_PUSH_FILE, backupAlertAfterHours = null, now = Date.now, notifyFn = notify } = {}) {
   const alertAfterMs = backupAlertHours(backupAlertAfterHours) * 3600000;
-  const { map, resolved } = mapOverride ? { map: mapOverride, resolved: { missing: [] } } : buildMap(remote);
+  const { map, resolved, badExcludes = [] } = mapOverride ? { map: mapOverride, resolved: { missing: [] } } : buildMap(remote);
+  for (const p of badExcludes) onLog(badExcludeWarning(p));
+  // A skipped pattern means the backup is not the one the owner asked for: a push that would count as good is recorded as a failed one, so the alert fires.
+  const recordDone = () => {
+    if (!badExcludes.length) return recordPushOutcome({ file: healthFile, ok: true, now: now(), afterMs: alertAfterMs, seedFile });
+    const h = recordPushOutcome({ file: healthFile, ok: false, now: now(), afterMs: alertAfterMs, seedFile, quiet });
+    onLog(`backup counted as failed (malformed extraExcludes): ${h.why}`);
+    if (!quiet && h.alert) notifyFn('Claude backup is FAILING', 'An extraExcludes pattern is malformed, so it is being skipped. Fix it in the session-sync config file. Check the sync log.', { persist: true, tag: 'sync' });
+  };
   const paced = !isLocalRemote(remote);   // API pacing is pointless on a local disk
   if (resolved.missing.length) {
     onLog(`warning: session store(s) not found: ${resolved.missing.join(', ')} — the desktop sidebar may not restore on the far side`);
@@ -375,7 +383,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
     const gone = plan.reduce((n, p) => n + (p.removed?.length || 0), 0);
     onLog(`nothing to push — no local changes since last sync${gone ? ` (${gone} file(s) removed locally; left on the remote)` : ''}`);
     recordDeferred(deferredFile, []);   // nothing is pending any more: drop a stale deferred list
-    recordPushOutcome({ file: healthFile, ok: true, now: now(), afterMs: alertAfterMs, seedFile });   // nothing to send = the backup is current
+    recordDone();   // nothing to send = the backup is current
     return { ok: true, failed: 0, mins: '0.0', skipped: true };
   }
 
@@ -414,8 +422,8 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
       //    used alone or with --files-from-raw or --files-from0"
       // That is safe here because the file list comes from scanTree(), which
       // applied the SAME exclusions when building it — an excluded file can
-      // never appear in the list. (Its match is by basename, so it is if
-      // anything stricter than the rclone patterns.)
+      // never appear in the list. (Secret and extraExcludes globs are the same
+      // strings rclone gets, matched through globToRegExp.)
       const listFile = writeFileList(list);
       args = ['copy', m.local, m.remote, ...copyFlags({ paced, retries: 1 }), '--use-json-log', '--files-from', listFile, '--no-traverse'];
     } else {
@@ -494,7 +502,7 @@ export async function push(remote, { quiet = false, onLog = () => {}, force = fa
     onLog(`warning: manifest commit did not persist to ${manifestFile} — the next sync will re-diff more than it needs to`);
   }
   await writeMarker(remote, onLog);
-  recordPushOutcome({ file: healthFile, ok: true, now: now(), afterMs: alertAfterMs, seedFile });
+  recordDone();
   if (!quiet) notifyRoutine(notifyMode, 'Claude backed up', `Conversations and memory are current (${mins} min${deferred.length ? `; ${deferred.length} file(s) still being written will follow next time` : ''}). Safe to pick up on another machine.`, { tag: 'sync' }, { markerFile: firstRunMarker });
   return { ok: true, failed: 0, mins, committed, deferred, vanished, staged };
 }
@@ -574,7 +582,8 @@ export async function pull(remote, opts = {}) {
 }
 
 async function pullImpl(remote, { quiet = false, onLog = () => {}, notifyMode = 'all', firstRunMarker = FIRST_SUCCESS_MARKER, map: mapOverride = null, runner = runRclone } = {}) {
-  const { map } = mapOverride ? { map: mapOverride } : buildMap(remote);
+  const { map, badExcludes = [] } = mapOverride ? { map: mapOverride } : buildMap(remote);
+  for (const p of badExcludes) onLog(badExcludeWarning(p));
   const paced = !isLocalRemote(remote);
   if (!quiet && notifyMode !== 'needs-you') notify('Restoring your conversations…', 'Pulling the latest from your remote. Please wait before asking anything — history is still loading.', { persist: true, tag: 'sync' });
 
