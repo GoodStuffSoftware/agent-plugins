@@ -263,6 +263,18 @@ test('W4 after the app\'s own update relaunch the notice drops the Windows wordi
   assert.equal(/tray icon/.test(wakeInstruction({ updateRelaunch: true })), false, 'no line when nothing is owed');
 });
 
+test('W4b the update relaunch line is read in both forms: "stealth-relaunch:" and app 20 "[stealth-relaunch]"', () => {
+  const w = world();
+  const run = Date.parse('2026-11-17T09:00:00');
+  const log = join(w.root, 'main.log');
+  for (const tag of ['stealth-relaunch:', '[stealth-relaunch]']) {
+    writeFileSync(log, `${localTs(run - 60_000)} [info] ${tag} Version changed since the last launch (2.1.339 -> 2.1.341)\n`);
+    assert.equal(stopWasUpdateRelaunch(log, run), true, tag);
+  }
+  writeFileSync(log, `${localTs(run - 60_000)} [info] [stealth-relaunch] Version unchanged\n`);
+  assert.equal(stopWasUpdateRelaunch(log, run), false);
+});
+
 test('U8 the idle real shape: messages before the sign-in, old link, clear line, nhb link, nothing after it; only the file time is after the sign-in', () => {
   const w = world();
   session(w, 1, { shape: 'afterClear', at: BEFORE, later: false });   // mtime NOW - 1h, after the sign-in

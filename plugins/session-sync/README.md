@@ -126,7 +126,7 @@ A start hook never fires if the app never restarts. `auto-pull` reads a `MACHINE
 
 **Synced** — `~/.claude` (transcripts, memory, `CLAUDE.md`, agents, skills, settings), `claude-code-sessions/`, `local-agent-mode-sessions/`.
 
-**Never synced** — `.credentials.json`, `.claude.json`, `mcp.json`, machine-bound tokens, caches, shell snapshots. A copied auth token fails on the far side rather than helping, and live tokens don't belong in cloud storage. Sign in normally on each machine.
+**Never synced** — `.credentials.json`, `.claude.json`, `mcp.json`, machine-bound tokens, caches, shell snapshots. Secret files and their backups or renamed copies, Claude Code's per-session keys and the files that connectors download (mail attachments, Drive files) are never uploaded or downloaded; add your own name patterns (rclone `--exclude` form) with `extraExcludes` in the config file. A malformed pattern is skipped with a warning in the sync log, and the backup counts as failing until you fix it. A copied auth token fails on the far side rather than helping, and live tokens don't belong in cloud storage. Sign in normally on each machine.
 
 ## The one rule
 

@@ -222,6 +222,24 @@ test('E3 marker freshness: a young marker is left alone, refreshed once it is 20
   assert.equal(markerAge({ remoteControlLiveAtUpdateQuit: { at: NOW - 1000, accountId: ME } }, ME, NOW), 1000);
 });
 
+test('E3b a marker the app wrote for this account is left as it is; another account\'s or our own is replaced', () => {
+  const w = world();
+  const theirs = { byApp: true, at: NOW - 2 * MARKER_FRESH_MS, accountId: ME, bridgeSessionId: 'session_1', copyKept: true };
+  const kept = session(w, 1, { agoMs: 1000, rec: { remoteControlLiveAtUpdateQuit: theirs, remoteControlAutoEligible: true } });
+  const flagless = session(w, 2, { agoMs: 2000, rec: { remoteControlLiveAtUpdateQuit: theirs } });
+  const foreign = session(w, 3, { agoMs: 3000, rec: { remoteControlLiveAtUpdateQuit: { ...theirs, accountId: OTHER }, remoteControlAutoEligible: true } });
+  const ours = session(w, 4, { agoMs: 4000, rec: { remoteControlLiveAtUpdateQuit: { at: NOW - 2 * MARKER_FRESH_MS, accountId: ME }, remoteControlAutoEligible: true } });
+  const before = readFileSync(kept.file, 'utf8');
+  const plan = rcPlan(w.ctx, { projects: w.projects });
+  assert.equal(plan.needMarks.length, 3);
+  const res = applyPlan(w.ctx, plan, { stopped: () => true });
+  assert.equal(res.marked, 3);
+  assert.equal(readFileSync(kept.file, 'utf8'), before);
+  assert.deepEqual(readRecord(flagless.file).remoteControlLiveAtUpdateQuit, theirs);
+  assert.equal(readRecord(flagless.file).remoteControlAutoEligible, true);
+  for (const s of [foreign, ours]) assert.deepEqual(readRecord(s.file).remoteControlLiveAtUpdateQuit, { at: NOW, accountId: ME });
+});
+
 test('E4 the marker is written in place: the inode and the hard links of a linked record survive', () => {
   const w = world();
   const s = session(w, 1, {});
@@ -340,6 +358,14 @@ test('L1 readLaunchOutcome: the pass summary and verdict lines after the start, 
   assert.equal(r.lines.length, 2);
   assert.deepEqual(readLaunchOutcome(join(w.root, 'nope.log'), t0), { found: false, outcome: null, lines: [] });
   assert.equal(readLaunchOutcome(log, Date.parse('2026-11-17T10:00:00')).found, false);
+});
+
+test('L1b readLaunchOutcome: app 20 wording "restore after a quit" is read too', () => {
+  const w = world();
+  const log = join(w.root, 'main.log');
+  writeFileSync(log, '2026-11-17 09:00:07 [info] [CCD] Remote Control restore after a quit: {"restored":3,"outcome":"ran"}\n');
+  const r = readLaunchOutcome(log, Date.parse('2026-11-17T09:00:00'));
+  assert.deepEqual([r.found, r.outcome, r.lines.length], [true, 'ran', 1]);
 });
 
 /* ------------------------------------------------------------------ settings */

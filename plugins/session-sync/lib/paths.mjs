@@ -40,6 +40,7 @@
 import { homedir, platform } from 'node:os';
 import { existsSync, statSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { SECRET_EXCLUDES } from './excludes.mjs';
 
 export const SESSION_DIRS = ['claude-code-sessions', 'local-agent-mode-sessions'];
 
@@ -133,11 +134,7 @@ export function resolveAll() {
     excludes: [
       'cache/**',
       'session-sync/**',
-      '.credentials.json',
-      '.claude.json',
-      'mcp.json',
-      '.deckhand-bus-token',
-      '.deckhand-machine-oauth.json',
+      ...SECRET_EXCLUDES,
       'statsig/**',
       // 0.9.5: the temp file of a transcript identity rewrite (renamed over the transcript; on Windows, if the rename stays refused, written in place over it and then removed)
       '**/*.rcident.tmp',
