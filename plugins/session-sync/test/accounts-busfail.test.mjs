@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, readdirSync, rmSync, statSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { busFailures, formatBusFailures } from '../lib/accounts/busfail.mjs';
+import { CONNECTOR_PARITY_DEFAULTS } from '../lib/config.mjs';
 import { switchHistoryFile } from '../lib/accounts/rclinks.mjs';
 import { makeRoot, addFolder, putRecord, uuid, recordJson } from './fixtures/store.mjs';
 import { cworld, cleanupWorlds } from './fixtures/cliworld.mjs';
@@ -18,7 +19,7 @@ const A = uuid('a', 1);
 const OA = uuid('1', 1);
 const SECRET = 'SECRET-TOKEN-9f8e7d';
 const BODY = 'PRIVATE-MESSAGE-BODY-31337';
-const BUS = 'https://deckhand.goodstuff.software/mcp';
+const BUS = CONNECTOR_PARITY_DEFAULTS.busUrls[0];   // the built-in default: the CLI test below runs with no config
 const BUS_UUID = uuid('e', 1);
 const OTHER_UUID = uuid('e', 2);
 const SINCE = Date.parse('2026-11-01T00:00:00Z');
@@ -27,7 +28,7 @@ afterEach(() => { for (const d of roots.splice(0)) try { rmSync(d, { recursive: 
 test.after(() => cleanupWorlds());
 
 const dirty = (c) => ({ ...c, headers: { Authorization: `Bearer ${SECRET}` }, authorization: SECRET, token: SECRET, instructions: SECRET, tools: ['x'] });
-const busEntry = () => dirty({ uuid: BUS_UUID, name: 'Deckhand', url: BUS });
+const busEntry = () => dirty({ uuid: BUS_UUID, name: 'Example Bus', url: BUS });
 const otherEntry = () => dirty({ uuid: OTHER_UUID, name: 'Other', url: 'https://other.example.test/mcp' });
 
 const use = (ts, id, uuidOfConnector, tool = 'send_message') => JSON.stringify({ type: 'assistant', timestamp: ts, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: `mcp__${uuidOfConnector}__${tool}`, input: { text: BODY, key: SECRET } }] } });
@@ -133,7 +134,7 @@ test('busFailures: the bus uuid comes from a captured set as well as from record
   for (const n of [1, 2, 3]) rmSync(join(w.fA.path, `local_${uuid('c', n)}.json`));
   putRecord(w.fA.path, 1, { title: 'failing', remoteMcpServersConfig: [] });
   assert.equal(busFailures(w.ctx, { since: SINCE, busUrls: [BUS], projects: w.projects }).busUuids, 0);
-  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: { org: null, capturedAt: AFTER, eventAt: AFTER, sessionId: null, serverCount: 1, settled: true, withheld: false, connectors: [{ name: 'Deckhand', url: `${BUS}/`, uuid: BUS_UUID }] } } }));
+  writeFileSync(join(w.r.acc, 'connector-sets.json'), JSON.stringify({ v: 1, cursor: null, accounts: { [A]: { org: null, capturedAt: AFTER, eventAt: AFTER, sessionId: null, serverCount: 1, settled: true, withheld: false, connectors: [{ name: 'Example Bus', url: `${BUS}/`, uuid: BUS_UUID }] } } }));
   const r = busFailures(w.ctx, { since: SINCE, busUrls: [BUS], projects: w.projects });
   assert.equal(r.busUuids, 1);
   assert.deepEqual(r.sessions.map((s) => s.title), ['failing']);

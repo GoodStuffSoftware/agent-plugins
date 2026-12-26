@@ -186,9 +186,9 @@ test('0.5.30: the first ask with no list known drops needs_auth rows the session
 
 test('0.5.25: local entries from the local-entry state are re-dialed by ToolSearch by name; other user rows are ignored; no state, no rule', async () => {
   const w = world();
-  writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { bus: { url: 'https://bus.example.test/mcp' }, 'grocery-run': { url: 'https://g.example.test/mcp' } } }));
+  writeFileSync(join(w.r.acc, 'local-entries.json'), JSON.stringify({ v: 1, entries: { bus: { url: 'https://bus.example.test/mcp' }, 'grocery-list': { url: 'https://g.example.test/mcp' } } }));
   const d = await w.check(w.session(1, w.sw - 120 * MIN));
-  assert.match(d.text, /kind "user" named bus, grocery-run, run one ToolSearch whose query contains that name/);
+  assert.match(d.text, /kind "user" named bus, grocery-list, run one ToolSearch whose query contains that name/);
   assert.match(d.text, /Other failed user rows are not yours/);
   assert.match(d.text, /needs_auth rows except to name them/);
   assert.ok(!d.text.includes('example.test/mcp'), 'names only');

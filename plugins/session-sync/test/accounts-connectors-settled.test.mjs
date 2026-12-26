@@ -29,9 +29,9 @@ const GM = ['search_threads', 'get_thread'].map((t) => tool(GMAIL, t));
 const GR = ['grocery_search', 'grocery_price_check'].map((t) => tool(GROCERY, t));
 const WBT = ['read_file_content', 'search_files'].map((t) => tool(WB, t));
 const BASE = ['Bash', 'Read'];
-const NAMES = [[GROCERY, 'Grocery Run'], [GMAIL, 'Gmail'], [WB, 'workspace-bridge']];
+const NAMES = [[GROCERY, 'Grocery List'], [GMAIL, 'Gmail'], [WB, 'workspace-bridge']];
 const UNRELATED = { name: 'Unrelated Docs', url: 'https://docs.example.test/mcp', uuid: '99999999-0000-4000-8000-000000000009' };
-const GROCERY_SET = { name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: '5a5a5a5a-1111-4000-8000-000000000003' };   // the other account's uuid for the same connector
+const GROCERY_SET = { name: 'Grocery List', url: 'https://grocery.example.test/mcp', uuid: '5a5a5a5a-1111-4000-8000-000000000003' };   // the other account's uuid for the same connector
 const WB_SET = { name: 'workspace-bridge', url: 'https://bridge.example.test/mcp', uuid: '7b7b7b7b-1111-4000-8000-000000000004' };
 
 /** A world. `settled` (default): both accounts already have a settled set (one unrelated connector) captured after the switch. */
@@ -85,15 +85,15 @@ function run(w, taskId, { at, avail = [], called = [], names = [] }) {
 const check = (w, o = {}) => connectorCheck(w.ctx, { projects: w.projects, ...o });
 const flagsOf = (w) => JSON.parse(readFileSync(flagsFile(w.ctx), 'utf8'));
 
-/** The live case: the task used Grocery Run, Gmail and workspace-bridge; the first run after the switch saw none of them (its list had not settled). */
-function liveCase(w, id = 'grocery-run-daily-check') {
+/** The live case: the task used Grocery List, Gmail and workspace-bridge; the first run after the switch saw none of them (its list had not settled). */
+function liveCase(w, id = 'grocery-list-daily-check') {
   writeConnectorMarker(w.ctx, { at: SWITCH, from: OTHER, to: ME });
   task(w, id);
   run(w, id, { at: SWITCH - 5 * HOUR, avail: [...BASE, ...GR, ...GM, ...WBT], called: [GR[1], GM[0], WBT[0]], names: NAMES });
   run(w, id, { at: SWITCH + MIN, avail: BASE, names: NAMES });
 }
 
-test('S1 the live case: a settled set after the switch lists Grocery Run and workspace-bridge, Gmail is waived: nothing is flagged', () => {
+test('S1 the live case: a settled set after the switch lists Grocery List and workspace-bridge, Gmail is waived: nothing is flagged', () => {
   const w = world();
   settle(w, ME, [GROCERY_SET, WB_SET]);
   waive(w, [{ account: ME, name: 'Gmail' }]);
@@ -116,8 +116,8 @@ test('S2 a connector missing from the settled set is still flagged (confirmed); 
   liveCase(w);
   const toasts = [];
   const r = check(w, { toast: (t, b) => toasts.push(b) });
-  assert.deepEqual(r.flagged, ['grocery-run-daily-check']);
-  assert.deepEqual(r.tasks[0].findings.map((f) => f.name).sort(), ['Gmail', 'Grocery Run']);
+  assert.deepEqual(r.flagged, ['grocery-list-daily-check']);
+  assert.deepEqual(r.tasks[0].findings.map((f) => f.name).sort(), ['Gmail', 'Grocery List']);
   assert.equal(toasts.length, 1);
   assert.match(takeConnectorReport(w.ctx), /will fail silently/);
 });
@@ -136,11 +136,11 @@ test('S3 no settled set after the switch: unconfirmed, not "will fail silently";
     const r = check(w, { toast: (t, b) => toasts.push(b) });
     assert.equal(r.tasks[0].status, 'unconfirmed');
     assert.deepEqual(r.flagged, []);
-    assert.deepEqual(r.unconfirmed, ['grocery-run-daily-check']);
+    assert.deepEqual(r.unconfirmed, ['grocery-list-daily-check']);
     assert.deepEqual(toasts, []);
     assert.equal(r.retired, 'complete', 'the one task is decided; the stored flags are re-judged from here on, no rescan');
     assert.equal(readConnectorMarker(w.ctx), null);
-    assert.equal(flagsOf(w).tasks['grocery-run-daily-check'].unconfirmed, true);
+    assert.equal(flagsOf(w).tasks['grocery-list-daily-check'].unconfirmed, true);
     const notice = readFileSync(noticeFile(w.ctx), 'utf8');
     assert.match(notice, /nconfirmed/);
     assert.equal(/fail silently/.test(notice), false);
@@ -157,7 +157,7 @@ test('S4 a waiver alone drops that connector before any set settles; the rest st
   waive(w, [{ account: ME, name: 'Gmail' }]);
   liveCase(w);
   const r = check(w);
-  assert.deepEqual(r.tasks[0].findings.map((f) => f.name).sort(), ['Grocery Run', 'workspace-bridge']);
+  assert.deepEqual(r.tasks[0].findings.map((f) => f.name).sort(), ['Grocery List', 'workspace-bridge']);
   assert.equal(r.tasks[0].status, 'unconfirmed');
 });
 
@@ -178,12 +178,12 @@ test('S6 a stored unconfirmed flag turns confirmed (and is told again) when the 
   liveCase(w);
   check(w);
   assert.match(takeConnectorReport(w.ctx), /unconfirmed/);
-  settle(w, ME, [WB_SET]);   // settled: Grocery Run and Gmail are really not there
+  settle(w, ME, [WB_SET]);   // settled: Grocery List and Gmail are really not there
   const line = takeConnectorReport(w.ctx);
   assert.match(line, /will fail silently/);
-  assert.match(line, /Grocery Run/);
-  assert.equal(flagsOf(w).tasks['grocery-run-daily-check'].unconfirmed, false);
-  waive(w, [{ account: ME, name: 'Gmail' }, { account: ME, name: 'Grocery Run' }]);
+  assert.match(line, /Grocery List/);
+  assert.equal(flagsOf(w).tasks['grocery-list-daily-check'].unconfirmed, false);
+  waive(w, [{ account: ME, name: 'Gmail' }, { account: ME, name: 'Grocery List' }]);
   assert.equal(takeConnectorReport(w.ctx), null);
   assert.equal(existsSync(flagsFile(w.ctx)), false);
 });
@@ -198,7 +198,7 @@ test('S7 the peek re-judges in memory and writes nothing; the take rewrites the 
   const before = readFileSync(flagsFile(w.ctx), 'utf8');
   assert.deepEqual(peekConnectorReport(w.ctx), []);
   assert.equal(readFileSync(flagsFile(w.ctx), 'utf8'), before, 'the peek wrote nothing');
-  assert.equal(reconcileFlags(w.ctx, { persist: true }).tasks['grocery-run-daily-check'], undefined);
+  assert.equal(reconcileFlags(w.ctx, { persist: true }).tasks['grocery-list-daily-check'], undefined);
   assert.equal(existsSync(flagsFile(w.ctx)), false);
 });
 
@@ -206,9 +206,9 @@ test('S8 a "different-id" finding (the prompt hardcodes the old id) is not clear
   const w = world();
   settle(w, ME, [GROCERY_SET]);
   writeConnectorMarker(w.ctx, { at: SWITCH, from: OTHER, to: ME });
-  task(w, 'grocery-run-price-check', `call mcp__${GROCERY}__grocery_price_check`);
-  run(w, 'grocery-run-price-check', { at: SWITCH - 3 * HOUR, avail: [...BASE, ...GR], called: [GR[1]], names: NAMES });
-  run(w, 'grocery-run-price-check', { at: SWITCH + MIN, avail: [...BASE, ...GR.map((n) => n.replace(GROCERY, GROCERY_SET.uuid))], names: NAMES });
+  task(w, 'grocery-list-price-check', `call mcp__${GROCERY}__grocery_price_check`);
+  run(w, 'grocery-list-price-check', { at: SWITCH - 3 * HOUR, avail: [...BASE, ...GR], called: [GR[1]], names: NAMES });
+  run(w, 'grocery-list-price-check', { at: SWITCH + MIN, avail: [...BASE, ...GR.map((n) => n.replace(GROCERY, GROCERY_SET.uuid))], names: NAMES });
   const r = check(w, { dryRun: true });
   assert.equal(r.tasks[0].status, 'flagged');
   assert.equal(r.tasks[0].findings[0].kind, 'different-id');
@@ -216,9 +216,9 @@ test('S8 a "different-id" finding (the prompt hardcodes the old id) is not clear
 
 test('S9 no account to judge against (the marker and the caller name none): unconfirmed, never confirmed', () => {
   const w = world();
-  task(w, 'grocery-run-price-check');
-  run(w, 'grocery-run-price-check', { at: SWITCH - 3 * HOUR, avail: [...BASE, ...GR], called: [GR[1]], names: NAMES });
-  run(w, 'grocery-run-price-check', { at: SWITCH + MIN, avail: BASE, names: NAMES });
+  task(w, 'grocery-list-price-check');
+  run(w, 'grocery-list-price-check', { at: SWITCH - 3 * HOUR, avail: [...BASE, ...GR], called: [GR[1]], names: NAMES });
+  run(w, 'grocery-list-price-check', { at: SWITCH + MIN, avail: BASE, names: NAMES });
   const r = connectorCheck(w.ctx, { projects: w.projects, since: iso(SWITCH), dryRun: true });
   assert.equal(r.tasks[0].status, 'unconfirmed');
 });
@@ -229,40 +229,40 @@ test('S10 judgeFindings and settledSetAfter: the matching is by uuid, URL or nam
   const o = { acct: ME, from: OTHER, switchMs: SWITCH, env };
   assert.equal(judgeFindings([{ kind: 'missing', name: 'Gmail', uuid: GMAIL }], o).state, 'clear', 'by uuid');
   assert.equal(judgeFindings([{ kind: 'missing', name: 'Mail Bridge', uuid: GROCERY }], o).state, 'clear', 'by name');
-  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery Run', uuid: GROCERY }], o).state, 'confirmed');
-  assert.equal(judgeFindings([{ kind: 'moved', name: 'Grocery Run', uuid: GROCERY }], o).state, 'clear', 'a "moved" finding is no alert');
+  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery List', uuid: GROCERY }], o).state, 'confirmed');
+  assert.equal(judgeFindings([{ kind: 'moved', name: 'Grocery List', uuid: GROCERY }], o).state, 'clear', 'a "moved" finding is no alert');
   assert.equal(settledSetAfter(sets, ME, SWITCH + HOUR), null, 'captured before the switch');
   assert.equal(settledSetAfter({ accounts: { [ME]: { ...sets.accounts[ME], settled: false } } }, ME, SWITCH), null);
   assert.equal(settledSetAfter({ accounts: { [ME]: { ...sets.accounts[ME], withheld: true } } }, ME, SWITCH), null);
   assert.ok(settledSetAfter(sets, ME, SWITCH));
   // the set of the account switched from supplies the URL a URL-keyed waiver is matched by
-  const withFrom = { accounts: { ...sets.accounts, [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] } } };
+  const withFrom = { accounts: { ...sets.accounts, [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery List', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] } } };
   const waiverByUrl = [{ account: ME, key: 'https://grocery.example.test/mcp', name: null, since: null, reason: '' }];
-  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery Run', uuid: GROCERY }], { ...o, env: { sets: withFrom, waivers: waiverByUrl } }).state, 'clear');
+  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery List', uuid: GROCERY }], { ...o, env: { sets: withFrom, waivers: waiverByUrl } }).state, 'clear');
 });
 
 test('S11 a connector the settled set lists only by URL (new name, new uuid) clears the suspect through the set of the account switched from', () => {
   const sets = { accounts: {
     [ME]: { settled: true, withheld: false, eventAt: iso(SWITCH + MIN), connectors: [{ name: 'Grocery (renamed)', url: 'https://grocery.example.test/mcp', uuid: null }] },
-    [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery Run', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] },
+    [OTHER]: { settled: true, withheld: false, eventAt: iso(SWITCH - HOUR), connectors: [{ name: 'Grocery List', url: 'https://grocery.example.test/mcp', uuid: GROCERY }] },
   } };
   const o = { acct: ME, from: OTHER, switchMs: SWITCH, env: { sets, waivers: [] } };
-  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery Run', uuid: GROCERY }], o).state, 'clear');
+  assert.equal(judgeFindings([{ kind: 'missing', name: 'Grocery List', uuid: GROCERY }], o).state, 'clear');
 });
 
 test('S12 the notice names its groups: all unconfirmed, all confirmed, and a mix', () => {
   const f = (name, uuid) => [{ kind: 'missing', name, uuid }];
   const base = { v: 1, switchAt: iso(SWITCH), from: OTHER, to: ME };
-  const unsure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery Run', GROCERY), unconfirmed: true } } });
+  const unsure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery List', GROCERY), unconfirmed: true } } });
   assert.match(unsure, /^# Connectors possibly missing \(unconfirmed\)/);
   assert.match(unsure, /^## Unconfirmed$/m);
   assert.doesNotMatch(unsure, /^## Confirmed$/m);
   assert.doesNotMatch(unsure, /clears itself/);
-  const sure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery Run', GROCERY) } } });
+  const sure = noticeText({ ...base, tasks: { t1: { displayName: 'T1', findings: f('Grocery List', GROCERY) } } });
   assert.match(sure, /^# Connectors missing after the account switch/);
   assert.match(sure, /^## Confirmed$/m);
   assert.doesNotMatch(sure, /^## Unconfirmed$/m);
-  const mix = noticeText({ ...base, tasks: { t1: { findings: f('Grocery Run', GROCERY) }, t2: { findings: f('Gmail', GMAIL), unconfirmed: true } } });
+  const mix = noticeText({ ...base, tasks: { t1: { findings: f('Grocery List', GROCERY) }, t2: { findings: f('Gmail', GMAIL), unconfirmed: true } } });
   assert.match(mix, /^## Confirmed$/m);
   assert.match(mix, /^## Unconfirmed$/m);
 });

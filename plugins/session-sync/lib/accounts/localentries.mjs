@@ -1,6 +1,6 @@
 /**
- * localentries.mjs - 0.5.22 leg B: plugin-managed user-scope MCP entries for servers that hold their OWN OAuth tokens (agent-bus as `bus`, Grocery Run
- * as `grocery-run`). Configured per machine (`connectorParity.localEntries`), never hard-coded.
+ * localentries.mjs - 0.5.22 leg B: plugin-managed user-scope MCP entries for servers that hold their OWN OAuth tokens (agent-bus as `bus`, Grocery List
+ * as `grocery-list`). Configured per machine (`connectorParity.localEntries`), never hard-coded.
  *
  * Toggle (no double copies): desktop loads a user-scope entry AND the account's claude.ai connector with the same URL (measured, D204). When the
  * signed-in account's captured set already has the URL, the entry is HELD OFF with `deniedMcpServers: [{serverName}]` in ~/.claude/settings.json.

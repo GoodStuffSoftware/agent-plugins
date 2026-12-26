@@ -67,7 +67,7 @@ export function artifactShareSettings(cfg = {}) {
 
 /**
  * Connector parity at an account switch (accounts/connsets.mjs, busfail.mjs). enabled: false skips the connector comparison in `accounts ready`
- * (it says so in a WARN line). busUrls: the URLs of the Deckhand bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
+ * (it says so in a WARN line). busUrls: the URLs of the agent bus connector, to find its uuids for `accounts bus-failures`. staleDays: how far
  * back `accounts connector-stale` looks for sessions. reconnectAfterSwitch (0.5.24): false stops the post-switch connector check the hook asks sessions for.
  * reconnectGate (0.11.0): 'evidence' (default) tells a session to run the check only when the plugin can see a reason (accounts/reconnect-gate.mjs);
  * 'always' is the 0.10.2 behaviour (every due session is told; the list of chronic failures is still added to the text).

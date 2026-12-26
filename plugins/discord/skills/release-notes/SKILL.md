@@ -9,7 +9,7 @@ description: Post a GitHub release's notes to a Discord channel. Use when asked 
 **There are zero GitHub Releases across these repos today.**
 
 - `GoodStuffSoftware/agent-plugins` is released by hand with `gh release create` per plugin tag.
-- `msantoro12/best-sudoku` has roughly 100 tags and 0 Releases. A tag is not a Release object and carries no body; a Release has to be created at tag time, and none have been.
+- `msantoro12/example-app` has roughly 100 tags and 0 Releases. A tag is not a Release object and carries no body; a Release has to be created at tag time, and none have been.
 
 This is the actual state of both repos, not a bug in this skill. If you land here and there's still no Release with a non-empty body, say so and stop — do not fall back to scraping tags or commits to make up for it. That fallback is exactly what the rule below forbids.
 
@@ -21,7 +21,7 @@ Why: a Release body is human-authored with the intent to publish it, and that in
 
 ## Never bulk-post history
 
-A backfill of historical releases for `best-sudoku` (and possibly others) is planned separately from this skill. Once that backfill happens, ~100 Release objects could exist where there are zero today. **This skill must never turn that into ~100 Discord messages.**
+A backfill of historical releases for `example-app` (and possibly others) is planned separately from this skill. Once that backfill happens, ~100 Release objects could exist where there are zero today. **This skill must never turn that into ~100 Discord messages.**
 
 Concretely: only publish a Release created **after an explicit cutoff** — a start date or a specific tag — that you or Mike name at the time you're asked to post. If asked to "post the release notes" without a cutoff already agreed, and more than one unposted Release exists (or you can't tell how many exist because of the backfill), stop and ask which one(s) — do not iterate over every Release found and post each one. One invocation of this skill posts one release announcement, not a channel's worth of history.
 

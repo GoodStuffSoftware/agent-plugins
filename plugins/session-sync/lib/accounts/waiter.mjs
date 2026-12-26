@@ -881,7 +881,7 @@ export async function runWaiter(ctx, o = {}) {
               switchSweep();          // the sessions of the account just signed in: clear every stale link while their CLIs are not running yet (background, with a back-off)
               spawnLook();            // and name the ones started from claude.ai under the account just left (detached at the next stop)
             }
-            // 0.5.22: the local connector entries (bus, grocery-run) follow the signed-in account; here only, never from a hook
+            // 0.5.22: the local connector entries (bus, grocery-list) follow the signed-in account; here only, never from a hook
             if (app.signedIn) entriesLook(app.signedIn, !!res?.switched);
             await toastConflicts(ctx, o.notify);
             const end = coolingEndsAt(loadState(ctx), ctx.now());

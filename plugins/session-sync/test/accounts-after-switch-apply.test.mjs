@@ -70,17 +70,17 @@ test('digest: a clean switch is three lines (switch, connectors, needs you), not
 test('digest: every optional line appears when its condition holds, in the plan order, at most 6 lines', () => {
   const rep = withSteps({
     restore: { known: true, parity: false, browser: 'sign in at the browser', missing: ['Drive', 'Calendar'] },
-    localEntries: { entries: ['x'], held: ['held-one'], notOk: ['grocery-run'], error: null },
+    localEntries: { entries: ['x'], held: ['held-one'], notOk: ['grocery-list'], error: null },
     connectorCheck: { marker: true, flagged: ['Task one'], unconfirmed: [] },
-    plugins: { accounts: 2, behind: ['session-sync in aaaaaaaa'], mirror: false, gaps: [{ plugin: 'deckhand', text: 'not in the other account' }] },
+    plugins: { accounts: 2, behind: ['session-sync in aaaaaaaa'], mirror: false, gaps: [{ plugin: 'example-bus', text: 'not in the other account' }] },
     rcNames: { checked: true, randomNamed: 2, queued: 1, attention: true },
     artifacts: { pending: 3, open: 3 },
   });
   const d = digestLines(rep, { used: { known: true, names: ['Gmail'] }, evidence: { reasons: ['server-failed'], suspects: ['Gmail'], chronic: [] } });
   assert.equal(d.length, 6, d.join('\n'));
   assert.match(d[1], /^Connectors: this session check: Gmail; restore parity 2 to add\.$/);
-  assert.match(d[2], /^Needs you: sign-in for grocery-run, browser step \(sign in at the browser\), task Task one flagged, held-one held\.$/);
-  assert.match(d[3], /^Plugins: 1 copy\(ies\) behind \(mirror off\); 1 plugin gap\(s\): deckhand\.$/);
+  assert.match(d[2], /^Needs you: sign-in for grocery-list, browser step \(sign in at the browser\), task Task one flagged, held-one held\.$/);
+  assert.match(d[3], /^Plugins: 1 copy\(ies\) behind \(mirror off\); 1 plugin gap\(s\): example-bus\.$/);
   assert.match(d[4], /^Remote Control: 2 random-named, 1 queued, needs attention\.$/);
   assert.equal(d[5], 'Artifacts: 3 pending.');
 });
@@ -120,7 +120,7 @@ test('next: connector-check only with evidence and a known session; restore-conn
     restore: { known: true, parity: false, missing: ['Drive'] },
     artifacts: { pending: 2, open: 2 },
     rcNames: { checked: true, randomNamed: 1, queued: 0, attention: false },
-    plugins: { accounts: 2, behind: [], mirror: true, gaps: [{ plugin: 'deckhand', text: 'only in one account' }, { plugin: 'other', text: 'also missing' }] },
+    plugins: { accounts: 2, behind: [], mirror: true, gaps: [{ plugin: 'example-bus', text: 'only in one account' }, { plugin: 'other', text: 'also missing' }] },
   });
   const used = { known: true, names: ['Gmail'] };
   const ev = { reasons: ['stale-snapshot'], suspects: ['Gmail'], chronic: [DISCORD] };
@@ -155,13 +155,13 @@ function plainCtx() {
   roots.push(r.root);
   return r.ctx;
 }
-const behindRep = () => withSteps({ plugins: { accounts: 2, behind: ['session-sync in aaaaaaaa', 'deckhand in bbbbbbbb'], mirror: true, gaps: [] } });
+const behindRep = () => withSteps({ plugins: { accounts: 2, behind: ['session-sync in aaaaaaaa', 'example-bus in bbbbbbbb'], mirror: true, gaps: [] } });
 
 test('plugins behind with mirror on: the mirror runs once (skipSelf), rows that mirrored are named, the step is re-read afterwards', async () => {
   const ctx = plainCtx();
   const rep = behindRep();
   const calls = [];
-  const mirror = (c, o) => { calls.push({ c, o }); return { rows: [{ action: 'mirrored', plugin: 'session-sync', acct: A }, { action: 'skipped-self', plugin: 'deckhand', acct: B }], failed: 0 }; };
+  const mirror = (c, o) => { calls.push({ c, o }); return { rows: [{ action: 'mirrored', plugin: 'session-sync', acct: A }, { action: 'skipped-self', plugin: 'example-bus', acct: B }], failed: 0 }; };
   const r = await applyAfterSwitch(ctx, rep, { cfg: { pluginMirror: { enabled: true } }, mirror });
   assert.equal(calls.length, 1, 'once');
   assert.equal(calls[0].c, ctx);
@@ -180,7 +180,7 @@ test('plugins behind with mirror off (pluginMirror.enabled false): the mirror do
   const r = await applyAfterSwitch(ctx, rep, { cfg: { pluginMirror: { enabled: false } }, mirror: () => { ran++; return { rows: [], failed: 0 }; } });
   assert.equal(ran, 0);
   assert.equal(r.mirror.ran, false);
-  assert.deepEqual(r.mirror.after, ['session-sync in aaaaaaaa', 'deckhand in bbbbbbbb']);
+  assert.deepEqual(r.mirror.after, ['session-sync in aaaaaaaa', 'example-bus in bbbbbbbb']);
   assert.equal(rep.steps.plugins.behind.length, 2);
 });
 

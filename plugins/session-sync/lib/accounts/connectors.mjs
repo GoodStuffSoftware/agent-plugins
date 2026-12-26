@@ -97,10 +97,10 @@ function byConnector(names) {
 }
 
 const NAME_HINTS = [
-  [/grocery|price_check/i, 'Grocery Run'],
+  [/grocery|price_check/i, 'Grocery List'],
   [/search_threads|get_thread|get_message|create_draft|search_contacts/i, 'Gmail and Contacts (workspace-bridge)'],
   [/read_file_content|search_files|list_recent_files|download_file/i, 'Google Drive'],
-  [/agent_register|bus/i, 'deckhand bus'],
+  [/agent_register|bus/i, 'agent bus'],
   [/calendar|event/i, 'Calendar'],
 ];
 

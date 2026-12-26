@@ -1337,7 +1337,7 @@ async function localEntryCommand(ctx, args) {
   return 2;
 }
 
-/** `accounts bus-failures [--since <iso>] [--json]`: sessions with failed Deckhand bus calls since the last switch (or --since). Counts and status numbers only. */
+/** `accounts bus-failures [--since <iso>] [--json]`: sessions with failed agent bus calls since the last switch (or --since). Counts and status numbers only. */
 function busFailuresCommand(ctx, args) {
   const i = args.indexOf('--since');
   let since;
