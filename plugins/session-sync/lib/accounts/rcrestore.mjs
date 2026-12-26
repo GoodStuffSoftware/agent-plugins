@@ -13,7 +13,8 @@
  *                                `remoteControlAutoEligible: true`, the two fields the app's own launch pass reads (the one it uses after
  *                                a quit-for-update): it warms those sessions and reconnects RC with no model turn. `at` must be younger than
  *                                an hour when the app starts, so the watcher refreshes it while Claude stays closed. `interruptedByQuitAt`
- *                                is never written (it would resume interrupted turns). The edit is in place, so hard links survive.
+ *                                is never written (it would resume interrupted turns). A marker the app wrote itself
+ *                                (`byApp`) for this account is left as it is. The edit is in place, so hard links survive.
  *   3. WAKE (app running)        the first real prompt of an interactive session after a restart gets a one-time instruction (UserPromptSubmit
  *                                hook) that tells its agent to send a no-op message to every other session that is still off.
  *   4. LIVE RELINK (app running) step 1 for one session at a time, while the app runs: only a session whose CLI is not running, quiet for
@@ -313,6 +314,12 @@ export function markerAge(rec, acct, now) {
   return now - m.at;
 }
 
+/** A marker the app wrote itself (app 20: `byApp`, with the bridge id; it does not expire) for this account: never ours to rewrite. */
+export function appMarked(rec, acct) {
+  const m = rec?.remoteControlLiveAtUpdateQuit;
+  return !!m && typeof m === 'object' && !!m.byApp && m.accountId === acct;
+}
+
 /** A linked account keeps each conversation once per org folder (hard links): one conversation, one entry (newest activity first), every path kept. */
 export function bySession(recs) {
   const map = new Map();
@@ -357,8 +364,8 @@ export function rcPlan(ctx, o = {}) {
   const elig = recent.filter((r) => eligible(r.rec));
   const ranked = [...elig.filter((r) => r.rec.remoteControlUserEnabled === true), ...elig.filter((r) => r.rec.remoteControlUserEnabled !== true)];   // RC switched on for sure first, then link history only
   plan.targets = ranked.slice(0, MAX_RESTORE)
-    .map((r) => ({ file: r.path, files: r.files, name: r.name, org: r.folder.org, id: r.rec.sessionId, title: r.rec.title ?? '', age: markerAge(r.rec, acct, now), autoEligible: r.rec.remoteControlAutoEligible === true }));
-  plan.needMarks = plan.targets.filter((t) => t.age === null || t.age > MARKER_FRESH_MS || !t.autoEligible);
+    .map((r) => ({ file: r.path, files: r.files, name: r.name, org: r.folder.org, id: r.rec.sessionId, title: r.rec.title ?? '', age: markerAge(r.rec, acct, now), appMarked: appMarked(r.rec, acct), autoEligible: r.rec.remoteControlAutoEligible === true }));
+  plan.needMarks = plan.targets.filter((t) => !t.autoEligible || (!t.appMarked && (t.age === null || t.age > MARKER_FRESH_MS)));
   return plan;
 }
 
@@ -463,7 +470,7 @@ export function applyPlan(ctx, plan, o = {}) {
   const stopped = o.stopped ?? (() => !lockfilePresent(ctx));
   const res = { status: 'ok', acct: plan.acct, relinked: 0, relinkFailed: 0, marked: 0, refreshed: 0, skipped: 0 };
   const freshOnly = plan.relink.length === 0 && plan.needMarks.length === 0;
-  const due = plan.targets.filter((t) => t.age === null || t.age >= (o.refreshMs ?? MARKER_REFRESH_MS) || !t.autoEligible);
+  const due = plan.targets.filter((t) => !t.autoEligible || (!t.appMarked && (t.age === null || t.age >= (o.refreshMs ?? MARKER_REFRESH_MS))));
   if (!plan.relink.length && !due.length) return res;
   if (!stopped()) { res.status = 'refused_app_running'; log('rc-restore: refused, the app is not stopped'); return res; }
   if (!freshOnly) { try { o.onStart?.({ relink: plan.relink.length, marks: plan.needMarks.length }); } catch { /* the notice is never worth failing the step */ } }
@@ -497,7 +504,7 @@ export function applyPlan(ctx, plan, o = {}) {
       if (first) { ensureBackupDir(); copyFileSync(t.file, join(backupDir, `${t.org.slice(0, 8)}-${t.name}`)); }
       for (const file of t.files ?? [t.file]) {   // every folder copy of the conversation (one inode when hard-linked: the second write changes nothing)
         writeRecordInPlace(file, (rec) => {
-          rec.remoteControlLiveAtUpdateQuit = { at: now, accountId: plan.acct };
+          if (!appMarked(rec, plan.acct)) rec.remoteControlLiveAtUpdateQuit = { at: now, accountId: plan.acct };
           rec.remoteControlAutoEligible = true;
         }, (f) => { const id = takeIdentity(f); if (id) written.push(id); });
       }
@@ -676,7 +683,7 @@ export function rcDoneText(res) {
 
 /* ------------------------------------------------------------------ what the app did at the next launch */
 
-const LAUNCH_LINE = /Remote Control restore after update|trigger=launch_remote_control_restore/i;
+const LAUNCH_LINE = /Remote Control restore after (?:update|a quit)|trigger=launch_remote_control_restore/i;
 const LOG_TS = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/;
 
 /**
