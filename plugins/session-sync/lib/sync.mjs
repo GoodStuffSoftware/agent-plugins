@@ -16,6 +16,8 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdi
 import { relative, dirname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resolveAll, SESSION_DIRS } from './paths.mjs';
+import { SECRET_EXCLUDES, cleanExcludes, globToRegExp } from './excludes.mjs';
+import { loadConfig } from './config.mjs';
 import { planIncremental, commitManifest, loadManifest } from './manifest.mjs';
 import { classifyReplacement, lostCount } from './transcript.mjs';
 import { runRclone, copyFlags, findRclone, findRcloneConf, hasRemote, isLocalRemote, parseRcloneLog, formatRcloneLine, classifyCopyErrors } from './rclone.mjs';
@@ -93,8 +95,8 @@ export const SCAN_EXCLUDES = Object.freeze({
   excludeRootDirs: ['session-sync'],
   // agent-companion working files change mid-copy and cause most sync.log errors (mirrors the rclone excludes in paths.mjs)
   excludeRootPaths: ['agent-companion/state', 'agent-companion/ci-budget', 'plugins/marketplaces', 'plugins/cache', 'plugins/repos'],
-  excludeFiles: ['.credentials.json', '.claude.json', 'mcp.json',
-                 '.deckhand-bus-token', '.deckhand-machine-oauth.json'],
+  // secrets and their copies: the same strings the rclone list carries (excludes.mjs)
+  excludePathPatterns: SECRET_EXCLUDES.map(globToRegExp),
   // 0.13.0 (A6): the temp file of a transcript trim, `<chat>.jsonl.trim-<pid>.tmp`; mirrors '**/*.trim-*.tmp' in paths.mjs. The incremental push sends the scan's list
   // (rclone refuses --exclude with --files-from), so without this a push during a trim would upload a file of up to the size of the chat.
   // The temp file of a transcript identity rewrite, `<chat>.jsonl.<pid>.<n>.rcident.tmp` (transcript-identity.mjs), is covered the same way: a half-written copy must not be uploaded; mirrors '**/*.rcident.tmp' in paths.mjs.
@@ -192,14 +194,16 @@ export function accountsPushFilter({ ctx = makeCtx(), state = null, remoteList =
 }
 
 /** Build the local<->remote mapping for whatever this machine actually has. */
-export function buildMap(remote) {
+export function buildMap(remote, { extraExcludes = loadConfig().extraExcludes } = {}) {
   const r = resolveAll();
+  // The owner's own patterns: `excludes` goes to rclone, `extraExcludes` to the incremental scan.
+  const extra = cleanExcludes(extraExcludes);
   const map = [
-    { local: r.claudeHome, remote: `${remote}/dot-claude`, excludes: r.excludes, label: '~/.claude' },
+    { local: r.claudeHome, remote: `${remote}/dot-claude`, excludes: [...r.excludes, ...extra], extraExcludes: extra, label: '~/.claude' },
   ];
   for (const name of SESSION_DIRS) {
     if (r.sessionStores[name]) {
-      const entry = { local: r.sessionStores[name], remote: `${remote}/${name}`, excludes: [], label: name };
+      const entry = { local: r.sessionStores[name], remote: `${remote}/${name}`, excludes: [...SECRET_EXCLUDES, ...extra], extraExcludes: extra, label: name };
       if (name === 'claude-code-sessions') {
         const fileFilter = accountsPushFilter({ ctx: makeCtx({ store: r.sessionStores[name] }) });
         if (fileFilter) entry.fileFilter = fileFilter;

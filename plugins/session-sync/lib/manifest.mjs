@@ -18,6 +18,7 @@
 
 import { readdirSync, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, relative, sep, dirname } from 'node:path';
+import { globToRegExp } from './excludes.mjs';
 
 /**
  * Walk a directory into { relativePath: "size:mtimeMs" }.
@@ -37,7 +38,7 @@ import { join, relative, sep, dirname } from 'node:path';
  * the tree — a marketplace checkout, a user's own skill or project folder — is
  * REAL USER DATA and must be backed up. Anchored 2026-09-07.
  */
-export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], excludeRootPaths = [], excludeFilePatterns = [], fileFilter = null } = {}) {
+export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRootDirs = [], excludeRootPaths = [], excludeFilePatterns = [], excludePathPatterns = [], fileFilter = null } = {}) {
   const out = {};
   if (!existsSync(root)) return out;
 
@@ -61,6 +62,7 @@ export function scanTree(root, { excludeDirs = [], excludeFiles = [], excludeRoo
         if (excludeFilePatterns.some((re) => re.test(e.name))) continue;   // by file name at any depth (the scan's twin of a rclone `**/<glob>` exclude)
         // `fileFilter(rel)` false = never part of this tree's sync (account-link mirrors).
         const rel = relative(root, full).split(sep).join('/');
+        if (excludePathPatterns.some((re) => re.test(rel))) continue;   // the scan's twin of the rclone --exclude globs (excludes.mjs)
         if (fileFilter && !fileFilter(rel)) continue;
         try {
           const st = statSync(full);
@@ -114,14 +116,15 @@ export function saveManifest(file, data) {
  *           that deletes on your behalf is not a backup; a stale remote file
  *           costs storage, a wrongly-deleted one costs the data.
  */
-export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns } = {}) {
+export function planIncremental(map, manifestFile, remote, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns, excludePathPatterns = [] } = {}) {
   const all = loadManifest(manifestFile);
   const prevForRemote = all[remote] || {};
   const plan = [];
   const nextForRemote = {};
 
   for (const m of map) {
-    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns, fileFilter: m.fileFilter ?? null });
+    const curr = scanTree(m.local, { excludeDirs, excludeFiles, excludeRootDirs, excludeRootPaths, excludeFilePatterns,
+      excludePathPatterns: [...excludePathPatterns, ...(m.extraExcludes ?? []).map(globToRegExp)], fileFilter: m.fileFilter ?? null });
     nextForRemote[m.label] = curr;
 
     const prev = prevForRemote[m.label];
