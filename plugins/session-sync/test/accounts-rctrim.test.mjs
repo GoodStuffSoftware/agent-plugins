@@ -5,10 +5,13 @@
 import './sandbox-env.mjs';   // must stay the first import: a run without --import must still never touch ~/.claude/session-sync (guard: sandbox.test.mjs)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync, statSync, utimesSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRoot, addFolder, putRecord, uuid, setMtime } from './fixtures/store.mjs';
-import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT } from '../lib/accounts/rctrim.mjs';
+import { trimOne, trimStep, trimCandidates, cleanTrimTemps, trimStateFile, loadTrimState, classifyRow, trimDue, TRIM_OVER_LIMIT, trimHold, trimAtQuit } from '../lib/accounts/rctrim.mjs';
+import { stopIdleCli } from '../lib/accounts/rcrepair.mjs';
+import { parseClaudeAlive } from '../lib/accounts/proc.mjs';
+import { writeHome, homeFile } from '../lib/home/state.mjs';
 
 const ME = '00000000-0000-4000-8000-0000000000a1';
 const ORG = uuid('f', 1);
@@ -195,7 +198,8 @@ test('a swap that stays busy fails with the original untouched (no in-place writ
 test('--dry-run: reads and checks, writes nothing (no swap, no backup, no temp file)', async () => {
   const w = world(); const rows = fixture(); const orig = render(rows, '\n', true, true);
   const file = chat(w, 11, orig);
-  const r = await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true, liveCliIds: () => null }));
+  assert.equal((await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true, liveCliIds: () => null }))).reason, 'unknown-processes');   // 0.14.1: the live gate applies to a dry run
+  const r = await trimOne(w.ctx, one(w, 11, file), seams({ dryRun: true }));
   assert.equal(r.status, 'would-trim'); assert.equal(r.rowsAfter, rows.filter(([, d]) => !d).length);
   assert.equal(readFileSync(file, 'utf8'), orig); assert.deepEqual(strays(file), []);
   assert.ok(!existsSync(join(w.acc, 'rc-restore'))); assert.ok(!existsSync(trimStateFile(w.ctx)));
@@ -439,4 +443,217 @@ test('T2 a chat whose trim keeps failing is passed over for 1 h, then 4 h, then 
   const r7 = await step(67 + 4 * 60 + 1 + 23 * 60 + 31 + 61);
   assert.equal(r7.result?.status, 'trimmed');
   assert.equal(loadTrimState(w.ctx).files[cliOf(30)].fail, undefined);
+});
+
+test('0.14.1 every candidate is judged in one step (also throttled), and a dry run applies the live gate and names why', async () => {
+  const w = world();
+  const text = rowsText(60_000);
+  for (let i = 50; i < 57; i++) chat(w, i, text);
+  const live = new Set(Array.from({ length: 6 }, (_, i) => cliOf(50 + i)));
+  const o = seams({ projects: w.projects, minBytes: 100, settings: { enabled: true, rows: 50000 }, liveCliIds: () => live });
+  const dry = await trimStep(w.ctx, { ...o, dryRun: true, force: true });
+  assert.equal(dry.result.cli, cliOf(56));
+  assert.equal(dry.passedOver.length, 6);
+  assert.ok(dry.passedOver.every((p) => p.reason === 'live' && p.rows === 60_000));
+  assert.deepEqual(loadTrimState(w.ctx).files, {}, 'a dry run keeps no state');
+  const file = join(w.projects, keyOf(50), `${cliOf(50)}.jsonl`);
+  assert.equal((await trimOne(w.ctx, one(w, 50, file), { ...o, dryRun: true })).reason, 'live');
+  w.ctx.setNow(NOW);
+  const r = await trimStep(w.ctx, o);
+  assert.equal(r.result.cli, cliOf(56));
+  assert.equal(Object.keys(loadTrimState(w.ctx).files).length, 7, 'all seven counted in one step');
+  chat(w, 57, text);
+  assert.equal((await trimStep(w.ctx, o)).reason, 'throttled');
+  assert.equal(loadTrimState(w.ctx).files[cliOf(57)].rowsBefore, 60_000, 'judged while throttled');
+});
+
+test('trimHold: a chat still to be trimmed is held; a trimmed, failed or unknown one is not; off with the trim or with holdReconnect', () => {
+  const w = world();
+  const on = { enabled: true, rows: 85000, holdReconnect: true };
+  mkdirSync(join(trimStateFile(w.ctx), '..'), { recursive: true });
+  writeFileSync(trimStateFile(w.ctx), JSON.stringify({ v: 1, rules: 1, files: {
+    [cliOf(1)]: { status: 'counted', rowsBefore: 90000, rowsAfter: null },
+    [cliOf(2)]: { status: 'trimmed', rowsBefore: 90000, rowsAfter: 40000 },
+    [cliOf(3)]: { status: 'counted', rowsBefore: 90000, rowsAfter: null, fail: { at: NOW, n: 1, size: 1 } },
+    [cliOf(4)]: { status: 'counted', rowsBefore: 100, rowsAfter: null },
+    [cliOf(5)]: { status: 'trimmed', rowsBefore: 90000, rowsAfter: 40000, seen: { size: 1, mtimeMs: 1, rows: 90000 } },
+  } }));
+  const hold = trimHold(w.ctx, on);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => hold(cliOf(n).toUpperCase())), [true, false, false, false, true, false]);
+  assert.equal(trimHold(w.ctx, { ...on, enabled: false }), undefined);
+  assert.equal(trimHold(w.ctx, { ...on, holdReconnect: false }), undefined);
+});
+
+test('trimAtQuit: every due chat in one go, also one whose record still says running; a live CLI blocks its chat; stops when the app is back; off by default', async () => {
+  const mk = () => { const w = world(); const f = [chat(w, 1, render(fixture(), '\n', true, true), { rec: { isRunning: true } }), chat(w, 2, render(fixture(), '\n', true, true)), chat(w, 3, render(fixture(), '\n', true, true))]; return { w, f }; };
+  const on = { enabled: true, rows: 600, trimAtQuit: true };
+  const o = (w, over = {}) => ({ ...seams({ liveCliIds: () => new Set([cliOf(3)]) }), claudeAlive: async () => false, settings: on, appRunning: () => false, projects: w.projects, minBytes: 1, ...over });
+  const a = mk(); let beats = 0;
+  const r = await trimAtQuit(a.w.ctx, o(a.w, { between: () => beats++ }));
+  assert.deepEqual(r.results.map((x) => [x.cli, x.status]).sort(), [[cliOf(1), 'trimmed'], [cliOf(2), 'trimmed']].sort());
+  assert.equal(beats, 2);
+  assert.equal(readFileSync(a.f[2], 'utf8'), render(fixture(), '\n', true, true), 'the live chat is untouched');
+  const b = mk(); let calls = 0;
+  const back = await trimAtQuit(b.w.ctx, o(b.w, { appRunning: () => ++calls > 1 }));
+  assert.equal(back.reason, 'app-back'); assert.equal(back.results.length, 1);
+  const c = mk();
+  assert.equal((await trimAtQuit(c.w.ctx, o(c.w, { settings: { ...on, trimAtQuit: false } }))).reason, 'disabled');
+  assert.ok(!existsSync(trimStateFile(c.w.ctx)));
+});
+
+test('idle stop-and-trim: only with rcTrim.idleStop, only a chat idle 30 minutes; the CLI is stopped, then the chat is trimmed', async () => {
+  const on = { enabled: true, rows: 600, idleStop: true };
+  const go = async ({ settings = on, mtime = OLD, running = false, resume = true } = {}) => {
+    const w = world(); const orig = render(fixture(), '\n', true, true);
+    const f = chat(w, 1, orig, { mtime, rec: { isRunning: running } });
+    otherHome(w);
+    let live = true; const stops = []; const logs = [];
+    const stopIdle = (c) => stopIdleCli(w.ctx, { id: c.id, cli: c.cli, transcript: c.file,
+      listProcs: async () => (live ? [{ pid: 4242, ids: [cliOf(1)], resume: resume ? [cliOf(1)] : [] }] : []),
+      stopPids: (p) => { stops.push(...p); live = false; return p; } });
+    const r = await trimStep(w.ctx, { ...seams({ liveCliIds: () => new Set(live ? [cliOf(1)] : []) }), settings, stopIdle, appRunning: true, projects: w.projects, minBytes: 1, log: (l) => logs.push(l) });
+    return { r, stops, logs, same: readFileSync(f, 'utf8') === orig };
+  };
+  const a = await go();
+  assert.deepEqual(a.stops, [4242]);
+  assert.equal(a.r.result?.status, 'trimmed', JSON.stringify([a.r.reason, a.r.result, a.logs]));
+  for (const o of [{ settings: { ...on, idleStop: false } }, { mtime: NOW - 29 * 60_000 }, { running: true }, { resume: false }]) {
+    const b = await go(o);
+    assert.deepEqual([b.stops, b.same], [[], true], JSON.stringify(o));
+  }
+});
+
+/** A home chat that is none of the test chats: the idle stop stops nothing while the home is unknown. */
+const otherHome = (w) => writeHome(w.ctx, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 9)}`, setAt: NOW });
+
+/** One idle live chat per number in `ns`, a real stopIdleCli over fake processes. `stop(pid, live)` may leave the process alive or make the listing unreadable. */
+function idleWorld(ns, { stop, over = {} } = {}) {
+  const w = world(); const orig = render(fixture(), '\n', true, true);
+  const files = ns.map((n) => chat(w, n, orig));
+  otherHome(w);
+  const live = new Set(ns.map(cliOf)); const stops = []; const logs = []; const st = { unreadable: false };
+  const listProcs = async () => (st.unreadable ? null : ns.filter((n) => live.has(cliOf(n))).map((n) => ({ pid: n, ids: [cliOf(n)], resume: [cliOf(n)] })));
+  const stopPids = (pids) => { for (const p of pids) { stops.push(p); if (stop) stop(p, st, live); else live.delete(cliOf(p)); } return pids; };
+  const stopIdle = (c) => stopIdleCli(w.ctx, { id: c.id, cli: c.cli, transcript: c.file, listProcs, stopPids });
+  const o = { ...seams({ liveCliIds: () => new Set(live) }), settings: { enabled: true, rows: 600, idleStop: true }, stopIdle, appRunning: true, projects: w.projects, minBytes: 1, log: (l) => logs.push(l), ...over };
+  return { w, files, orig, stops, logs, o, stopIdle, live };
+}
+
+test('idle stop never stops the session-sync home chat, by CLI id or record id, with no `home wait` running', async () => {
+  for (const home of [{ cliSessionId: cliOf(1), localId: null }, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 1)}` }]) {
+    const a = idleWorld([1]);
+    writeHome(a.w.ctx, { ...home, setAt: NOW });
+    const r = await trimStep(a.w.ctx, a.o);
+    assert.deepEqual([a.stops, r.result], [[], undefined], JSON.stringify(home));
+    assert.equal(readFileSync(a.files[0], 'utf8'), a.orig);
+    const direct = await a.stopIdle({ id: `local_${uuid('c', 1)}`, cli: cliOf(1), file: a.files[0] });
+    assert.deepEqual([direct.ok, direct.reason, a.stops], [false, 'home-chat', []], JSON.stringify(home));
+  }
+  const b = idleWorld([1]);
+  writeHome(b.w.ctx, { cliSessionId: uuid('e', 9), localId: `local_${uuid('c', 9)}`, setAt: NOW });
+  await trimStep(b.w.ctx, b.o);
+  assert.deepEqual(b.stops, [1], 'another chat is still stopped');
+  const c = idleWorld([1]);
+  mkdirSync(c.w.ctx.acc, { recursive: true });
+  writeFileSync(homeFile(c.w.ctx), '{ not json');
+  await trimStep(c.w.ctx, c.o);
+  assert.deepEqual(c.stops, [], 'a home file that cannot be read: nothing is stopped');
+});
+
+test('idle stop stops nothing while home.json is missing, unreadable or invalid, and records why', async () => {
+  const cases = {
+    'home-missing': (file) => rmSync(file),
+    'home-unreadable': (file) => { rmSync(file); mkdirSync(file); },
+    'home-invalid': (file) => writeFileSync(file, '{"v":1,"cliSessionId":"nope"}'),
+  };
+  for (const [why, spoil] of Object.entries(cases)) {
+    const a = idleWorld([1]);
+    spoil(homeFile(a.w.ctx));
+    const direct = await a.stopIdle({ id: `local_${uuid('c', 1)}`, cli: cliOf(1), file: a.files[0] });
+    assert.deepEqual([direct.ok, direct.reason, direct.attempted], [false, why, false]);
+    const r = await trimStep(a.w.ctx, a.o);
+    await trimStep(a.w.ctx, a.o);
+    assert.deepEqual([a.stops, r.result], [[], undefined], why);
+    assert.equal(readFileSync(a.files[0], 'utf8'), a.orig);
+    assert.equal(loadTrimState(a.w.ctx).idleBlocked?.reason, why);
+    assert.equal(a.logs.filter((l) => l.includes(why)).length, 1, 'logged once while the reason stays the same');
+    if (why === 'home-unreadable') rmSync(homeFile(a.w.ctx), { recursive: true });
+    otherHome(a.w);
+    await trimStep(a.w.ctx, a.o);
+    assert.deepEqual(a.stops, [1], 'with the home chat known again the idle chat is stopped');
+    assert.equal(loadTrimState(a.w.ctx).idleBlocked, undefined);
+  }
+});
+
+test('idle stop: one stop per pass, also when the check after it fails or still shows the CLI; the outcome is recorded and throttles', async () => {
+  const cases = {
+    'unreadable listing after the stop': (p, st, live) => { live.delete(cliOf(p)); st.unreadable = true; },
+    'the CLI is still there': () => {},
+  };
+  for (const [name, stop] of Object.entries(cases)) {
+    const a = idleWorld([1, 2], { stop });
+    const r = await trimStep(a.w.ctx, a.o);
+    assert.equal(a.stops.length, 1, name);
+    assert.equal(r.reason, 'stop-unconfirmed', `${name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(a.files.map((f) => readFileSync(f, 'utf8') === a.orig), [true, true], name);
+    const s = loadTrimState(a.w.ctx);
+    assert.equal(s.lastStepAt, NOW, name);
+    assert.deepEqual([s.lastStop.cli, s.lastStop.ok], [cliOf(a.stops[0]), false], name);
+    assert.ok(a.logs.some((l) => /stopped .*could not confirm/.test(l)), a.logs.join('|'));
+    assert.equal((await trimStep(a.w.ctx, a.o)).reason, 'throttled', name);
+    assert.equal(a.stops.length, 1, name);
+  }
+});
+
+test('idle stop: a trim refused after a successful stop keeps the throttle, so the next pass stops nothing', async () => {
+  // the listing the trim itself reads still names the stopped chat: the trim is gated
+  const a = idleWorld([1, 2], { over: { liveCliIds: () => new Set([cliOf(1), cliOf(2)]) } });
+  const r = await trimStep(a.w.ctx, a.o);
+  assert.deepEqual([a.stops.length, r.result?.reason], [1, 'live'], JSON.stringify(r));
+  assert.equal(loadTrimState(a.w.ctx).lastStepAt, NOW);
+  assert.equal((await trimStep(a.w.ctx, a.o)).reason, 'throttled');
+  assert.equal(a.stops.length, 1);
+});
+
+test('trimAtQuit: only when no Claude process of any kind is alive, checked at the start and again right before each write; an unreadable list does nothing', async () => {
+  const on = { enabled: true, rows: 600, trimAtQuit: true };
+  const orig = render(fixture(), '\n', true, true);
+  // a terminal `claude --continue` names no chat on its command line: the per-chat list is empty while it runs
+  for (const [name, answers, reason] of [['alive at the start', [true], 'claude-alive'], ['unreadable', [null], 'claude-unknown'], ['starts before the write', [false, true], 'claude-alive'],
+    ['unreadable before the write', [false, null], 'claude-unknown'], ['the probe throws', ['throw'], 'claude-unknown']]) {
+    const w = world(); const files = [1, 2].map((n) => chat(w, n, orig)); let i = 0;
+    const claudeAlive = async () => { const a = answers[Math.min(i++, answers.length - 1)]; if (a === 'throw') throw new Error('x'); return a; };
+    const r = await trimAtQuit(w.ctx, { ...seams(), claudeAlive, settings: on, appRunning: () => false, projects: w.projects, minBytes: 1 });
+    assert.equal(r.reason, reason, `${name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(files.map((f) => readFileSync(f, 'utf8') === orig), [true, true], name);
+    assert.deepEqual(files.map((f) => strays(f).length), [0, 0], name);
+  }
+});
+
+test('idle stop: too little disk stops nothing, a refused chat is not asked again for 30 minutes, and a dry run removes no temp file', async () => {
+  const a = idleWorld([1], { over: { statfs: () => ({ bavail: 1, bsize: 4096 }) } });
+  await trimStep(a.w.ctx, a.o);
+  assert.deepEqual(a.stops, []);
+  const b = idleWorld([1]); let asked = 0;
+  const o = { ...b.o, stopIdle: async () => { asked++; return { ok: false, reason: 'busy-background' }; } };
+  await trimStep(b.w.ctx, o); await trimStep(b.w.ctx, o);
+  assert.equal(asked, 1);
+  b.w.ctx.setNow(NOW + 31 * 60_000);
+  await trimStep(b.w.ctx, o);
+  assert.equal(asked, 2);
+  const tmp = `${b.files[0]}.trim-999999.tmp`; writeFileSync(tmp, 'x');
+  await trimStep(b.w.ctx, { ...o, dryRun: true, pidAlive: () => false });
+  assert.ok(existsSync(tmp));
+});
+
+test('parseClaudeAlive: claude.exe or a node running claude-code is alive; an incomplete or unreadable list is unknown', () => {
+  const out = (...l) => [...l, 'ok-end', ''].join('\r\n');
+  assert.equal(parseClaudeAlive(out()), false);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t"C:\\node.exe" C:\\Users\\x\\.claude\\plugins\\cache\\session-sync\\lib\\cli.mjs accounts wait')), false);
+  assert.equal(parseClaudeAlive(out('P\tclaude.exe\tclaude --continue')), true);
+  assert.equal(parseClaudeAlive(out('P\tclaude.exe\t')), true);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t"node" "C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" -r')), true);
+  assert.equal(parseClaudeAlive(out('P\tnode.exe\t')), null);
+  assert.equal(parseClaudeAlive('P\tclaude.exe\tclaude'), null, 'no end mark');
+  assert.equal(parseClaudeAlive(out('garbage')), null);
 });

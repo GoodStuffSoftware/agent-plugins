@@ -67,7 +67,7 @@ async function run({ setup, relink, liveCliIds, rcTrim, trimStepFn, steps = 30, 
       clock: () => (t += 100), sleep: async () => { if (++sleeps >= steps) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } } },
       rcRestore: RC, rcTrim, trimStepFn, rcOpts: { projects: w.projects, liveCliIds: liveCliIds ? () => { calls.list++; return liveCliIds(); } : undefined },
       liveEveryMs: 100, log: (l) => logs.push(l), listTree: async () => null,
-      liveRelinkFn: async (ctx, o) => { calls.relink++; return relink ? relink(ctx, o, calls.relink) : undefined; }, ...extra,
+      liveRelinkFn: async (ctx, o) => { calls.relink++; return relink ? relink(ctx, o, calls.relink) : undefined; }, ...(typeof extra === 'function' ? extra(w) : extra),
     });
     after?.(w);
   } finally { delete process.env.SESSION_SYNC_TEST_APP_STATE; resetMutations(); }
@@ -212,4 +212,66 @@ test('T1b the waiter notes its chance on a big chat once its pass has looked at 
   assert.equal(mark(unknown.w)?.waiterAt ?? null, null);
   const locked = await go(async () => ({ ran: false, reason: 'locked', acct: ME, live: new Set([cli(1)]) }));
   assert.equal(mark(locked.w)?.waiterAt ?? null, null, 'a pass that did not run');
+});
+
+test('R3 trim at quit: a pass refused because a process is live or unknown is asked again while the app stays closed, for 10 minutes at most', async () => {
+  const go = async ({ refusals, tickMs = null }) => {
+    const calls = []; let n = 0; let skew = 0;
+    const answers = ['claude-alive', 'claude-unknown', 'unknown-processes'];
+    await run({
+      setup: three, rcTrim: { enabled: true, rows: 85000, trimAtQuit: true }, trimStepFn: async () => ({ ran: false }), relink: async () => ({ acct: ME, live: new Set() }), liveCliIds: () => new Set(), steps: 60,
+      extra: (w) => {
+        let t = 0;
+        return {
+          clock: () => (t += 100) + skew,   // the waiter's loop clock, jumped ahead to reach the retry bound
+          trimAtQuitFn: async (_ctx, o) => { calls.push({ at: n, back: o.appRunning() }); return calls.length <= refusals ? { ran: false, reason: answers[(calls.length - 1) % 3], results: [] } : { ran: true, results: [] }; },
+          sleep: async () => {
+            n++;
+            if (tickMs && calls.length) skew += tickMs;
+            if (n === 5) writeFileSync(process.env.SESSION_SYNC_TEST_APP_STATE, JSON.stringify({ running: false, signedIn: ME }));
+            if (n >= 60) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } }
+          },
+        };
+      },
+    });
+    return calls;
+  };
+  const retried = await go({ refusals: 3 });
+  assert.equal(retried.length, 4, 'three refusals, then the pass runs and the stop is settled');
+  assert.ok(retried.every((c) => !c.back && c.at >= 5), 'never while the app runs');
+  const bounded = await go({ refusals: 1000, tickMs: 4 * 60_000 });
+  assert.equal(bounded.length, 3, 'asked at 0, 4 and 8 minutes, not after 10');
+});
+
+test('N12 trim at quit: once per stop, only with rcTrim.trimAtQuit, and only after the app has quit', async () => {
+  const go = async (trimAtQuit) => {
+    const calls = []; let n = 0;
+    await run({
+      setup: three, rcTrim: { enabled: true, rows: 85000, trimAtQuit }, trimStepFn: async () => ({ ran: false }), relink: async () => ({ acct: ME, live: new Set() }), liveCliIds: () => new Set(), steps: 60,
+      extra: (w) => ({
+        trimAtQuitFn: async (_ctx, o) => { calls.push({ at: n, back: o.appRunning() }); return { ran: true, results: [] }; },
+        sleep: async () => {
+          n++;
+          if (n === 5) writeFileSync(process.env.SESSION_SYNC_TEST_APP_STATE, JSON.stringify({ running: false, signedIn: ME }));
+          if (n >= 60) { try { unlinkSync(join(w.acc, 'waiter.claim')); } catch { /* gone */ } }
+        },
+      }),
+    });
+    return calls;
+  };
+  const off = await go(false);
+  assert.equal(off.length, 0);
+  const on = await go(true);
+  assert.equal(on.length, 1, `called ${on.length} times`);
+  assert.ok(on[0].at >= 5);
+  assert.equal(on[0].back, false);
+});
+
+test('N13 the waiter hands the trim step a stopIdle only with rcTrim.idleStop', async () => {
+  for (const idleStop of [false, true]) {
+    const seen = [];
+    await run({ setup: three, rcTrim: { enabled: true, rows: 85000, idleStop }, trimStepFn: async (_c, o) => { seen.push(typeof o.stopIdle); return { ran: false }; }, relink: async () => ({ acct: ME, live: new Set([cli(1)]) }) });
+    assert.ok(seen.length, 'called');
+    assert.equal(seen[0], idleStop ? 'function' : 'undefined');
+  }
 });

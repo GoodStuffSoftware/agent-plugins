@@ -43,7 +43,7 @@ import { liveCliProcs } from './accounts/proc.mjs';
 import { fullPass, livePass, link, unlink, dryRectify } from './accounts/pass.mjs';
 import { ensureWaiter, runWaiter, replaceOldWaiter } from './accounts/waiter.mjs';
 import { isReconnectPrompt, reconnectDecision, blockOutput, previousAppStartMs } from './accounts/rcquiet.mjs';
-import { trimStep, trimOne, trimCandidates, trimFindOne, trimLine, countRows } from './accounts/rctrim.mjs';
+import { trimStep, trimOne, trimFindOne, trimLine, trimHold } from './accounts/rctrim.mjs';
 import { rcProgress, rcProgressLine } from './accounts/rcprogress.mjs';
 import { readSignedIn as trimSignedIn } from './accounts/appstate.mjs';
 import { accountRecords, findTranscript, defaultProjects, rcSettings, wakeWithRelink, rcLogonStep, liveRelinkPass, rcSweep } from './accounts/rcrestore.mjs';
@@ -78,6 +78,7 @@ import { webRoute, webForAccount, webLine, pickItem, addWeb, cliAccount } from '
 import { readProfiles, addProfile, removeProfile, checkProfiles, recordWebAdd, claimProfileRun } from './accounts/cliprofiles.mjs';
 import { connectorsReport, formatConnectors, addWaiver, removeWaiver, readWaivers, resolveWaiverAccount, waiverKeyOf, ownOrgOf } from './accounts/connsets.mjs';
 import { setFixerHold, holdReadyLine, holdClearLine, clearHoldAfterDone } from './accounts/fixerhold.mjs';
+import { checkFlags } from './accounts/cliflags.mjs';
 import { runReady, formatReady, waiterOlderThanSelf, ReadyError } from './accounts/ready.mjs';
 import { collectStatus, summarizePass, formatPass, formatStatus, RESTART_LEAD, RESTART_LEAD_WAITER, WAIT_NOTE } from './accounts/report.mjs';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync, writeSync } from 'node:fs';
@@ -858,18 +859,14 @@ async function rcTrimCommand(ctx, args) {
     if (!one) result = { status: 'skipped', reason: 'not-found' };
     else if (one.ambiguous) result = { status: 'skipped', reason: `ambiguous (${one.ambiguous} chats)` };
     else result = await trimOne(ctx, one, { dryRun: dry, log });
-  } else if (dry) {
-    const cfg = loadConfig().rcTrim;
-    let pick = null;
-    for (const c of trimCandidates(ctx, acct)) { if (await countRows(c.file, c.size) >= cfg.rows) { pick = c; break; } }
-    result = pick ? await trimOne(ctx, pick, { dryRun: true, log }) : { status: 'skipped', reason: 'none-due' };
   } else {
-    const r = await trimStep(ctx, { settings: { ...loadConfig().rcTrim, enabled: true }, force: true, log });
+    const r = await trimStep(ctx, { settings: { ...loadConfig().rcTrim, enabled: true }, force: true, dryRun: dry, log });
     result = r.ran ? r.result : { status: 'skipped', reason: r.reason };
+    if (r.passedOver?.length) result = { ...result, passedOver: r.passedOver };
   }
   const good = ['trimmed', 'over-limit', 'nothing-to-trim', 'would-trim'].includes(result.status);
   const line = result.cli ? trimLine(result) : `rc-trim: ${result.status} (${result.reason})`;
-  emit({ ok: good, command: 'rc-trim', dryRun: dry, ...result }, [dry ? `Dry run: ${line}` : line, ...(result.backup ? ['A full backup is under the accounts folder, rc-restore/backup/<stamp>/.'] : [])]);
+  emit({ ok: good, command: 'rc-trim', dryRun: dry, ...result }, [dry ? `Dry run: ${line}` : line, ...(result.passedOver ?? []).map((p) => `passed over ${p.cli.slice(0, 8)}, rows ${p.rows} (${p.reason})`), ...(result.backup ? ['A full backup is under the accounts folder, rc-restore/backup/<stamp>/.'] : [])]);
   return good ? 0 : 1;
 }
 
@@ -1435,6 +1432,8 @@ function connectorApproveCommand(ctx, args) {
 
 /** `accounts <sub> ...` (plan 6). Returns the exit code. */
 async function accountsCommand(sub, args) {
+  const bad = checkFlags(sub, args);   // 0.14.1: --help and a mistyped flag run nothing
+  if (bad) { if (bad.code) console.error(bad.text); else console.log(bad.text); return bad.code; }
   const ctx = makeCtx();
   const hook = args.includes('--from-hook');
   const has = (f) => args.includes(f);
@@ -1988,10 +1987,10 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, [key]: n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  if (key === 'rcTrim.enabled') {   // 0.13.0: true = the waiter trims bookkeeping rows of very long chats (off by default)
-    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error('usage: config rcTrim.enabled <true|false>'); process.exit(2); }
+  if (key === 'rcTrim.enabled' || key === 'rcTrim.holdReconnect' || key === 'rcTrim.trimAtQuit' || key === 'rcTrim.idleStop') {   // 0.13.0 enabled = the trim itself (off by default); 0.14.1 its switches (see rcTrimSettings)
+    if (!/^(true|1|yes|on|false|0|no|off)$/i.test(String(value ?? ''))) { console.error(`usage: config ${key} <true|false>`); process.exit(2); }
     const on = /^(true|1|yes|on)$/i.test(value);
-    saveConfig({ rcTrim: { enabled: on } });
+    saveConfig({ rcTrim: { [key.slice('rcTrim.'.length)]: on } });
     log(`config: ${key} -> ${on}`);
     console.log(JSON.stringify({ ok: true, [key]: on, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
@@ -2054,7 +2053,7 @@ if (cmd === 'config') {
     console.log(JSON.stringify({ ok: true, 'rcRestore.days': n, configFile: CONFIG_FILE }, null, 2));
     process.exit(0);
   }
-  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, alertSender, alertApp, backupAlertHours, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
+  console.error('unknown setting "' + key + '". Valid: remote, enabled, notifications, notifyMode, alertSender, alertApp, backupAlertHours, debounceMinutes, remoteCheckMinutes, accountLink, progressIcon, rcRestore.enabled, rcRestore.days, rcRestore.wake, rcRestore.quietReconnect, rcRestore.wakeMax, rcRestore.liveRelink, rcRestore.spawnFix, rcRestore.logonTask, artifactShare.enabled, artifactShare.email, connectorParity.enabled, connectorParity.reconnectAfterSwitch, connectorParity.reconnectGate, connectorParity.staleDays, connectorParity.busUrls, connectorParity.autoRestore, home.routing, home.pollSec, home.waitMaxMin, comments.relay, comments.pollMin, comments.maxPollMin, comments.quietMaxPollMin, comments.batchAheadMin, fixerHold.enabled, fixerHold.minutes, rcTrim.enabled, rcTrim.rows, rcTrim.holdReconnect, rcTrim.trimAtQuit, rcTrim.idleStop, pluginMirror.enabled, pluginMirror.catalog, crossOrg.prompt, cliIdentity.align, rcIdentity.enabled, rcIdentity.days');
   process.exit(2);
 }
 
@@ -2159,7 +2158,8 @@ if (cmd === 'rc-wake') {
     }
     if (settings.enabled && settings.wake && input.session_id && prompt && !prompt.startsWith('/')) {
       // the prompt that claims the restart also clears the stale links of the sessions that have no CLI yet (liveRelink), before the instruction goes out
-      const d = await wakeWithRelink(makeCtx(), { settings, sessionId: String(input.session_id), log, cimTimeoutMs: 6000, rcIdentity: rcIdentitySettings(loadConfig()) });
+      const trimHeld = platform() === 'win32' ? trimHold(makeCtx(), loadConfig().rcTrim) : undefined;
+      const d = await wakeWithRelink(makeCtx(), { settings, trimHold: trimHeld, sessionId: String(input.session_id), log, cimTimeoutMs: 6000, rcIdentity: rcIdentitySettings(loadConfig()) });
       if (d.act) {
         woke = true;
         log(`rc-wake: instruction given to session ${String(input.session_id).slice(0, 8)}${d.relinkOwed ? `; relink owed for ${d.relinkOwed} session(s), the user is asked to quit Claude once from the tray icon` : ''}`);

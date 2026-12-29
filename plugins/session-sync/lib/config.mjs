@@ -202,12 +202,15 @@ export function fixerHoldSettings(cfg = {}) {
 /**
  * The trim of bookkeeping rows in very long chats (0.13.0, lib/accounts/rctrim.mjs). `enabled` (default false; only the boolean true turns it on) and
  * `rows` (default 85000, whole number 50000-99000: a chat with at least this many rows is a candidate).
+ * `holdReconnect` (0.14.1, default true; only false turns it off): a chat queued for trimming is not reconnected until trimmed, 60 minutes at most.
+ * `trimAtQuit` (0.14.1, default false): when the desktop app has fully quit, the watcher trims every due chat.
+ * `idleStop` (0.14.1, default false): the watcher may stop the CLI of a chat idle 30 minutes or more so that it can be trimmed.
  */
-export const RC_TRIM_DEFAULTS = Object.freeze({ enabled: false, rows: 85000 });
+export const RC_TRIM_DEFAULTS = Object.freeze({ enabled: false, rows: 85000, holdReconnect: true, trimAtQuit: false, idleStop: false });
 export function rcTrimSettings(cfg = {}) {
   const raw = cfg?.rcTrim && typeof cfg.rcTrim === 'object' ? cfg.rcTrim : {};
   const n = typeof raw.rows === 'number' ? raw.rows : NaN;
-  return { enabled: raw.enabled === true, rows: Number.isInteger(n) && n >= 50000 && n <= 99000 ? n : RC_TRIM_DEFAULTS.rows };
+  return { enabled: raw.enabled === true, rows: Number.isInteger(n) && n >= 50000 && n <= 99000 ? n : RC_TRIM_DEFAULTS.rows, holdReconnect: raw.holdReconnect !== false, trimAtQuit: raw.trimAtQuit === true, idleStop: raw.idleStop === true };
 }
 
 export const DEFAULTS = Object.freeze({
@@ -293,7 +296,7 @@ export const DEFAULTS = Object.freeze({
   comments: COMMENTS_DEFAULTS,
   // The fixer hold set by `accounts ready` (see fixerHoldSettings; `config fixerHold.enabled|minutes`).
   fixerHold: FIXER_HOLD_DEFAULTS,
-  // The trim of bookkeeping rows in very long chats, off by default (see rcTrimSettings; `config rcTrim.enabled|rows`).
+  // The trim of bookkeeping rows in very long chats, off by default (see rcTrimSettings; `config rcTrim.enabled|rows|holdReconnect|trimAtQuit|idleStop`).
   rcTrim: RC_TRIM_DEFAULTS,
 });
 

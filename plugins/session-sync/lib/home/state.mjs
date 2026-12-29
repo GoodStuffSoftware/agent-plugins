@@ -26,6 +26,18 @@ export function readHome(ctx) {
   return h && h.v === 1 && SID_RE.test(h.cliSessionId ?? '') ? h : null;
 }
 /**
+ * 0.14.1: the idle stop's gate on the home chat, which it must never stop, `home wait` running or not. Returns null when the chat may be stopped, else why not:
+ * 'home-chat' (its record id or one of the CLI session ids is the home chat's), or, when it cannot be told which chat that is, for every chat:
+ * 'home-missing' (no home.json), 'home-unreadable' (any other read error) or 'home-invalid'. Stricter than readHome, and one read, so the answer and the compare agree.
+ */
+export function idleStopHomeBar(ctx, { id = null, clis = [] } = {}) {
+  let text; try { text = readFileSync(homeFile(ctx), 'utf8'); } catch (e) { return e?.code === 'ENOENT' ? 'home-missing' : 'home-unreadable'; }
+  let h; try { h = JSON.parse(text); } catch { return 'home-invalid'; }
+  if (!(h && h.v === 1 && SID_RE.test(h.cliSessionId ?? ''))) return 'home-invalid';
+  const mine = h.cliSessionId.toLowerCase();
+  return clis.some((c) => !!c && String(c).toLowerCase() === mine) || (!!id && id === h.localId) ? 'home-chat' : null;
+}
+/**
  * The role of a session, from config and home.json alone (one small read; no store, no process check): 'legacy' (home.routing false),
  * 'home' (sid is the stored home's CLI id) or 'other'. route.mjs routeFor adds the live and running facts on top; the hooks that run on
  * every prompt (artifact-hook.mjs) use this one so they load nothing heavy. `ctx` needs only { acc }.

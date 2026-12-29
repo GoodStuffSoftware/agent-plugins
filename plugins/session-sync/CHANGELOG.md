@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.2 - 2026-12-29
+
+### Fixed
+
+* **Chats reconnect after an account switch.** A running chat whose Remote Control link still belongs to the other account now stays on the reconnect list instead of being dropped as already back.
+* **A mistyped `accounts` command no longer runs for real.** `--help` only prints the usage line, and an unknown or unused flag, a stray word or an unsupported `--flag=value` is refused (exit 2), where before something like `accounts rc-trim --help` or `accounts rollback --dry-run=true` ran the real action.
+* **The trim looks at every candidate chat.** Each pass now judges all of them (before, only 4 were counted), and `accounts rc-trim --dry-run` applies the same running-process check as a real run and lists the chats it passes over.
+
+### Added
+
+The three settings below work only when `rcTrim.enabled` is true, which is still not the default.
+
+* **Waiting chats are not reconnected first.** `rcTrim.holdReconnect` (default true) leaves a chat that is waiting to be trimmed out of the reconnect batches for up to 60 minutes, unless its trim has failed.
+* **Trim when the app quits.** `rcTrim.trimAtQuit` (default false) trims every chat that is due, biggest first, once the desktop app has fully quit and no other Claude process is running.
+* **Trim an idle chat.** `rcTrim.idleStop` (default false) lets session-sync stop one chat that has been idle for 30 minutes or more, at most once every 30 minutes, and trim it (never the home chat, and none while no home chat is set), leaving its Remote Control off until your next message.
+
 ## 0.14.1 - 2026-12-26
 
 ### Fixed
