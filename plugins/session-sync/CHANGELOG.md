@@ -1,24 +1,20 @@
 # Changelog
 
-## 0.14.2 - 2026-12-26
+## 0.14.2 - 2026-12-29
 
 ### Fixed
 
-* **session-sync:** the trim judges every candidate chat in each pass (was 4 counted per pass), and `accounts rc-trim --dry-run` applies the same live-process check as a real run and lists the chats it passes over.
-
-* **session-sync:** `accounts <command> --help` prints the usage line and does nothing else, and an unknown flag is refused (exit 2). Before, `accounts rc-trim --help` or a mistyped flag ran a real trim.
-* **session-sync:** after an account switch, a running chat whose Remote Control link still belongs to the other account stays on the reconnect list. It was dropped as already back. A link whose account cannot be told counts as before.
-* **session-sync:** `accounts` commands also refuse a stray word (exit 2). Before, `accounts rc-trim help` ran a real trim.
-* **session-sync:** `accounts` commands refuse `--flag=value` where the flag takes no value, or reads it only as a separate word (exit 2). Before, `accounts rollback --dry-run=true` ran a real rollback.
+* **Chats reconnect after an account switch.** A running chat whose Remote Control link still belongs to the other account now stays on the reconnect list instead of being dropped as already back.
+* **A mistyped `accounts` command no longer runs for real.** `--help` only prints the usage line, and an unknown or unused flag, a stray word or an unsupported `--flag=value` is refused (exit 2), where before something like `accounts rc-trim --help` or `accounts rollback --dry-run=true` ran the real action.
+* **The trim looks at every candidate chat.** Each pass now judges all of them (before, only 4 were counted), and `accounts rc-trim --dry-run` applies the same running-process check as a real run and lists the chats it passes over.
 
 ### Added
 
-These three settings belong to `rcTrim` and do nothing unless `rcTrim.enabled` is true (it is still off by default).
+The three settings below work only when `rcTrim.enabled` is true, which is still not the default.
 
-* **session-sync:** `rcTrim.holdReconnect` (default true): a chat waiting to be trimmed is left out of the reconnect batches until it is trimmed, for 60 minutes at most. A chat whose trim failed is not held.
-* **session-sync:** `rcTrim.trimAtQuit` (default false): once the desktop app has fully quit, every chat due for a trim is trimmed, biggest first. It stops between chats if the app is started again.
-* **session-sync:** `rcTrim.idleStop` (default false): when no due chat is free, the CLI of one chat idle for 30 minutes or more and not in the middle of a turn is stopped and the chat is trimmed, at most one every 30 minutes. It has no Remote Control until its next message.
-* **session-sync:** an `accounts` command now refuses a flag or an extra word it would not use, such as `local-entry off --dry-run` or `plugins mirror dry-run`, and prints its usage. Before, it ignored the extra and ran for real.
+* **Waiting chats are not reconnected first.** `rcTrim.holdReconnect` (default true) leaves a chat that is waiting to be trimmed out of the reconnect batches for up to 60 minutes, unless its trim has failed.
+* **Trim when the app quits.** `rcTrim.trimAtQuit` (default false) trims every chat that is due, biggest first, once the desktop app has fully quit and no other Claude process is running.
+* **Trim an idle chat.** `rcTrim.idleStop` (default false) lets session-sync stop one chat that has been idle for 30 minutes or more, at most once every 30 minutes, and trim it (never the home chat, and none while no home chat is set), leaving its Remote Control off until your next message.
 
 ## 0.14.1 - 2026-12-26
 
